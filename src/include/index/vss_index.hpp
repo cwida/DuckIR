@@ -214,6 +214,9 @@ private:
 	unique_ptr<VSSBlockChainReader> OpenStorage(const IndexStorageInfo &info, uint32_t num_dimensions,
 	                                            VSSDirectory &directory, unique_ptr<float[]> &rotation_matrix,
 	                                            std::optional<PDX::SAQModel> &saq_model);
+	// Reads the blocks of the rotation, the SAQ model and each row group's resident data in parallel, on DuckDB's async
+	// I/O threads, so that loading them finds them in memory. Only where DuckDB prefetches (storage_block_prefetch).
+	void PrefetchResidentData(VSSBlockChainReader &reader, const VSSDirectory &directory);
 	void LoadRowGroups(VSSBlockChainReader &reader, const VSSDirectory &directory, bool page_clusters);
 	static IndexStorageInfo CopyStorageInfo(const IndexStorageInfo &info);
 
