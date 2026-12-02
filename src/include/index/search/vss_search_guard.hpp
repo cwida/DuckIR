@@ -18,7 +18,6 @@ struct VSSIndexPlanInfo {
 	idx_t num_dimensions;
 	idx_t total_num_clusters;
 	idx_t num_row_groups;
-	idx_t in_memory_size;
 };
 
 // A query's hold on an index while it searches it: a pin, so DROP INDEX (VSSIndex::ResetStorage) waits for the query

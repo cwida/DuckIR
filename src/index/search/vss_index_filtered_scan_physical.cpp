@@ -524,7 +524,6 @@ InsertionOrderPreservingMap<string> PhysicalVSSIndexFilteredScan::ParamsToString
 	result["Projections"] = ColumnNamesToString(bind_data->table, column_ids);
 	result["Total Clusters"] = StringUtil::Format("%zu", index_info.total_num_clusters);
 	result["Row Groups"] = StringUtil::Format("%zu", index_info.num_row_groups);
-	result["Index Size"] = ConvertBytesToHumanReadableString(index_info.in_memory_size);
 	SetEstimatedCardinality(result, estimated_cardinality);
 
 	return result;
