@@ -201,6 +201,8 @@ struct PDXRowGroup {
 	std::mutex mutex;
 	// Where the index was last persisted. A checkpoint rewrites only the row groups that changed since.
 	VSSBlockChain persisted_chain;
+	// The bytes of persisted_chain before its cluster data (0 if unknown): known once the row group is paged from it.
+	idx_t persisted_resident_bytes = 0;
 	// Where a paged index changed since the checkpoint lives until the next one. When not empty, it is the current
 	// home, and stays it in an in-memory database, where no checkpoint runs.
 	VSSTemporaryChain temporary_chain;
@@ -717,6 +719,9 @@ public:
 				persist_with_unwritten_deletes = true;
 			}
 			row_group->persisted_chain = writer.Finish();
+			// A copy of the temporary chain has the cache's layout; a new chain gets its value when paged below.
+			row_group->persisted_resident_bytes =
+			    copy_temporary_chain && row_group->cluster_cache ? row_group->cluster_cache->GetClusterDataStart() : 0;
 			if (!persist_with_unwritten_deletes) {
 				row_group->temporary_chain = VSSTemporaryChain();
 				row_group->num_unwritten_deletes = 0;
@@ -758,7 +763,8 @@ public:
 			if (row_group->persisted_chain.segments.empty()) {
 				continue;
 			}
-			directory.row_groups.push_back({row_group->row_start, row_group->row_end, row_group->persisted_chain});
+			directory.row_groups.push_back({row_group->row_start, row_group->row_end, row_group->persisted_chain,
+			                                row_group->persisted_resident_bytes});
 		}
 	}
 
@@ -767,6 +773,7 @@ public:
 		orphaned_chains.clear();
 		for (auto &row_group : row_groups) {
 			row_group->persisted_chain = VSSBlockChain();
+			row_group->persisted_resident_bytes = 0;
 			row_group->is_dirty = true;
 		}
 	}
@@ -816,6 +823,7 @@ public:
 		row_group->row_start = entry.row_start;
 		row_group->row_end = entry.row_end;
 		row_group->persisted_chain = entry.chain;
+		row_group->persisted_resident_bytes = entry.resident_bytes;
 		if (page_clusters) {
 			PageRowGroup(*row_group, reader, buffer_manager);
 		} else {
@@ -955,11 +963,13 @@ private:
 			VSSChainInputStream in(reader);
 			index = PDX::LoadPDXIndexFromStream(in, *pruner, cluster_cache.get(), &memory_allocator);
 			if (!dynamic_cast<PDX::FlatIndex *>(index.get())) {
-				cluster_cache->Bind(*index, row_group.persisted_chain, reader.GetBytesRead());
+				row_group.persisted_resident_bytes = reader.GetBytesRead();
+				cluster_cache->Bind(*index, row_group.persisted_chain, row_group.persisted_resident_bytes);
 				reader.Close();
 			} else {
 				cluster_cache.reset();
 				reader.Finish();
+				row_group.persisted_resident_bytes = row_group.persisted_chain.num_bytes;
 			}
 		}
 		index->SetClusterSketchCheck(GetClusterSketchCheck());
