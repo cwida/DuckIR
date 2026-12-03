@@ -949,8 +949,6 @@ VSSIndexPlanInfo VSSIndex::GetPlanInfo(const idx_t oid) const {
 	info.num_dimensions = GetNumDimensions();
 	info.total_num_clusters = GetTotalNumClusters();
 	info.num_row_groups = GetNumRowGroups();
-	// The allocator only holds the buffers that were not written to disk yet.
-	info.in_memory_size = vss_wrapper->GetInMemorySizeInBytes() + allocator->GetInMemorySize();
 	return info;
 }
 

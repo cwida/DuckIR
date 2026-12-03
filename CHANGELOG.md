@@ -21,6 +21,8 @@ Types of changes:
 
 ### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.3.0...HEAD)
 
+- Removed `Index Size` from the `EXPLAIN` output of DuckIR's index scans due to excessive overhead. Use `CALL duckir_vss_index_info();` and `FROM duckdb_memory();` to print (memory-related) index metadata.
+
 ### [v0.3.0](https://github.com/cwida/DuckIR/compare/v0.2.0...v0.3.0)
 
 > 2026-11-22
