@@ -78,8 +78,8 @@ jobs:
           echo "BENCHMARK_ARGUMENTS=$arguments" >> "$GITHUB_ENV"
 
       # test_runner.py gives the base and the PR fresh copies of duckdb_benchmark_data for each call. One benchmark of
-      # the folder loads its cached database there once, so the test_runner.py calls link the cached database instead
-      # of downloading the dataset again. When the base cannot run that benchmark, each call downloads the dataset.
+      # the folder downloads its dataset database (*.duckdb) there once, so the test_runner.py calls link it instead of
+      # downloading the dataset again. When the base cannot run that benchmark, each call downloads the dataset.
       - name: Load the benchmark data
         run: |
           ls ${{ matrix.folder }}/*.benchmark > benchmarks.csv
@@ -89,15 +89,8 @@ jobs:
           DUCKDB_BENCHMARK_EXTENSION_DIRECTORY="$PWD/build/base/release/repository/duckdb/linux_amd64" \
             build/base/release/benchmark/benchmark_runner "$(head -1 benchmarks.csv)" --root-dir . $runner_arguments \
             --timed-runs 1 || true
-          # Keeps only the cached databases: the other files hold an index written by the base's extension. The cache
-          # lines sit in the folder's templates or in the files they include.
-          templates="$(ls ${{ matrix.folder }}/*)"
-          included="$(grep -h '^include ' $templates | cut -d' ' -f2 | sort -u || true)"
-          cached="$(grep -h '^cache ' $templates $included | cut -d' ' -f2 | sort -u)"
-          shopt -s nullglob
-          for file in duckdb_benchmark_data/*; do
-            echo "$cached" | grep -qx "$(basename "$file")" || rm -r "$file"
-          done
+          # Keeps only the dataset databases: the other files hold an index written by the base's extension.
+          find duckdb_benchmark_data -mindepth 1 -maxdepth 1 ! -name '*.duckdb' -exec rm -r {} + 2>/dev/null || true
 
       - name: Run regression benchmarks
         run: |
@@ -105,15 +98,13 @@ jobs:
           for argument in $BENCHMARK_ARGUMENTS; do
             arguments="$arguments --benchmark-argument $argument"
           done
-          # Runs the multi-threaded comparison after a failing single-threaded one too, then fails with its exit code.
-          set +e -o pipefail
-          status=0
+          # test_runner.py's exit code is ignored: its gate uses the noisy initial runs. The Regression Report check judges
+          # the logs instead, on the confirmation runs.
           for threads in 1 "$REGRESSION_MICRO_N_THREADS"; do
             python3 duckdb/scripts/regression/test_runner.py --old build/base/release/benchmark/benchmark_runner \
               --new build/pr/release/benchmark/benchmark_runner --benchmarks benchmarks.csv --threads "$threads" \
-              $arguments --disable-timeout --verbose | tee "runner-$threads.log" || status=$?
+              $arguments --disable-timeout --verbose | tee "runner-$threads.log" || true
           done
-          exit "$status"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}

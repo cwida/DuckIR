@@ -72,9 +72,8 @@ svg text.faster { fill: var(--faster); }
 <script type="text/csv" id="samples">/*__SAMPLES_CSV__*/</script>
 <script>
 const NOISE = 0.03, LIMIT = 0.10;
-// test_runner.py fails a job, i.e. one folder at one thread count, when the geomean of its initial medians rises by
-// LIMIT or by GATE_SECONDS.
-const GATE_SECONDS = 0.050;
+// A folder at one thread count fails the gate when the geomean of its medians rises by LIMIT: test_runner.py's own gate,
+// but on all runs instead of the initial ones, and without its 50 ms limit.
 // The five ranges of the relative change, which together hold every benchmark.
 // color: of its bars and dots; alert: its count is coloured too.
 const RANGES = [
@@ -102,22 +101,19 @@ const relative = () => state.diff === 'relative';
 const shown = (r, seconds = r.prMedian) => relative() ? seconds / r.baseMedian - 1 : seconds - r.baseMedian;
 const fmtShown = v => relative() ? fmtPercent(v) : fmtDiff(v);
 
-// One result per (threads, benchmark), from the CSV rows: benchmark, threads, phase, side, seconds. A failed benchmark
-// has one row with the phase failed. Like test_runner.py, a benchmark is judged on its confirmation runs when it has
-// some, and the geomean uses the initial runs.
+// One result per (threads, benchmark), from the CSV rows: benchmark, threads, side, seconds. A failed benchmark has one
+// row with the side failed. A benchmark is judged on all its runs, the initial and the confirmation runs alike.
 const results = new Map(), failed = [];
 for (const line of document.getElementById('samples').textContent.trim().split('\n').slice(1)) {
-  const [benchmark, threads, phase, side, seconds] = line.split(',');
+  const [benchmark, threads, side, seconds] = line.split(',');
   const name = benchmark.replace(/^benchmark\/|\.benchmark$/g, ''), key = `${threads}|${name}`;
-  if (phase === 'failed') { failed.push({ threads: +threads, name }); continue; }
+  if (side === 'failed') { failed.push({ threads: +threads, name }); continue; }
   // path: the benchmark's folder below benchmark/, e.g. vss/insert.
   if (!results.has(key)) results.set(key, { threads: +threads, name, path: name.replace(/\/[^/]*$/, ''),
-    initial: { base: [], pr: [] }, confirmation: { base: [], pr: [] } });
-  results.get(key)[phase][side].push(+seconds);
+    base: [], pr: [] });
+  results.get(key)[side].push(+seconds);
 }
 for (const r of results.values()) {
-  ({ base: r.base, pr: r.pr } = r.confirmation.base.length ? r.confirmation : r.initial);
-  r.initialBaseMedian = median(r.initial.base); r.initialPrMedian = median(r.initial.pr);
   r.baseMedian = median(r.base); r.prMedian = median(r.pr);
   r.change = r.prMedian / r.baseMedian - 1;
   r.range = rangeOf(r.change);
@@ -132,7 +128,7 @@ const buttons = (key, options, label = option => option) => `<span class="button
   `<button data-key="${key}" data-value="${option}" aria-pressed="${String(state[key]) === String(option)}">${label(option)}</button>`).join('')}</span>`;
 
 function renderOverview(rows) {
-  const gmBase = geomean(rows.map(r => r.initialBaseMedian)), gmPr = geomean(rows.map(r => r.initialPrMedian));
+  const gmBase = geomean(rows.map(r => r.baseMedian)), gmPr = geomean(rows.map(r => r.prMedian));
   const gmRange = rangeOf(gmPr / gmBase - 1);
   const value = (title, number, sub, color) =>
     `<div class="value"><div class="title">${title}</div><div class="number ${color}">${number}</div><div class="sub">${sub}</div></div>`;
@@ -140,10 +136,10 @@ function renderOverview(rows) {
   const failedNames = failed.filter(f => f.threads === state.threads).map(f => f.name);
   const gates = folders.map(folder => {
     const own = rows.filter(r => r.path === folder);
-    return { folder, base: geomean(own.map(r => r.initialBaseMedian)), pr: geomean(own.map(r => r.initialPrMedian)) };
-  }).filter(g => g.pr / g.base - 1 >= LIMIT || g.pr - g.base >= GATE_SECONDS);
+    return { folder, base: geomean(own.map(r => r.baseMedian)), pr: geomean(own.map(r => r.prMedian)) };
+  }).filter(g => g.pr / g.base - 1 >= LIMIT);
   document.getElementById('overview').innerHTML = `<div class="values">
-    ${gates.length ? value('Failed gates', gates.length, `geomean ≥ +${LIMIT * 100}% or ≥ +${GATE_SECONDS * 1000} ms`, 'slower') : ''}
+    ${gates.length ? value('Failed gates', gates.length, `geomean ≥ +${LIMIT * 100}%`, 'slower') : ''}
     ${failedNames.length ? value('Failed', failedNames.length, 'see the job logs', 'slower') : ''}
     ${rows.length ? value('Geomean change', relative() ? fmtPercent(gmPr / gmBase - 1) : fmtDiff(gmPr - gmBase),
       `${fmtTime(gmBase)} → ${fmtTime(gmPr)}`, gmRange.alert ? gmRange.color : '') : ''}

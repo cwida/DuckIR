@@ -1,5 +1,5 @@
 # name: benchmark/vss/sift1m.benchmark.in
-# description: The SIFT1M files and the sizes shared by the benchmark/vss templates. The first load downloads SIFT1M from Hugging Face into the cached main database; later runs skip load and run reload
+# description: The SIFT1M files and the sizes shared by the benchmark/vss templates. Each load attaches the dataset database sift1m.duckdb and downloads SIFT1M from Hugging Face into it when the tables are missing
 # group: [vss]
 
 require httpfs load_only
