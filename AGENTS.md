@@ -46,8 +46,10 @@ build/release/duckdb                                       # shell with DuckIR l
 - `duckdb/`, `extension-ci-tools/`, and `build/*/_deps/` are read-only. PDX changes land in the PDX repo, then a
   `GIT_TAG` bump in CMakeLists.txt; until then, build with `EXT_FLAGS="-DFETCHCONTENT_SOURCE_DIR_PDX=<path>"`.
 - A new .cpp goes into `EXTENSION_SOURCES` in src/index/CMakeLists.txt.
-- C++ follows DuckDB's guidelines wherever PDX's interfaces allow (duckdb/CONTRIBUTING.md: C++ Guidelines, Error
-  Handling, Naming Conventions): `idx_t`, `make_uniq`, named `constexpr`s, exceptions only for query-ending errors.
+- Do it the DuckDB way. Its guidelines: duckdb/CONTRIBUTING.md (C++ Guidelines, Error Handling, Naming Conventions),
+  `template <class UPPER_CASE>`. Its machinery before anything hand-rolled: the buffer manager for memory, the task
+  scheduler for parallelism (`DuckDBParallelExecutor`), Sink/Source operators and the sync's `TableRangeScanner` and
+  `VSSIndex::Sink` for row flows, its exceptions and settings. Deviate only where PDX's interfaces force it.
 - Comments: only where a name or the logic isn't self-explanatory; then one short sentence (what or why). Mechanism
   goes in the PR description or this file.
 - Performance: report each number once, naming the bottleneck.
@@ -147,9 +149,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 
 ### Paging and memory
 
-- PDX and SuperKMeans allocate through `DuckDBMemoryAllocator` (`BufferAllocator`); the index reserves the rest it
-  holds. Keep PDX's `GetAllocatedSizeInBytes` and `GetSelfManagedMemorySizeInBytes` exact: `memory_limit` sees nothing
-  else.
+- PDX and SuperKMeans allocate through `DuckDBMemoryAllocator`; the index reserves the rest it holds. Keep PDX's
+  `GetAllocatedSizeInBytes` and `GetSelfManagedMemorySizeInBytes` exact: `memory_limit` sees nothing else.
 - Deletes on a paged mirror only tombstone. An append first materializes it, with one `CheckClustersHealth` pass for
   all tombstones (merging per delete was slower).
 - The open row group stays on the heap once built or fully loaded; closed ones are paged from their home.
