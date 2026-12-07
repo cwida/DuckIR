@@ -46,6 +46,8 @@ build/release/duckdb                                       # shell with DuckIR l
 - `duckdb/`, `extension-ci-tools/`, and `build/*/_deps/` are read-only. PDX changes land in the PDX repo, then a
   `GIT_TAG` bump in CMakeLists.txt; until then, build with `EXT_FLAGS="-DFETCHCONTENT_SOURCE_DIR_PDX=<path>"`.
 - A new .cpp goes into `EXTENSION_SOURCES` in src/index/CMakeLists.txt.
+- C++ follows DuckDB's guidelines wherever PDX's interfaces allow (duckdb/CONTRIBUTING.md: C++ Guidelines, Error
+  Handling, Naming Conventions): `idx_t`, `make_uniq`, named `constexpr`s, exceptions only for query-ending errors.
 - Comments: only where a name or the logic isn't self-explanatory; then one short sentence (what or why). Mechanism
   goes in the PR description or this file.
 - Performance: report each number once, naming the bottleneck.
