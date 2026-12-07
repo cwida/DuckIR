@@ -1,0 +1,63 @@
+# name: benchmark/vss/incremental_insert/incremental_insert.benchmark.in
+# description: 17 INSERTs of 1/16 row group each, every one followed by a sync, that grow an indexed table from 1/32 row group short of one row group until it fills a second one: appends to the open row group, its close, a new Flat row group, its promotion to IVF and its splits
+# group: [vss]
+
+name Incremental insert and sync DUCKIR_VSS ${QUANTIZATION}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/sift1m.benchmark.in
+
+load
+ATTACH '${BENCHMARK_DIR}/sift1m.duckdb' AS sift1m;
+CREATE TABLE IF NOT EXISTS sift1m.base AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '${sift1m_train}';
+ATTACH '${BENCHMARK_DIR}/vss_incremental_insert_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${sift1m_row_group_size});
+USE vss;
+SET checkpoint_threshold = '10GB';
+CREATE OR REPLACE TABLE vectors AS FROM sift1m.base WHERE id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
+
+run
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 0 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 1 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 1 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 2 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 2 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 3 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 3 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 4 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 4 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 5 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 5 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 6 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 6 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 7 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 7 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 8 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 8 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 9 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 9 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 10 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 10 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 11 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 11 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 12 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 12 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 13 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 13 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 14 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 14 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 15 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 15 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 16 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM sift1m.base WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 16 * (${sift1m_row_group_size} // 16) AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + 17 * (${sift1m_row_group_size} // 16);
+CALL duckir_vss_sync_index('vectors_index');
+
+cleanup
+CREATE OR REPLACE TABLE vectors AS FROM sift1m.base WHERE id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');

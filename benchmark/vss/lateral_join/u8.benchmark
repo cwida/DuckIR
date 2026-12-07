@@ -1,0 +1,6 @@
+# name: benchmark/vss/lateral_join/u8.benchmark
+# description: lateral join search with u8 quantization
+# group: [vss]
+
+template benchmark/vss/lateral_join/lateral_join.benchmark.in
+QUANTIZATION=u8

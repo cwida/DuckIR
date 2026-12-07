@@ -1,0 +1,6 @@
+# name: benchmark/vss/cold_start/u4.benchmark
+# description: cold start search with u4 quantization
+# group: [vss]
+
+template benchmark/vss/cold_start/cold_start.benchmark.in
+QUANTIZATION=u4

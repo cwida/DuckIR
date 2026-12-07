@@ -1,0 +1,6 @@
+# name: benchmark/vss/cold_start/f32.benchmark
+# description: cold start search with f32 quantization
+# group: [vss]
+
+template benchmark/vss/cold_start/cold_start.benchmark.in
+QUANTIZATION=f32

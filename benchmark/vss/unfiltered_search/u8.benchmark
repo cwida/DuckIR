@@ -1,0 +1,7 @@
+# name: benchmark/vss/unfiltered_search/u8.benchmark
+# description: unfiltered search, one statement per query, with u8 quantization
+# group: [vss]
+
+template benchmark/vss/sequential_search.benchmark.in
+QUANTIZATION=u8
+FILTER=true

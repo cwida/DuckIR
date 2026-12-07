@@ -1,0 +1,7 @@
+# name: benchmark/vss/filtered_search/range_90/u8.benchmark
+# description: filtered search on the last 90% of the rows (rowid range), one statement per query, with u8 quantization
+# group: [vss]
+
+template benchmark/vss/sequential_search.benchmark.in
+QUANTIZATION=u8
+FILTER=rowid > getvariable('n_rows') // 10
