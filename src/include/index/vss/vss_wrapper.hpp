@@ -719,9 +719,15 @@ public:
 				persist_with_unwritten_deletes = true;
 			}
 			row_group->persisted_chain = writer.Finish();
-			// A copy of the temporary chain has the cache's layout; a new chain gets its value when paged below.
-			row_group->persisted_resident_bytes =
-			    copy_temporary_chain && row_group->cluster_cache ? row_group->cluster_cache->GetClusterDataStart() : 0;
+			// A copy of the temporary chain has the cache's layout. A chain the index wrote ends with its paged data,
+			// unless the write ran out of memory (an empty chain, which the directory leaves out).
+			if (copy_temporary_chain && row_group->cluster_cache) {
+				row_group->persisted_resident_bytes = row_group->cluster_cache->GetClusterDataStart();
+			} else {
+				const auto chain_bytes = row_group->persisted_chain.num_bytes;
+				const auto paged_bytes = row_group->index->GetPagedDataSizeInBytes();
+				row_group->persisted_resident_bytes = chain_bytes > paged_bytes ? chain_bytes - paged_bytes : 0;
+			}
 			if (!persist_with_unwritten_deletes) {
 				row_group->temporary_chain = VSSTemporaryChain();
 				row_group->num_unwritten_deletes = 0;

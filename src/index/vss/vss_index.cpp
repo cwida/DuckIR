@@ -101,6 +101,9 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	Value cluster_paging_setting;
 	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cluster_paging", cluster_paging_setting);
 	cluster_paging = cluster_paging_setting.IsNull() || cluster_paging_setting.GetValue<bool>();
+	Value paging_counters_setting;
+	db.GetDatabase().TryGetCurrentSetting("duckir_vss_paging_counters", paging_counters_setting);
+	record_paging_counters = !paging_counters_setting.IsNull() && paging_counters_setting.GetValue<bool>();
 
 	auto &block_manager = table_io_manager.GetIndexBlockManager();
 	allocator = make_uniq<FixedSizeAllocator>(VSSBlockChain::GetSegmentSize(block_manager), block_manager);
@@ -145,9 +148,6 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		vss_wrapper->CreatePruner();
 		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
 	}
-	Value paging_counters_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_paging_counters", paging_counters_setting);
-	record_paging_counters = !paging_counters_setting.IsNull() && paging_counters_setting.GetValue<bool>();
 	Value cache_tiers_setting;
 	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cache_tiers", cache_tiers_setting);
 	cache_tiers = cache_tiers_setting.IsNull() || cache_tiers_setting.GetValue<bool>();
@@ -1162,6 +1162,7 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
 		                             directory.num_dimensions, num_dimensions);
 	}
 	PrefetchResidentData(*reader, directory);
+	reader->counters.enabled = record_paging_counters;
 	// A directory written to the WAL has no rotation.
 	if (directory.rotation.num_bytes > 0) {
 		const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;

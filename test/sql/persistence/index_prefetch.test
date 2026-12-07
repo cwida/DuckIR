@@ -14,9 +14,9 @@ ATTACH '{TEST_DIR}/index_prefetch.db' AS p (ROW_GROUP_SIZE 8192);
 statement ok
 SET checkpoint_threshold = '10GB';
 
-# Eight full row groups, indexed in u8 and in u4 (which also persists its SAQ model).
+# Eight full row groups and a partial one (the open row group, which a checkpoint writes from memory), indexed in u8 and in u4 (which also persists its SAQ model).
 statement ok
-CREATE TABLE p.t AS SELECT id, emb::FLOAT[128] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 65536;
+CREATE TABLE p.t AS SELECT id, emb::FLOAT[128] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 70000;
 
 statement ok
 CREATE TABLE p.t4 AS FROM p.t;
@@ -48,7 +48,7 @@ ATTACH '{TEST_DIR}/index_prefetch.db' AS p (ROW_GROUP_SIZE 8192);
 statement ok
 SET storage_block_prefetch = 'remote_only';
 
-# Not prefetched, the row groups read their resident data themselves.
+# Not prefetched, the load reads the rotation, the SAQ model and the row groups' resident data itself (blocks_read counts them all, from the rotation on).
 query II
 SELECT index_name, blocks_read > 0 FROM duckir_vss_index_info() ORDER BY index_name;
 ----
@@ -63,7 +63,7 @@ ATTACH '{TEST_DIR}/index_prefetch.db' AS p (ROW_GROUP_SIZE 8192);
 statement ok
 SET storage_block_prefetch = 'always_prefetch';
 
-# Prefetched, every block of it is in memory when the row groups load.
+# Prefetched, every block of them is in memory when the load reads it, also the open row group's.
 query II
 SELECT index_name, blocks_read FROM duckir_vss_index_info() ORDER BY index_name;
 ----
