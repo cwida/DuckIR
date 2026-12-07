@@ -29,7 +29,8 @@ build/release/duckdb                                       # shell with DuckIR l
 
 1. `make format-check` is clean.
 2. The release build has no new warnings.
-3. All tests pass; new behaviour has a sqllogictest (refactors and perf tuning rely on the existing suite).
+3. All tests pass. New behaviour has a sqllogictest. A bug fix has a regression test, run before the fix: it fails on
+   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite.
 4. Optimizer, operator, or plan changes: the affected test dirs also pass on debug (debug verifies plans).
 5. `make tidy-check` is clean: once, at the end; skip it when no C++ changed.
 6. This file still matches the code.
