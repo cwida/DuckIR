@@ -1,7 +1,0 @@
-# name: benchmark/vss/cold_start_prefetch/f32.benchmark
-# description: cold start search with async block prefetch on local files (storage_block_prefetch = always_prefetch), with f32 quantization
-# group: [vss]
-
-template benchmark/vss/cold_start/cold_start.benchmark.in
-QUANTIZATION=f32
-PREFETCH=always_prefetch

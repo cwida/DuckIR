@@ -1,7 +1,0 @@
-# name: benchmark/vss/unfiltered_search/f32.benchmark
-# description: unfiltered search, one statement per query, with f32 quantization
-# group: [vss]
-
-template benchmark/vss/sequential_search.benchmark.in
-QUANTIZATION=f32
-FILTER=true

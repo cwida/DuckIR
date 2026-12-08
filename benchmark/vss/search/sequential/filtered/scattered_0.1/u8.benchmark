@@ -1,0 +1,7 @@
+# name: benchmark/vss/search/sequential/filtered/scattered_0.1/u8.benchmark
+# description: filtered search on every 1000th row (rowid % 1000 = 0, written with < because template values cannot hold =), one statement per query, with u8 quantization
+# group: [vss]
+
+template benchmark/vss/search/sequential/sequential_search.benchmark.in
+QUANTIZATION=u8
+FILTER=rowid % 1000 < 1

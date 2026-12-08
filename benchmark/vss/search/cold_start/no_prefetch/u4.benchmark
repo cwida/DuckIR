@@ -1,0 +1,7 @@
+# name: benchmark/vss/search/cold_start/no_prefetch/u4.benchmark
+# description: cold start search without prefetch on local files (storage_block_prefetch = remote_only, the default), with u4 quantization
+# group: [vss]
+
+template benchmark/vss/search/cold_start/cold_start.benchmark.in
+QUANTIZATION=u4
+PREFETCH=remote_only

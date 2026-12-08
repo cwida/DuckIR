@@ -1,0 +1,6 @@
+# name: benchmark/vss/search/batch/u4.benchmark
+# description: batch search (one LATERAL join) with u4 quantization
+# group: [vss]
+
+template benchmark/vss/search/batch/batch_search.benchmark.in
+QUANTIZATION=u4

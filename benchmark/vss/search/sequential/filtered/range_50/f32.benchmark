@@ -1,0 +1,7 @@
+# name: benchmark/vss/search/sequential/filtered/range_50/f32.benchmark
+# description: filtered search on the last 50% of the rows (rowid range), one statement per query, with f32 quantization
+# group: [vss]
+
+template benchmark/vss/search/sequential/sequential_search.benchmark.in
+QUANTIZATION=f32
+FILTER=rowid > getvariable('n_rows') // 2

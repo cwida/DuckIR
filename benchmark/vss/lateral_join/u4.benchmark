@@ -1,6 +1,0 @@
-# name: benchmark/vss/lateral_join/u4.benchmark
-# description: lateral join search with u4 quantization
-# group: [vss]
-
-template benchmark/vss/lateral_join/lateral_join.benchmark.in
-QUANTIZATION=u4

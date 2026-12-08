@@ -1,7 +1,0 @@
-# name: benchmark/vss/filtered_search/range_0.1/u4.benchmark
-# description: filtered search on the last 0.1% of the rows (rowid range), one statement per query, with u4 quantization
-# group: [vss]
-
-template benchmark/vss/sequential_search.benchmark.in
-QUANTIZATION=u4
-FILTER=rowid > getvariable('n_rows') * 999 // 1000

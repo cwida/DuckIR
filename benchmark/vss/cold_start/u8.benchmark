@@ -1,7 +1,0 @@
-# name: benchmark/vss/cold_start/u8.benchmark
-# description: cold start search with u8 quantization
-# group: [vss]
-
-template benchmark/vss/cold_start/cold_start.benchmark.in
-QUANTIZATION=u8
-PREFETCH=remote_only
