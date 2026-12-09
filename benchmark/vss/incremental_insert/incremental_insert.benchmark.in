@@ -1,0 +1,67 @@
+# name: benchmark/vss/incremental_insert/incremental_insert.benchmark.in
+# description: 17 INSERTs of 1/16 row group each, every one followed by a sync, that grow an indexed table from 1/32 row group short of one row group until it fills a second one: appends to the open row group, its close, a new Flat row group, its promotion to IVF and its splits
+# group: [vss]
+
+name Incremental insert and sync DUCKIR_VSS ${QUANTIZATION}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/sift1m.benchmark.in
+
+load
+ATTACH '${BENCHMARK_DIR}/sift1m.duckdb' AS sift1m;
+CREATE TABLE IF NOT EXISTS sift1m.base AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '${sift1m_train}';
+ATTACH '${BENCHMARK_DIR}/vss_incremental_insert_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${sift1m_row_group_size});
+USE vss;
+SET checkpoint_threshold = '10GB';
+CREATE OR REPLACE TEMP MACRO insert_batch(n) AS TABLE
+FROM sift1m.base
+WHERE id >= ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + n * (${sift1m_row_group_size} // 16)
+  AND id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32 + (n + 1) * (${sift1m_row_group_size} // 16);
+CREATE OR REPLACE TABLE vectors AS FROM sift1m.base WHERE id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
+
+run
+INSERT INTO vectors FROM insert_batch(0);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(1);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(2);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(3);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(4);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(5);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(6);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(7);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(8);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(9);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(10);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(11);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(12);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(13);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(14);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(15);
+CALL duckir_vss_sync_index('vectors_index');
+INSERT INTO vectors FROM insert_batch(16);
+CALL duckir_vss_sync_index('vectors_index');
+
+cleanup
+CREATE OR REPLACE TABLE vectors AS FROM sift1m.base WHERE id < ${sift1m_row_group_size} - ${sift1m_row_group_size} // 32;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');

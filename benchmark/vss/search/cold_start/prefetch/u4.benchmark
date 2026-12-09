@@ -1,0 +1,7 @@
+# name: benchmark/vss/search/cold_start/prefetch/u4.benchmark
+# description: cold start search with async block prefetch on local files (storage_block_prefetch = always_prefetch), with u4 quantization
+# group: [vss]
+
+template benchmark/vss/search/cold_start/cold_start.benchmark.in
+QUANTIZATION=u4
+PREFETCH=always_prefetch

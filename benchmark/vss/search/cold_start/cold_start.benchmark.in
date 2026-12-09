@@ -1,0 +1,37 @@
+# name: benchmark/vss/search/cold_start/cold_start.benchmark.in
+# description: ATTACH of a checkpointed database plus its first top-10 search (load and cleanup DETACH it, untimed), on an index over the first sift1m_rows SIFT1M vectors plus half a row group: the search binds the index (directory, resident data, reconcile) and reads its clusters from a cold cache, with storage_block_prefetch set to PREFETCH. The OS page cache stays warm
+# group: [vss]
+
+name Cold start search DUCKIR_VSS ${QUANTIZATION}, storage_block_prefetch ${PREFETCH}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/sift1m.benchmark.in
+
+load
+ATTACH '${BENCHMARK_DIR}/sift1m.duckdb' AS sift1m;
+CREATE TABLE IF NOT EXISTS sift1m.base AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '${sift1m_train}';
+CREATE TABLE IF NOT EXISTS sift1m.queries AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '${sift1m_test}' WHERE idx < 1000;
+ATTACH '${BENCHMARK_DIR}/vss_cold_start_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${sift1m_row_group_size});
+USE vss;
+SET checkpoint_threshold = '10GB';
+SET storage_block_prefetch = '${PREFETCH}';
+CREATE OR REPLACE TABLE vectors AS FROM sift1m.base WHERE id < ${sift1m_rows} + ${sift1m_row_group_size} // 2;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
+CHECKPOINT;
+SET VARIABLE q1 = (SELECT duckir_vss_encode_query(embedding::VARCHAR) FROM sift1m.queries WHERE id = 0);
+USE memory;
+DETACH vss;
+
+run
+ATTACH '${BENCHMARK_DIR}/vss_cold_start_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${sift1m_row_group_size});
+USE vss;
+SELECT id FROM vectors ORDER BY array_distance(embedding, getvariable('q1')) LIMIT 10;
+
+cleanup
+USE memory;
+DETACH vss;

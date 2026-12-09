@@ -1,0 +1,6 @@
+# name: benchmark/vss/incremental_insert/f32.benchmark
+# description: incremental insert with f32 quantization
+# group: [vss]
+
+template benchmark/vss/incremental_insert/incremental_insert.benchmark.in
+QUANTIZATION=f32

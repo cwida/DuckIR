@@ -1,0 +1,7 @@
+# name: benchmark/vss/search/sequential/filtered/scattered_1/u4.benchmark
+# description: filtered search on every 100th row (rowid % 100 = 0, written with < because template values cannot hold =), one statement per query, with u4 quantization
+# group: [vss]
+
+template benchmark/vss/search/sequential/sequential_search.benchmark.in
+QUANTIZATION=u4
+FILTER=rowid % 100 < 1
