@@ -19,9 +19,17 @@ Types of changes:
 
 -->
 
-### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.3.0...HEAD)
+### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.4.0...HEAD)
 
-- Removed `Index Size` from the `EXPLAIN` output of DuckIR's index scans due to excessive overhead. Use `CALL duckir_vss_index_info();` and `FROM duckdb_memory();` to print (memory-related) index metadata.
+
+
+### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
+
+> 2026-12-09
+
+- Improved filtered search performance (range predicates benefit most) [(#114)](https://github.com/cwida/DuckIR/pull/114).
+- Improved performance of loading a persisted index from remote storage [(#107)](https://github.com/cwida/DuckIR/pull/107).
+- Removed `Index Size` from the `EXPLAIN` output of DuckIR's index scans. Use `CALL duckir_vss_index_info();` and `FROM duckdb_memory();` to print (memory-related) index metadata [(#108)](https://github.com/cwida/DuckIR/pull/108).
 
 ### [v0.3.0](https://github.com/cwida/DuckIR/compare/v0.2.0...v0.3.0)
 
