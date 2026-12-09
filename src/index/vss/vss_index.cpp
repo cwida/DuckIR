@@ -1,6 +1,8 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -96,6 +98,13 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	                                      ? PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED
 	                                      : CLUSTER_SKETCH_CHECK_MAP.at(cluster_sketch_check_setting.ToString());
 
+	Value cluster_paging_setting;
+	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cluster_paging", cluster_paging_setting);
+	cluster_paging = cluster_paging_setting.IsNull() || cluster_paging_setting.GetValue<bool>();
+	Value paging_counters_setting;
+	db.GetDatabase().TryGetCurrentSetting("duckir_vss_paging_counters", paging_counters_setting);
+	record_paging_counters = !paging_counters_setting.IsNull() && paging_counters_setting.GetValue<bool>();
+
 	auto &block_manager = table_io_manager.GetIndexBlockManager();
 	allocator = make_uniq<FixedSizeAllocator>(VSSBlockChain::GetSegmentSize(block_manager), block_manager);
 	// A persisted index keeps its rotation. Its row groups are loaded once the wrapper exists. If its storage cannot be
@@ -139,12 +148,6 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		vss_wrapper->CreatePruner();
 		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
 	}
-	Value cluster_paging_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cluster_paging", cluster_paging_setting);
-	cluster_paging = cluster_paging_setting.IsNull() || cluster_paging_setting.GetValue<bool>();
-	Value paging_counters_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_paging_counters", paging_counters_setting);
-	record_paging_counters = !paging_counters_setting.IsNull() && paging_counters_setting.GetValue<bool>();
 	Value cache_tiers_setting;
 	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cache_tiers", cache_tiers_setting);
 	cache_tiers = cache_tiers_setting.IsNull() || cache_tiers_setting.GetValue<bool>();
@@ -1158,6 +1161,8 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
 		throw SerializationException("The DuckIR VSS index \"%s\" was persisted with %u dimensions instead of %u", name,
 		                             directory.num_dimensions, num_dimensions);
 	}
+	PrefetchResidentData(*reader, directory);
+	reader->counters.enabled = record_paging_counters;
 	// A directory written to the WAL has no rotation.
 	if (directory.rotation.num_bytes > 0) {
 		const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
@@ -1175,6 +1180,39 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
 		saq_model_chain = reader->Finish();
 	}
 	return reader;
+}
+
+// Runs one of the buffer manager's prefetch tasks on a TaskExecutor.
+class VSSPrefetchTask : public BaseExecutorTask {
+public:
+	VSSPrefetchTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p)
+	    : BaseExecutorTask(executor), task(std::move(task_p)) {
+	}
+	void ExecuteTask() override {
+		task->Execute();
+	}
+
+private:
+	unique_ptr<AsyncTask> task;
+};
+
+// DuckDB reads each run of adjacent blocks at once and skips what does not fit in memory, which the load then reads.
+void VSSIndex::PrefetchResidentData(VSSBlockChainReader &reader, const VSSDirectory &directory) {
+	if (!cluster_paging || !table_io_manager.GetIndexBlockManager().Prefetch()) {
+		return;
+	}
+	vector<shared_ptr<BlockHandle>> handles;
+	unordered_set<block_id_t> seen;
+	reader.GetBlockHandles(directory.rotation, directory.rotation.num_bytes, handles, seen);
+	reader.GetBlockHandles(directory.saq_model, directory.saq_model.num_bytes, handles, seen);
+	for (const auto &entry : directory.row_groups) {
+		reader.GetBlockHandles(entry.chain, entry.resident_bytes, handles, seen);
+	}
+	TaskExecutor executor(TaskScheduler::GetScheduler(db.GetDatabase()), TaskSchedulerType::ASYNC);
+	for (auto &task : buffer_manager.CreatePrefetchTasks(QueryContext(), handles)) {
+		executor.ScheduleTask(make_uniq<VSSPrefetchTask>(executor, std::move(task)));
+	}
+	executor.WorkOnTasks();
 }
 
 // Reserves each row group's self-managed memory as it loads, so DuckDB evicts other data while the index grows. PDX's
@@ -1317,8 +1355,8 @@ IndexStorageInfo VSSIndex::SerializeToDisk(QueryContext context,
 
 	VSSDirectory directory;
 	directory.num_dimensions = static_cast<uint32_t>(GetNumDimensions());
-	directory.rotation = VSSBlockChain {rotation_chain.head, rotation_chain.num_bytes, {}};
-	directory.saq_model = VSSBlockChain {saq_model_chain.head, saq_model_chain.num_bytes, {}};
+	directory.rotation = rotation_chain;
+	directory.saq_model = saq_model_chain;
 	AddRowGroupEntries(directory);
 	WriteDirectory(directory);
 	WritePartialBlocks(context);

@@ -133,6 +133,24 @@ void VSSBlockChainReader::ReadRange(const VSSBlockChain &chain_p, idx_t offset, 
 	}
 }
 
+void VSSBlockChainReader::GetBlockHandles(const VSSBlockChain &chain_p, const idx_t num_bytes,
+                                          vector<shared_ptr<BlockHandle>> &handles,
+                                          unordered_set<block_id_t> &seen) const {
+	const idx_t payload_size = segment_size - SEGMENT_HEADER_SIZE;
+	const idx_t bytes = MinValue(num_bytes, chain_p.num_bytes);
+	const idx_t num_segments = MinValue<idx_t>(chain_p.segments.size(), (bytes + payload_size - 1) / payload_size);
+	for (idx_t i = 0; i < num_segments; i++) {
+		const auto entry = block_pointers_by_buffer_id.find(chain_p.segments[i].GetBufferId());
+		if (entry == block_pointers_by_buffer_id.end()) {
+			throw SerializationException("DuckIR VSS index storage points to a buffer that does not exist");
+		}
+		const auto block_id = entry->second.block_id;
+		if (seen.insert(block_id).second) {
+			handles.push_back(block_manager.RegisterBlock(block_id));
+		}
+	}
+}
+
 // Like VSSBlockChainReader::ReadRange, with whole blocks of block_size bytes and no segment header.
 void VSSTemporaryChain::ReadRange(BufferManager &buffer_manager, idx_t offset, idx_t size, char *dst) const {
 	if (offset + size > num_bytes) {
@@ -488,6 +506,7 @@ void VSSDirectory::Write(std::ostream &out) const {
 		PDX::WriteValue(out, row_group.row_start);
 		PDX::WriteValue(out, row_group.row_end);
 		WriteChain(out, row_group.chain);
+		PDX::WriteValue(out, row_group.resident_bytes);
 	}
 }
 
@@ -503,6 +522,7 @@ VSSDirectory VSSDirectory::Read(std::istream &in) {
 		row_group.row_start = PDX::ReadValue<row_t>(reader);
 		row_group.row_end = PDX::ReadValue<row_t>(reader);
 		row_group.chain = ReadChain(reader);
+		row_group.resident_bytes = PDX::ReadValue<idx_t>(reader);
 	}
 	return directory;
 }

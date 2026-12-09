@@ -3,6 +3,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/execution/index/fixed_size_allocator.hpp"
 #include "duckdb/execution/index/index_pointer.hpp"
@@ -94,6 +95,9 @@ public:
 	void ReadRange(const VSSBlockChain &chain, idx_t offset, idx_t size, char *dst) const;
 	// A checkpoint can move the allocator's buffers to other blocks.
 	void UpdateBlockPointers(const FixedSizeAllocatorInfo &allocator_info);
+	// Appends a handle for each block that holds the chain's first num_bytes and is not in seen yet. Reads nothing.
+	void GetBlockHandles(const VSSBlockChain &chain, idx_t num_bytes, vector<shared_ptr<BlockHandle>> &handles,
+	                     unordered_set<block_id_t> &seen) const;
 
 	mutable VSSPagingCounters counters;
 	bool cache_tiers = false;
@@ -174,6 +178,9 @@ public:
 	void Bind(const PDX::IPDXIndex &index, const VSSBlockChain &chain, idx_t cluster_data_start);
 	void Bind(const PDX::IPDXIndex &index, const VSSTemporaryChain &chain, idx_t cluster_data_start);
 	void MoveHomeToPersistedChain(const VSSBlockChain &chain);
+	idx_t GetClusterDataStart() const {
+		return cluster_data_start;
+	}
 
 	const char *Acquire(uint32_t cluster_id) override;
 	void Release(uint32_t cluster_id) override;
@@ -229,7 +236,7 @@ private:
 	atomic<idx_t> sketch_acquires_since_decay {0};
 };
 
-static constexpr uint32_t VSS_STORAGE_VERSION = 8;
+static constexpr uint32_t VSS_STORAGE_VERSION = 9;
 
 // A checkpoint syncs the database file each time the row group chains it wrote add up 256 MiB.
 static constexpr idx_t MAX_UNSYNCED_CHECKPOINT_BYTES = 256ULL * 1024 * 1024;
@@ -240,6 +247,8 @@ struct VSSDirectory {
 		row_t row_start;
 		row_t row_end;
 		VSSBlockChain chain;
+		// The bytes of the chain before its cluster data, which a load reads (0 if unknown).
+		idx_t resident_bytes = 0;
 	};
 
 	uint32_t num_dimensions = 0;
