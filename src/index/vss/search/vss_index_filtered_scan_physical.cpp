@@ -172,13 +172,16 @@ static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &
 		clusters_access_order = index.GetClustersAccessOrderForRowGroup(
 		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.ranking_query.get());
 	});
-	auto search_cursor = index.BeginSearchForRowGroup(
-	    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap, &passing_rowids,
-	    &clusters_access_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
 	const auto row_group_range = index.GetRowGroupRange(row_group_idx);
+	const auto row_group_rows = static_cast<idx_t>(row_group_range.end - row_group_range.start);
+	// Every row id in the row group's range passed, so all of its indexed rows did: search it unfiltered.
+	const bool all_rows_pass = passing_rowids.size() == row_group_rows;
+	auto search_cursor = index.BeginSearchForRowGroup(row_group_idx, g_sink.preprocessed_query_embedding.get(),
+	                                                  g_sink.limit, g_sink.top_k_heap,
+	                                                  all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order,
+	                                                  g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
 	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.partitions_to_probe_per_row_group_on_first_iteration,
-	                                             static_cast<idx_t>(row_group_range.end - row_group_range.start),
-	                                             passing_rowids.size()));
+	                                             row_group_rows, passing_rowids.size()));
 	return search_cursor;
 }
 
