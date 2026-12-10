@@ -69,3 +69,5 @@ We have tested DuckIR using the full MS MARCO v2.1 corpus, embedded by Cohere, a
 
 All searches are measured cold at recall@10 = 0.95.
 Note: With only 8 GiB of memory, we had to set DuckDB's `memory_limit` slightly below its default (6 GiB instead of 6.4 GiB). This is because DuckDB's allocator doesn't count towards `memory_limit` what `jemalloc` actually uses to allocate our blocks on Linux. 
+
+See the full benchmarks here: https://www.lkuffo.com/duckir-vector-search-duckdb/

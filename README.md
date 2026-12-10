@@ -15,6 +15,7 @@
     <a href="https://duckdb.org/community_extensions/extensions/duckir"><img src="https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fduckdb%2Fcommunity-extensions%2Fmain%2Fextensions%2Fduckir%2Fdescription.yml&query=%24.extension.version&label=version&prefix=v" alt="Published version" /></a>
     <a href="https://duckdb.org/community_extensions/extensions/duckir"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fcommunity-extensions.duckdb.org%2Fdownloads-last-week.json&query=%24.duckir&label=downloads%2Fweek&color=yellow" alt="Weekly download count" /></a>
     <a href="https://github.com/cwida/DuckIR/blob/main/LICENSE"><img src="https://img.shields.io/github/license/cwida/DuckIR" alt="License" /></a>
+    <a href="https://discord.gg/3F4y4EYaVf"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join DuckIR Discord" /></a>
     <a href="https://github.com/cwida/DuckIR/stargazers"><img src="https://img.shields.io/github/stars/cwida/DuckIR" alt="GitHub stars" /></a>
 </div>
 
@@ -63,7 +64,9 @@ duckdb-vss is the official DuckDB extension for vector search. Here is how DuckI
 
 ### From Hugging Face to DuckIR
 
-1. Start a [DuckDB](https://duckdb.org/installation) v2.0.0 shell instance.
+Click [here](https://shell.duckdb.org/#queries=v0,INSTALL-duckir-FROM-community~,LOAD-duckir~,%20%20-Create-a-table-with-an-empty-vector-index%0ACREATE-TABLE-movies-(%0A--title-VARCHAR%2C%0A--genres-VARCHAR%5B%5D%2C%0A--rating-DOUBLE%2C%0A--embedding-FLOAT%5B1536%5D%0A)~,CREATE-INDEX-movies_idx-ON-movies-USING-DUCKIR_VSS-(embedding)-WITH-(metric-%3D-'cosine')~,%20%20-Insert-the-data-directly-from-Hugging-Face-(downloading-the-data-takes-a-few-seconds).-The-index-updates-alongside-the-table.%0AINSERT-INTO-movies%0A--SELECT-title%2C-genres%2C-imdb.rating%2C-plot_embedding%3A%3AFLOAT%5B1536%5D%0A--FROM-'hf%3A%2F%2Fdatasets%2FMongoDB%2Fembedded_movies%40%3Bparquet%2Fdefault%2Ftrain%2F0000.parquet'~,%20%20-Run-a-filtered-vector-search.-The-filters-are-evaluated-first%2C-pushing-down-the-predicates-whenever-possible.%0ASET-VARIABLE-q-%3D-(SELECT-embedding-FROM-movies-WHERE-title-%3D-'The-Matrix')~,SELECT-title%2C-genres%2C-rating%0AFROM-movies%0AWHERE-list_contains(genres%2C-'Comedy')-AND-rating-%3E-7%0AORDER-BY-array_cosine_distance(embedding%2C-getvariable('q'))%0ALIMIT-5~) to watch the magic happen 🪄. This link will open the DuckDB CLI in your browser and automatically run DuckIR in your browser. Alternatively, follow these instructions:
+
+1. Start a [DuckDB](https://duckdb.org/installation) v2.0.0 shell instance. Or, open [the browser DuckDB CLI](https://shell.duckdb.org/)
 
     ```bash
     duckdb
