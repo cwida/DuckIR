@@ -584,6 +584,10 @@ public:
 		return vss_wrapper->GetRotationMatrix();
 	}
 
+	PDX::ADSamplingPruner &GetPruner() {
+		return vss_wrapper->GetPruner();
+	}
+
 	// Warning: modifies the input_embeddings.
 	void PreprocessEmbeddings(float *const input_embeddings, float *const output_embeddings,
 	                          const size_t num_embeddings, PDX::ParallelExecutor *const executor = nullptr) const {
