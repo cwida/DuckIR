@@ -2,7 +2,7 @@
 
 DuckIR builds on Linux (x86, ARM), macOS, Windows (x86) and Wasm. Our CI builds it for all of them on every push (except Windows with MinGW and multithreaded Wasm), and runs the tests on Linux x86, macOS ARM and Windows. We develop on macOS and Linux, so the steps below are for those two.
 
-DuckIR builds against **DuckDB v2.0.1**, pinned by the `duckdb` submodule.
+DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit determines the DuckDB version (e.g., v2.0.0) that the extension supports. We recommend [duckman])(https://github.com/NiclasHaderer/duckdb-version-manager) for managing locally installed DuckDB versions.
 
 ## Prerequisites
 
@@ -47,7 +47,7 @@ cd DuckIR
 GEN=ninja DUCKDB_VERSION=v2.0.1 make
 ```
 
-`DUCKDB_VERSION` labels the build with DuckDB's release version. Without it, DuckDB labels a source build with its commit hash, and a released DuckDB v2.0.1 refuses to load the extension.
+`DUCKDB_VERSION` labels the build with DuckDB's release version. Without it, DuckDB labels a source build with its commit hash, and an official DuckDB release will refuse to load the extension.
 
 `make` runs an optimized `release` build. The first build also compiles DuckDB, so it takes a few minutes. It produces:
 

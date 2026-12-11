@@ -1,6 +1,8 @@
 # AGENTS.md
 
-DuckIR is a DuckDB v2.0.1 extension. `CREATE INDEX … USING DUCKIR_VSS (<FLOAT[d] col>)` builds a PDX IVF index
+DuckIR is a DuckDB extension. DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit (tag) determines the DuckDB version (e.g., v2.0.1) that the extension supports. As an example, in this AGENTS.md file, we assume we're targeting v2.0.1.
+
+`CREATE INDEX … USING DUCKIR_VSS (<FLOAT[d] col>)` builds a PDX IVF index
 (`f32`, `u8`, or `u4` = SAQ 4-bit); the optimizer answers `ORDER BY array_distance|array_cosine_distance(col, q)
 LIMIT k` with it.
 
@@ -41,6 +43,7 @@ build/release/duckdb                                       # shell with DuckIR l
 - Before editing, say what changes in which files. New names (symbols, files, settings, EXPLAIN labels): propose 2-3,
   the user picks.
 - Minimal, additive changes; no whole-class rewrites unless asked.
+- For large or complex changes, suggest how the change can be (optionally) decomposed into multiple commits or PRs, to improve readability for reviewers.
 - Debug in scratch Python outside the repo (`allow_unsigned_extensions`, then `LOAD` the built `.duckdb_extension`);
   edit src/ only for the change. Test error paths with unittest: the wheel can't catch a Homebrew-libc++ build's throws.
 - `duckdb/`, `extension-ci-tools/`, and `build/*/_deps/` are read-only. PDX changes land in the PDX repo, then a
@@ -50,15 +53,15 @@ build/release/duckdb                                       # shell with DuckIR l
   `template <class UPPER_CASE>`. Its machinery before anything hand-rolled: the buffer manager for memory, the task
   scheduler for parallelism (`DuckDBParallelExecutor`), Sink/Source operators and the sync's `TableRangeScanner` and
   `VSSIndex::Sink` for row flows, its exceptions and settings. Deviate only where PDX's interfaces force it.
-- Comments: only where a name or the logic isn't self-explanatory; then one short sentence (what or why). Mechanism
-  goes in the PR description or this file.
+- Comments: only where a name or the logic isn't self-explanatory; then a short sentence or paragraph (what and/or why). Explanation of the mechanism goes in the PR description or this file.
 - Performance: report each number once, naming the bottleneck.
-- Benchmarks: how a query vector is sent sets the per-statement overhead (ARRAY literal ~580 µs, BLOB variable
+- Benchmarks: how a query vector is sent sets the per-statement overhead (see OPTIMIZATION_GUIDE.md; ARRAY literal ~580 µs, BLOB variable
   ~140 µs). Prefer BLOBs: `duckir_vss_encode_query()` into a `SET VARIABLE` outside the timed part, read with
   `getvariable`, or raw float32 bytes bound to `?`. A scalar subquery as the query vector skips the index.
 - DuckDB bumps, only to a version the user names: `scripts/bump-duckdb.py vX.Y.Z --no-commit` (it commits otherwise);
   move the extension-ci-tools pins and revisit `vcpkg_commit` by hand. Then recheck every line of this file against the
   new version: many rules are facts about DuckDB's internals.
+- When making changes that affect / are visible to users, document this in the CHANGELOG.md file (probably under the "Unreleased" section) as part of the commit and/or PR. Keep it short and focused; refer to the PR. See that file for additional guidance. Releases are handled manually.
 
 ## Vocabulary (use it in code, comments, and messages)
 
@@ -74,7 +77,7 @@ build/release/duckdb                                       # shell with DuckIR l
 
 ## Rules by area
 
-Read an area's rules before changing it: each prevents a crash, a deadlock, or undoing a measured choice.
+Read an area's rules before changing it: each prevents a crash, a deadlock, or undoing a measured choice. Suggest adjustments if information here or comments have become stale.
 
 ### Never invalidate the database
 
