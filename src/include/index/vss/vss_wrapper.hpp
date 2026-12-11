@@ -152,6 +152,9 @@ public:
 	const float *GetRotationMatrix() const {
 		return rotation_matrix.get();
 	}
+	PDX::ADSamplingPruner &GetPruner() {
+		return *pruner;
+	}
 	const PDX::SAQModel *GetSAQModel() const {
 		return saq_model ? &saq_model.value() : nullptr;
 	}
