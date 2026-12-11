@@ -63,7 +63,7 @@ private:
 	// uses `DEFAULT_N_PROBE`. At query time the 'duckir_vss_n_probe' runtime
 	// setting will take precedence over the n_probe saved here.
 	const uint32_t n_probe;
-	// Seed that currently affects the random rotation matrix generation.
+	// Seed of a new index's rotation, its k-means and its u4 fit.
 	const int32_t seed;
 
 	// The clusters of a row group that still receives rows split at this size: the
@@ -76,33 +76,33 @@ private:
 
 protected:
 	PDX::MemoryAllocator &memory_allocator;
-	unique_ptr<float[]> rotation_matrix;
 	unique_ptr<PDX::ADSamplingPruner> pruner;
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
 	VSSWrapper(PDX::Quantization quantization, PDX::DistanceMetric distance_metric, uint32_t num_dimensions,
 	           uint32_t n_probe, int32_t seed, uint32_t max_cluster_size, bool build_cluster_sketches,
-	           PDX::ClusterSketchCheck cluster_sketch_check, unique_ptr<float[]> rotation_matrix_p,
+	           PDX::ClusterSketchCheck cluster_sketch_check, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
 	    : num_dimensions(num_dimensions), is_normalized(PDX::DistanceMetricRequiresNormalization(distance_metric)),
 	      distance_metric(distance_metric), quantization(quantization), n_probe(n_probe), seed(seed),
 	      max_cluster_size(max_cluster_size), build_cluster_sketches(build_cluster_sketches),
-	      cluster_sketch_check(cluster_sketch_check), memory_allocator(memory_allocator),
-	      rotation_matrix(std::move(rotation_matrix_p)), saq_model(std::move(saq_model_p)) {
-		if (!rotation_matrix) {
-			if (quantization == PDX::Quantization::SAQ) {
-				rotation_matrix = GenerateIdentityRotationMatrix(num_dimensions);
-			} else {
-				rotation_matrix = GenerateRandomRotationMatrix(num_dimensions, seed);
-			}
-		}
+	      cluster_sketch_check(cluster_sketch_check), memory_allocator(memory_allocator), pruner(std::move(pruner_p)),
+	      saq_model(std::move(saq_model_p)) {
 	}
 	virtual ~VSSWrapper() = default;
 
 	void CreatePruner() {
-		pruner =
-		    make_uniq<PDX::ADSamplingPruner>(num_dimensions, rotation_matrix.get(), num_dimensions, &memory_allocator);
+		if (pruner) {
+			return;
+		}
+		if (quantization == PDX::Quantization::SAQ) {
+			const auto identity = GenerateIdentityRotationMatrix(num_dimensions);
+			pruner =
+			    make_uniq<PDX::ADSamplingPruner>(num_dimensions, identity.get(), num_dimensions, &memory_allocator);
+		} else {
+			pruner = make_uniq<PDX::ADSamplingPruner>(num_dimensions, seed, &memory_allocator);
+		}
 	}
 
 	// In place, when the distance metric needs it.
@@ -148,9 +148,6 @@ public:
 	}
 	PDX::ClusterSketchCheck GetClusterSketchCheck() const {
 		return cluster_sketch_check;
-	}
-	const float *GetRotationMatrix() const {
-		return rotation_matrix.get();
 	}
 	PDX::ADSamplingPruner &GetPruner() {
 		return *pruner;
@@ -277,10 +274,10 @@ public:
 	VSSWrapperParallel(PDX::DistanceMetric distance_metric, uint32_t num_dimensions, uint32_t n_probe, int32_t seed,
 	                   uint32_t max_cluster_size, bool build_cluster_sketches,
 	                   PDX::ClusterSketchCheck cluster_sketch_check, idx_t row_group_size,
-	                   unique_ptr<float[]> rotation_matrix, std::optional<PDX::SAQModel> saq_model,
+	                   unique_ptr<PDX::ADSamplingPruner> pruner, std::optional<PDX::SAQModel> saq_model,
 	                   PDX::MemoryAllocator &memory_allocator)
 	    : VSSWrapper(Q, distance_metric, num_dimensions, n_probe, seed, max_cluster_size, build_cluster_sketches,
-	                 cluster_sketch_check, std::move(rotation_matrix), std::move(saq_model), memory_allocator),
+	                 cluster_sketch_check, std::move(pruner), std::move(saq_model), memory_allocator),
 	      row_group_size(row_group_size) {
 	}
 
@@ -299,9 +296,7 @@ public:
 		skmeans::SerialExecutor serial_executor;
 		auto fit = PDX::SAQQuantizer::Fit(rows, num_rows, d, SAQ_BITS_PER_DIMENSION, static_cast<uint32_t>(GetSeed()),
 		                                  executor ? *executor : serial_executor, memory_allocator);
-		auto fitted_rotation = make_uniq_array<float>(static_cast<size_t>(d) * d);
-		memcpy(fitted_rotation.get(), fit.rotation.get(), static_cast<size_t>(d) * d * sizeof(float));
-		auto fitted_pruner = make_uniq<PDX::ADSamplingPruner>(d, fitted_rotation.get(), d, &memory_allocator);
+		auto fitted_pruner = make_uniq<PDX::ADSamplingPruner>(d, fit.rotation.get(), d, &memory_allocator);
 		std::vector<std::unique_ptr<PDX::IPDXIndex>> rotated_flat_indexes(row_groups.size());
 		for (idx_t i = 0; i < row_groups.size(); i++) {
 			const auto &row_group = *row_groups[i];
@@ -338,7 +333,6 @@ public:
 			}
 		}
 		pruner = std::move(fitted_pruner);
-		rotation_matrix = std::move(fitted_rotation);
 		saq_model = std::move(fit.model);
 	}
 
@@ -859,10 +853,8 @@ public:
 	}
 
 	uint64_t GetInMemorySizeInBytes() const override {
-		// The rotation matrix, the pruner's copy of it and the SAQ model.
-		uint64_t in_memory_size_in_bytes =
-		    sizeof(*this) + 2 * static_cast<uint64_t>(GetNumDimensions()) * GetNumDimensions() * sizeof(float) +
-		    (saq_model ? saq_model->GetInMemorySizeInBytes() : 0);
+		uint64_t in_memory_size_in_bytes = sizeof(*this) + (pruner ? pruner->GetInMemorySizeInBytes() : 0) +
+		                                   (saq_model ? saq_model->GetInMemorySizeInBytes() : 0);
 		for (const auto &row_group : row_groups) {
 			in_memory_size_in_bytes += row_group->GetInMemorySizeInBytes();
 		}
@@ -870,10 +862,10 @@ public:
 	}
 
 	uint64_t GetSelfManagedMemorySizeInBytes() const override {
-		// The rotation matrix and the SAQ model. The pruner's copy of the rotation comes from the memory allocator.
-		uint64_t self_managed_bytes = sizeof(*this) +
-		                              static_cast<uint64_t>(GetNumDimensions()) * GetNumDimensions() * sizeof(float) +
-		                              (saq_model ? saq_model->GetInMemorySizeInBytes() : 0);
+		// The pruner's dense rotation comes from the memory allocator.
+		uint64_t self_managed_bytes =
+		    sizeof(*this) + (pruner ? pruner->GetInMemorySizeInBytes() - pruner->GetAllocatedSizeInBytes() : 0) +
+		    (saq_model ? saq_model->GetInMemorySizeInBytes() : 0);
 		for (const auto &row_group : row_groups) {
 			self_managed_bytes += row_group->GetSelfManagedMemorySizeInBytes();
 		}

@@ -177,13 +177,13 @@ private:
 	bool cache_tiers = false;
 	// How the index's memory counts toward memory_limit (the tags of duckdb_memory()):
 	// - ALLOCATOR: every buffer PDX and SuperKMeans allocate, through this allocator on DuckDB's buffer allocator,
-	//   which counts it as it is allocated: cluster data, the pruners' copies of the rotation matrix, build and
-	//   maintenance scratch, the join's on-the-fly indexes.
-	// - EXTENSION: the rest of the index (its self-managed memory: the rotation matrix, centroids, the row-id map,
-	//   tombstones, struct sizes), which DuckDB cannot see, reserved by UpdateReservedMemory (and the join's on-the-fly
-	//   indexes' self-managed memory by the join); plus the DuckDB buffers allocated with this tag (temporary chains,
-	//   cached clusters, the row-group embeddings of builds and syncs). And, in the session that created the index,
-	//   DuckDB's metadata for the segments CREATE INDEX scanned.
+	//   which counts it as it is allocated: cluster data, the pruner's dense rotation, build and maintenance scratch,
+	//   the join's on-the-fly indexes.
+	// - EXTENSION: the rest of the index (its self-managed memory: the pruner's FHT rotation, centroids, the
+	//   row-id map, tombstones, struct sizes), which DuckDB cannot see, reserved by UpdateReservedMemory (and
+	//   the join's on-the-fly indexes' self-managed memory by the join); plus the DuckDB buffers allocated with
+	//   this tag (temporary chains, cached clusters, the row-group embeddings of builds and syncs). And, in the
+	//   session that created the index, DuckDB's metadata for the segments CREATE INDEX scanned.
 	// In-memory size (GetInMemorySizeInBytes) = allocated (PDX's GetAllocatedSizeInBytes) + self-managed
 	// (GetSelfManagedMemorySizeInBytes). Only the self-managed memory is reserved, so no byte counts twice.
 	// Declared before the wrapper, whose PDX buffers it frees.
@@ -350,7 +350,7 @@ private:
 	// Reads the directory, the rotation and the SAQ model of a persisted index. The returned reader
 	// then reads the row groups' chains.
 	unique_ptr<VSSBlockChainReader> OpenStorage(const IndexStorageInfo &info, uint32_t num_dimensions,
-	                                            VSSDirectory &directory, unique_ptr<float[]> &rotation_matrix,
+	                                            VSSDirectory &directory, unique_ptr<PDX::ADSamplingPruner> &pruner,
 	                                            std::optional<PDX::SAQModel> &saq_model);
 	// Reads the blocks of the rotation, the SAQ model and each row group's resident data in parallel, on DuckDB's async
 	// I/O threads, so that loading them finds them in memory. Only where DuckDB prefetches (storage_block_prefetch).
@@ -578,10 +578,6 @@ public:
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {
 		return memory_allocator;
-	}
-
-	const float *GetRotationMatrix() const {
-		return vss_wrapper->GetRotationMatrix();
 	}
 
 	PDX::ADSamplingPruner &GetPruner() {

@@ -9,9 +9,10 @@ load {TEST_DIR}/index_bind_error_main.db
 statement ok
 ATTACH '{TEST_DIR}/index_bind_error.db' AS b;
 
-# Its rotation and pruner (2 x 4096 x 4096 floats, 128 MB) do not fit in the limit below.
+# 4100 is not a multiple of 32, so the rotation is a dense matrix on every platform (the FHT rotation, a few KB, needs
+# one). Restoring it (4100 x 4100 floats, read and then copied: 128 MB) does not fit in the limit below.
 statement ok
-CREATE TABLE b.t AS SELECT range AS id, list_transform(range(4096), lambda x: random())::FLOAT[4096] AS emb FROM range(1000);
+CREATE TABLE b.t AS SELECT range AS id, list_transform(range(4100), lambda x: random())::FLOAT[4100] AS emb FROM range(1000);
 
 statement ok
 CREATE INDEX t_idx ON b.t USING DUCKIR_VSS (emb) WITH (quantization = 'f32');
@@ -33,7 +34,7 @@ SET VARIABLE query_emb = (SELECT emb FROM b.t WHERE id = 0);
 statement error
 SELECT id FROM b.t ORDER BY array_distance(emb, getvariable('query_emb')) LIMIT 1;
 ----
-Out of Memory Error: failed to reserve memory
+Out of Memory Error: failed to allocate data
 
 # The table stays usable: binding its indexes again does not wait for the failed bind.
 statement ok
@@ -42,7 +43,7 @@ DELETE FROM b.t WHERE id = 1;
 statement error
 SELECT id FROM b.t ORDER BY array_distance(emb, getvariable('query_emb')) LIMIT 1;
 ----
-Out of Memory Error: failed to reserve memory
+Out of Memory Error: failed to allocate data
 
 statement ok
 SET memory_limit = '1GB';
