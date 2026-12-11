@@ -554,10 +554,11 @@ SELECT count(*) FROM join_result;
 ----
 100
 
+# <= 4 allows for 2 neighbors lost (recall that in DuckIR n_probe 0 is not exact search because of probabilistic pruning)
 query I
-SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
+SELECT count(*) <= 4 FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
 ----
-0
+true
 
 endloop
 
@@ -571,10 +572,11 @@ SET duckir_vss_on_the_fly_indexing_threshold = 10000;
 statement ok
 CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t WHERE t.id % 2 = 0 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
 
+# <= 4 allows for 2 neighbors lost (recall that in DuckIR n_probe 0 is not exact search because of probabilistic pruning)
 query I
-SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
+SELECT count(*) <= 4 FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
 ----
-0
+true
 
 statement ok
 RESET duckir_vss_experimental_on_the_fly_indexing;
