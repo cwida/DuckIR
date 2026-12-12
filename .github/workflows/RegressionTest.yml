@@ -50,6 +50,11 @@ jobs:
           # are the sources, the build files, the submodules, and the DuckDB, extension-ci-tools and vcpkg pins in
           # MainDistributionPipeline.yml.
           git fetch --quiet --no-tags --no-recurse-submodules --depth=40 origin "$BASE_SHA"
+          # When the PR bumps DuckDB, the base's extension also needs its own benchmark_runner from the same run.
+          same_duckdb=false
+          if git diff --quiet "$BASE_SHA" HEAD -- duckdb; then
+            same_duckdb=true
+          fi
           # Assignments, not for-loop word lists, so that set -e stops on a failed git or gh call.
           commits="$(git rev-list --first-parent --max-count=40 "$BASE_SHA")"
           for commit in $commits; do
@@ -65,24 +70,30 @@ jobs:
               --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | .databaseId')"
             for run_id in $run_ids; do
               # A failed download can leave files behind.
-              rm -rf artifacts/base
+              rm -rf artifacts/base artifacts/base-runner
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern 'duckir-*-extension-linux_amd64' \
-                --dir artifacts/base; then
+                --dir artifacts/base &&
+                ( $same_duckdb || gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name benchmark-runner \
+                  --dir artifacts/base-runner ); then
                 echo "The base's extension is from run $run_id of $commit."
                 exit 0
               fi
             done
           done
-          echo "::error::No linux_amd64 extension of the base commit $BASE_SHA, nor of an earlier commit that builds the same extension. Re-run this job once its pipeline run has built one. If that run was cancelled or its artifacts expired, run Main Extension Distribution Pipeline manually on main (workflow_dispatch) and re-run this job once it has built the extension; if main has moved on since, merge main into the PR instead."
+          echo "::error::No linux_amd64 extension (and benchmark runner, on a DuckDB bump) of the base commit $BASE_SHA, nor of an earlier commit that builds the same extension. Re-run this job once its pipeline run has built one. If that run was cancelled or its artifacts expired, run Main Extension Distribution Pipeline manually on main (workflow_dispatch) and re-run this job once it has built the extension; if main has moved on since, merge main into the PR instead."
           exit 1
 
       # The layout test_runner.py expects: the extension in the repository directory next to each runner.
       - name: Lay out the base and the PR
         run: |
-          chmod +x artifacts/runner/benchmark_runner
           for side in base pr; do
+            runner="artifacts/runner/benchmark_runner"
+            if [ "$side" = base ] && [ -f artifacts/base-runner/benchmark_runner ]; then
+              runner="artifacts/base-runner/benchmark_runner"
+            fi
+            chmod +x "$runner"
             mkdir -p "build/$side/release/benchmark" "build/$side/release/repository/duckdb/linux_amd64"
-            cp artifacts/runner/benchmark_runner "build/$side/release/benchmark/"
+            cp "$runner" "build/$side/release/benchmark/"
             cp "$(find "artifacts/$side" -name duckir.duckdb_extension)" \
               "build/$side/release/repository/duckdb/linux_amd64/"
           done
