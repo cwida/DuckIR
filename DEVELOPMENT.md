@@ -2,7 +2,7 @@
 
 DuckIR builds on Linux (x86, ARM), macOS, Windows (x86) and Wasm. Our CI builds it for all of them on every push (except Windows with MinGW and multithreaded Wasm), and runs the tests on Linux x86, macOS ARM and Windows. We develop on macOS and Linux, so the steps below are for those two.
 
-DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit determines the DuckDB version (e.g., v2.0.0) that the extension supports. We recommend [duckman])(https://github.com/NiclasHaderer/duckdb-version-manager) for managing locally installed DuckDB versions.
+DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit determines the DuckDB version (e.g., v2.0.0) that the extension supports. We recommend [duckman](https://github.com/NiclasHaderer/duckdb-version-manager) for managing locally installed DuckDB versions.
 
 ## Prerequisites
 
@@ -117,7 +117,10 @@ On Linux, pass the binary instead: `make tidy-check TIDY_BINARY=clang-tidy-18`.
 
 ## FAQ
 
-- **I pulled the latest commits, and now the build fails.** Did they bump a submodule (e.g., DuckDB)? Then `git status` shows `modified: duckdb (new commits)`. Run `git submodule update --init --recursive` from the repository root.
+- **I pulled the latest commits, and now the build fails.** Were any of the
+  submodules (e.g., DuckDB) bumped by another maintainer? Then your submodules
+  might be out of date; `git status` will show `modified: duckdb (new commits)`.
+  Run `git submodule update --init --recursive` from the repository root.
 
 ## Publishing
 
@@ -125,18 +128,28 @@ On Linux, pass the binary instead: `make tidy-check TIDY_BINARY=clang-tidy-18`.
 
 We currently follow the [pre-release extension](https://duckdb.org/docs/2.0/extensions/versioning_of_extensions#pre-release-extensions) versioning approach.
 
-We document extension changes in the [CHANGELOG.md](CHANGELOG.md).
+We document user-visible extension changes in the [CHANGELOG.md](CHANGELOG.md).
 
 ### Release process
 
 DuckIR maintainers can release new versions.
 
-1. Determine the release commit (we need the commit sha `X`; specifying this is optional, we default to the latest commit on `main`).
-2. Determine the new version to bump to v`Y` (e.g., v0.1.1).
-3. Update the [CHANGELOG.md](CHANGELOG.md) to ensure it has a section for v`Y`.
-     - You might want to make some CHANGELOG updates and create a commit on `main` (e.g., `docs: prepare CHANGELOG.md for vY`).
+1. (Optional) Determine the release commit (we need the commit sha `X`; if unspecified, we default to the latest commit on `main`).
+2. Determine the new version to bump to `Y` (e.g., `v0.1.1`).
+3. Update the [CHANGELOG.md](CHANGELOG.md) to ensure it has a section for `Y`.
+     - You might want to make some CHANGELOG updates and create a commit on `main` (e.g., `docs: prepare CHANGELOG.md for Y`).
 4. Trigger the [ReleaseNewVersion.yml](https://github.com/cwida/DuckIR/actions/workflows/ReleaseNewVersion.yml) workflow.
-     - This will perform validity checks, create a git tag, create a GitHub release, and prepare a duckdb/community-extensions bump commit and PR.
-5. The ReleaseNewVersion workflow will generate a URL to open a PR. Click it.
+     - This will perform validity checks, create a git tag, create a GitHub release, and prepare a duckdb/community-extensions bump commit and pull request.
+5. The ReleaseNewVersion workflow will generate a URL to open a pull request.
+   Click it. The pull request will apply the required changes to the
+   duckdb/community-extensions repository
+   ([example](https://github.com/duckdb/community-extensions/pull/3940)).
+     - The ReleaseNewVersion workflow, besides the version bump, will mirror any
+       other changes made in the
+       [docs/ce](https://github.com/cwida/DuckIR/tree/main/docs/ce) folder. This
+       allows us to keep the source of truth of all of our documentation changes
+       in the DuckIR repo, with them automatically applied/copied to the
+       upstream [duckir community-extensions directory](https://github.com/duckdb/community-extensions/tree/main/extensions/duckir)
+       during a new version release.
 
 Maintainers can find more details about the setup in [cwida/DuckIR-Internal/issues/124](https://github.com/cwida/DuckIR-Internal/issues/124).
