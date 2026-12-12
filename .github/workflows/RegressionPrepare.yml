@@ -36,7 +36,7 @@ jobs:
             echo "prepare=true" >> "$GITHUB_OUTPUT"
           elif git diff --name-only "${BASE_REF}...HEAD" |
             # When you change the build inputs regex, make sure to update the list in RegressionTest.yml as well.
-            grep -qE '^(src/|benchmark/|\.github/regression/|\.github/settings\.env$|CMakeLists\.txt$|extension_config\.cmake$|vcpkg\.json$)' &&
+            grep -qE '^(src/|benchmark/|\.github/regression/|\.github/settings\.env$|CMakeLists\.txt$|extension_config\.cmake$|vcpkg\.json$|Makefile$|extension-ci-tools$|\.github/workflows/MainDistributionPipeline\.yml$)' &&
             [ "$(git rev-parse HEAD:duckdb)" = "$(git rev-parse "${BASE_REF}:duckdb")" ]; then
             echo "prepare=true" >> "$GITHUB_OUTPUT"
             echo "run_regression=true" >> "$GITHUB_OUTPUT"
