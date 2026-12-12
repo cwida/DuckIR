@@ -20,12 +20,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Tag and GitHub release
+  prepare:
+    name: Validate and ensure CI
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Create the tag and release.
-      actions: read # Check CI status of the release commit.
+      contents: read # Checkout the repo and query the live HEAD of main.
+      actions: write # Check, trigger, and wait for MainDistributionPipeline on main.
     outputs:
       version: ${{ steps.validate.outputs.version }}
       sha: ${{ steps.validate.outputs.sha }}
@@ -86,20 +86,7 @@ jobs:
             echo "prev_tag=$prev_tag"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check CI passed on the release commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ steps.validate.outputs.sha }}
-        run: |
-          # duckdb/community-extensions builds from this exact commit, so it must be green here.
-          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml \
-            --commit "$SHA" --status success --limit 1 --json databaseId --jq 'length')
-          if [[ "$passed" -eq 0 ]]; then
-            echo "::error::No successful MainDistributionPipeline run for $SHA. Wait for it (or fix it) and retry."
-            exit 1
-          fi
-
-      - name: Build release notes
+      - name: Check CHANGELOG.md has release section
         env:
           VERSION: ${{ steps.validate.outputs.version }}
         run: |
@@ -108,6 +95,102 @@ jobs:
             echo "::error::CHANGELOG.md has no '$heading' section. Add it on main first."
             exit 1
           fi
+
+      - name: Ensure CI passed on the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          # duckdb/community-extensions builds from this exact commit, so it must be green here.
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml \
+            --commit "$SHA" --limit 20 --json databaseId,status,conclusion,url)
+
+          success_url=$(jq -r '[.[] | select(.status == "completed" and .conclusion == "success")][0].url // empty' <<< "$runs")
+          if [[ -n "$success_url" ]]; then
+            echo "MainDistributionPipeline already passed for $SHA ($success_url)."
+            exit 0
+          fi
+
+          run_id=$(jq -r '[.[] | select(.status != "completed")][0].databaseId // empty' <<< "$runs")
+          run_url=$(jq -r '[.[] | select(.status != "completed")][0].url // empty' <<< "$runs")
+
+          if [[ -z "$run_id" ]]; then
+            failed_url=$(jq -r '.[0].url // empty' <<< "$runs")
+            if [[ -n "$failed_url" ]]; then
+              failed_conclusion=$(jq -r '.[0].conclusion // empty' <<< "$runs")
+              echo "::error::Latest MainDistributionPipeline run for $SHA finished with '$failed_conclusion' ($failed_url). Fix or manually re-run it and retry."
+              exit 1
+            fi
+
+            main_head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [[ "$SHA" != "$main_head" ]]; then
+              echo "::error::No MainDistributionPipeline run exists for $SHA, and it is not the HEAD of main ($main_head). Automatic triggering is only possible at the HEAD of main; please manually trigger MainDistributionPipeline for $SHA (e.g. from a branch or tag pointing to it) and retry."
+              exit 1
+            fi
+
+            echo "No MainDistributionPipeline run found for $SHA (HEAD of main). Triggering one..."
+            gh workflow run MainDistributionPipeline.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+            for _ in $(seq 1 24); do
+              sleep 5
+              dispatched=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml \
+                --commit "$SHA" --limit 5 --json databaseId,url)
+              run_id=$(jq -r '.[0].databaseId // empty' <<< "$dispatched")
+              run_url=$(jq -r '.[0].url // empty' <<< "$dispatched")
+              if [[ -n "$run_id" ]]; then
+                break
+              fi
+            done
+            if [[ -z "$run_id" ]]; then
+              echo "::error::Triggered MainDistributionPipeline on main, but no run appeared for $SHA within 2 minutes (did main advance during dispatch?). Check the Actions tab and retry."
+              exit 1
+            fi
+          fi
+
+          # Poll every 10s (360 req/hr) rather than gh run watch's 3s default to stay well within
+          # GITHUB_TOKEN's 1,000 req/hr limit on long builds.
+          echo "Waiting for MainDistributionPipeline run $run_id ($run_url)..."
+          last_status=""
+          api_failures=0
+          while true; do
+            if run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>&1); then
+              api_failures=0
+              status=$(jq -r '.status' <<< "$run_json")
+              conclusion=$(jq -r '.conclusion // empty' <<< "$run_json")
+              if [[ "$status" != "$last_status" ]]; then
+                echo "$(date -u +%H:%M:%SZ) status: $status"
+                last_status="$status"
+              fi
+              if [[ "$status" == "completed" ]]; then
+                if [[ "$conclusion" == "success" ]]; then
+                  echo "MainDistributionPipeline succeeded ($run_url)."
+                  exit 0
+                fi
+                echo "::error::MainDistributionPipeline run for $SHA finished with '$conclusion' ($run_url)."
+                exit 1
+              fi
+            else
+              api_failures=$((api_failures + 1))
+              echo "::warning::Transient API error checking run $run_id ($api_failures/5): $run_json"
+              if [[ "$api_failures" -ge 5 ]]; then
+                echo "::error::Failed to query MainDistributionPipeline run $run_id after 5 consecutive attempts."
+                exit 1
+              fi
+            fi
+            sleep 10
+          done
+
+  release:
+    name: Tag and GitHub release
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the tag and release.
+    steps:
+      - name: Build release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
           # GitHub's heading anchor drops the dots: v0.1.1 -> #v011. (Colliding versions such as
           # v0.1.11 and v0.11.1 would get a "-1" suffix on the lower heading; this is unhandled for now.)
           anchor="${VERSION//./}"
@@ -118,8 +201,8 @@ jobs:
       - name: Create tag and GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.validate.outputs.version }}
-          SHA: ${{ steps.validate.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
             --title "$VERSION" --notes-file notes.md
@@ -129,7 +212,7 @@ jobs:
   # A separate job so that it can be re-run on its own ("Re-run failed jobs") if the push fails.
   community-extensions:
     name: Push duckdb/community-extensions bump branch
-    needs: release
+    needs: [prepare, release]
     runs-on: ubuntu-latest
     environment: release # Holds COMMUNITY_EXTENSIONS_FORK_TOKEN; restricted to main.
     permissions:
@@ -137,15 +220,15 @@ jobs:
     env:
       UPSTREAM: duckdb/community-extensions
       FORK: Noorts/community-extensions
-      VERSION: ${{ needs.release.outputs.version }}
-      SHA: ${{ needs.release.outputs.sha }}
-      PREV_TAG: ${{ needs.release.outputs.prev_tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
     steps:
       # docs/community-extensions-mirror from the release commit, so the published description matches the released code.
       - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           path: duckir
           sparse-checkout: docs/community-extensions-mirror
           persist-credentials: false
