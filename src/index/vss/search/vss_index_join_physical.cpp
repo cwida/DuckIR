@@ -121,7 +121,6 @@ public:
 	vector<std::vector<size_t>> passing_row_ids_per_row_group;
 	vector<std::unique_ptr<PDX::PredicateEvaluator>> shared_predicate_evaluators;
 	// Built at Finalize over the passing rows: one Flat index (brute force) or IVF indexes.
-	std::unique_ptr<PDX::ADSamplingPruner> on_the_fly_indexes_pruner;
 	vector<std::unique_ptr<PDX::IPDXIndex>> on_the_fly_indexes;
 	vector<row_t> on_the_fly_indexes_row_ids;
 	idx_t on_the_fly_indexes_clusters_to_probe {0};
@@ -309,9 +308,6 @@ static bool BuildOnTheFlyIndexes(VSSIndexJoinSearch &search, const idx_t row_gro
 		    skmeans::AllocateBuffer<float>(search.index.GetMemoryAllocator(), max_rows_per_window * num_dimensions);
 		std::vector<size_t> positions(max_rows_per_window);
 
-		search.on_the_fly_indexes_pruner = std::make_unique<PDX::ADSamplingPruner>(
-		    num_dimensions, search.index.GetRotationMatrix(), &search.index.GetMemoryAllocator());
-
 		// A window of C clusters probes n_probe x sqrt(C / (clusters of a full row group)) of them, which keeps the
 		// recall of n_probe in the row groups; n_probe 0 (or all of a row group's clusters) probes all of them.
 		const idx_t num_clusters_for_full_row_group = VSSIndex::GetNumClustersForFullRowGroup();
@@ -341,11 +337,11 @@ static bool BuildOnTheFlyIndexes(VSSIndexJoinSearch &search, const idx_t row_gro
 			config.expect_appends = false;
 			std::unique_ptr<PDX::IPDXIndex> on_the_fly_index;
 			if (build_flat || window_rows < VSSWrapperF32::MIN_EMBEDDINGS_FOR_CLUSTERING) {
-				auto flat_index = std::make_unique<PDX::FlatIndex>(config, *search.on_the_fly_indexes_pruner);
+				auto flat_index = std::make_unique<PDX::FlatIndex>(config, search.index.GetPruner());
 				flat_index->BuildIndex(positions.data(), embeddings.get(), window_rows);
 				on_the_fly_index = std::move(flat_index);
 			} else {
-				auto ivf_index = std::make_unique<PDX::PDXIndexF32>(config, *search.on_the_fly_indexes_pruner);
+				auto ivf_index = std::make_unique<PDX::PDXIndexF32>(config, search.index.GetPruner());
 				ivf_index->BuildIndex(positions.data(), embeddings.get(), window_rows);
 				on_the_fly_index = std::move(ivf_index);
 			}
@@ -374,7 +370,6 @@ static bool BuildOnTheFlyIndexes(VSSIndexJoinSearch &search, const idx_t row_gro
 		search.on_the_fly_indexes.clear();
 		search.on_the_fly_indexes_row_ids.clear();
 		search.on_the_fly_indexes_clusters_to_probe = 0;
-		search.on_the_fly_indexes_pruner.reset();
 		return false;
 	}
 	return true;

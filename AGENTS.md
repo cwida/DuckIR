@@ -32,7 +32,7 @@ build/release/duckdb                                       # shell with DuckIR l
 1. `make format-check` is clean.
 2. The release build has no new warnings.
 3. All tests pass. New behaviour has a sqllogictest. A bug fix has a regression test, run before the fix: it fails on
-   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite.
+   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite. Before creating a new test, ask yourself: does an existing unit test already verify this behavior? 
 4. Optimizer, operator, or plan changes: the affected test dirs also pass on debug (debug verifies plans).
 5. `make tidy-check` is clean: once, at the end; skip it when no C++ changed.
 6. This file still matches the code.
@@ -119,7 +119,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 ### Mirrors and u4
 
 - One rotation and one pruner (`VSSWrapper::pruner`) rotate every query and fetched row (`PreprocessEmbeddings`), so
-  swapping them reaches every reader. Add no other copies (the join's on-the-fly indexes are the exception).
+  swapping them reaches every reader. Add no other copies.
+- PDX owns the rotation: `ADSamplingPruner(d, seed)` picks FHT or a dense matrix (platform-dependent).
 - u4 needs d >= 64. Mirrors stay Flat until the u4 fit: at CREATE INDEX for >= 2048 rows, else at the first sync that
   builds an IVF mirror. The fit rebuilds the Flats before it swaps, so a throw changes nothing. Only one fit runs at a
   time, never inside CREATE INDEX's concurrent builds.

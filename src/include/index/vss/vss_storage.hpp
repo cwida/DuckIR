@@ -236,7 +236,7 @@ private:
 	atomic<idx_t> sketch_acquires_since_decay {0};
 };
 
-static constexpr uint32_t VSS_STORAGE_VERSION = 9;
+static constexpr uint32_t VSS_STORAGE_VERSION = 10;
 
 // A checkpoint syncs the database file each time the row group chains it wrote add up 256 MiB.
 static constexpr idx_t MAX_UNSYNCED_CHECKPOINT_BYTES = 256ULL * 1024 * 1024;

@@ -108,18 +108,18 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	auto &block_manager = table_io_manager.GetIndexBlockManager();
 	allocator = make_uniq<FixedSizeAllocator>(VSSBlockChain::GetSegmentSize(block_manager), block_manager);
 	// A persisted index keeps its rotation. Its row groups are loaded once the wrapper exists. If its storage cannot be
-	// opened (bind_error), the wrapper gets the seed's rotation, only for planning until the error is raised.
+	// opened (bind_error), the wrapper gets no pruner.
 	VSSDirectory directory;
-	unique_ptr<float[]> rotation_matrix;
+	unique_ptr<PDX::ADSamplingPruner> pruner;
 	std::optional<PDX::SAQModel> saq_model;
 	if (persistence_info.IsValid()) {
 		persisted_storage_info = CopyStorageInfo(persistence_info);
 		try {
-			storage_reader = OpenStorage(persistence_info, static_cast<uint32_t>(num_dimensions), directory,
-			                             rotation_matrix, saq_model);
+			storage_reader =
+			    OpenStorage(persistence_info, static_cast<uint32_t>(num_dimensions), directory, pruner, saq_model);
 		} catch (std::exception &ex) {
 			bind_error = ErrorData(ex);
-			rotation_matrix.reset();
+			pruner.reset();
 			saq_model.reset();
 		}
 	}
@@ -130,20 +130,19 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 
 		vss_wrapper = make_uniq<VSSWrapperF32>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
 		                                       build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                       std::move(rotation_matrix), std::nullopt, memory_allocator);
+		                                       std::move(pruner), std::nullopt, memory_allocator);
 	} else if (quantization == PDX::Quantization::U8) {
 		vss_wrapper = make_uniq<VSSWrapperU8>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
 		                                      build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                      std::move(rotation_matrix), std::nullopt, memory_allocator);
+		                                      std::move(pruner), std::nullopt, memory_allocator);
 	} else if (quantization == PDX::Quantization::SAQ) {
 		vss_wrapper = make_uniq<VSSWrapperSAQ>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
 		                                       build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                       std::move(rotation_matrix), std::move(saq_model), memory_allocator);
+		                                       std::move(pruner), std::move(saq_model), memory_allocator);
 	} else {
 		throw InternalException("Unsupported quantization: %s", quantization);
 	}
-	// The rotation matrix and the pruner, before any row group. A persisted index creates and reserves them as it
-	// loads, below.
+	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
 	if (!persistence_info.IsValid()) {
 		vss_wrapper->CreatePruner();
 		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
@@ -1125,7 +1124,8 @@ VSSIndexPlanInfo VSSIndex::GetPlanInfo(const idx_t oid) const {
  ******************************************************************/
 
 unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &info, const uint32_t num_dimensions,
-                                                      VSSDirectory &directory, unique_ptr<float[]> &rotation_matrix,
+                                                      VSSDirectory &directory,
+                                                      unique_ptr<PDX::ADSamplingPruner> &pruner,
                                                       std::optional<PDX::SAQModel> &saq_model) {
 	const auto version = info.options.find("storage_version");
 	if (version == info.options.end() || version->second.GetValue<uint32_t>() != VSS_STORAGE_VERSION) {
@@ -1158,19 +1158,28 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
 	directory = VSSDirectory::Read(in);
 	directory_chain = reader->Finish();
 	if (directory.num_dimensions != num_dimensions) {
-		throw SerializationException("The DuckIR VSS index \"%s\" was persisted with %u dimensions instead of %u", name,
-		                             directory.num_dimensions, num_dimensions);
+		throw SerializationException("The DuckIR VSS index \"%s\" was persisted with %u dimensions instead of %u. DROP "
+		                             "INDEX and create it again.",
+		                             name, directory.num_dimensions, num_dimensions);
+	}
+	// If a row group exists without a rotator, we need to throw an error.
+	if (directory.rotation.num_bytes == 0 && !directory.row_groups.empty()) {
+		throw SerializationException(
+		    "The DuckIR VSS index \"%s\" has row groups but no rotation. DROP INDEX and create it again.", name);
 	}
 	PrefetchResidentData(*reader, directory);
 	reader->counters.enabled = record_paging_counters;
 	// A directory written to the WAL has no rotation.
 	if (directory.rotation.num_bytes > 0) {
-		const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
-		rotation_matrix = make_uniq_array<float>(num_values);
 		reader->Open(directory.rotation);
 		PDX::StreamReader rotation_reader {in};
-		rotation_reader.Read(rotation_matrix.get(), sizeof(float) * num_values);
+		pruner = unique_ptr<PDX::ADSamplingPruner>(PDX::ReadRotation(rotation_reader, memory_allocator).release());
 		rotation_chain = reader->Finish();
+		if (pruner->num_dimensions != num_dimensions) {
+			throw SerializationException("The DuckIR VSS index \"%s\" has a rotation of %u dimensions instead of %u. "
+			                             "DROP INDEX and create it again.",
+			                             name, pruner->num_dimensions, num_dimensions);
+		}
 	}
 	if (directory.saq_model.num_bytes > 0) {
 		reader->Open(directory.saq_model);
@@ -1339,11 +1348,9 @@ IndexStorageInfo VSSIndex::SerializeToDisk(QueryContext context,
 	}
 	// Written once, and again after a SAQ fit.
 	if (rotation_chain.segments.empty()) {
-		const auto num_dimensions = GetNumDimensions();
 		VSSBlockChainWriter writer(*allocator);
 		VSSChainOutputStream out(writer);
-		out.write(reinterpret_cast<const char *>(GetRotationMatrix()),
-		          static_cast<std::streamsize>(sizeof(float) * num_dimensions * num_dimensions));
+		PDX::WriteRotation(out, GetPruner());
 		rotation_chain = writer.Finish();
 	}
 	if (write_saq_model) {

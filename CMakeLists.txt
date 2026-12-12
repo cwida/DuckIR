@@ -20,14 +20,10 @@ find_package(Eigen3 REQUIRED)
 
 # PDX::PDX carries the PDX and SuperKMeans headers, their GEMM backend
 # (Accelerate on macOS, Eigen elsewhere) and the SIMD flags. The extension is a
-# distributed binary: portable flags (AVX2 on x86_64) and no FFTW. PDX's
-# parallel loops run on DuckDB's scheduler (DuckDBParallelExecutor) or serially,
-# so the libraries' default executor is the serial one: they start no threads of
-# their own.
+# distributed binary: portable flags (AVX2 on x86_64). PDX's parallel loops run
+# on DuckDB's scheduler (DuckDBParallelExecutor) or serially, so the libraries'
+# default executor is the serial one: they start no threads of their own.
 set(PDX_PORTABLE
-    ON
-    CACHE BOOL "" FORCE)
-set(PDX_SKIP_FFTW
     ON
     CACHE BOOL "" FORCE)
 set(SKMEANS_EXECUTOR
