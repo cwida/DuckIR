@@ -20,6 +20,10 @@
 
 - **`u4` is NOT drift resilient**: The SAQ index (`u4`) is data-aware: it is fitted once and never refitted. The fit happens at `CREATE INDEX` if the table already has at least 2,048 rows; otherwise, on the rows of the first local index promoted to IVF. Later rows are encoded with that fit, so a strong shift in the data might drop recall. This doesn't happen in `u8` or `f32`, where drift is naturally handled by the fact that `INSERT`s always go into the last row group.
 
+- **`DUCKIR_VSS` indexes are not backward compatible**: As we develop the extension, the index's on-disk storage format
+  will evolve. Loading a persisted index that is no longer compatible with the extension will raise an error message;
+  drop and recreate the index.
+
 ### Query shapes that run without an index:
 
 - `NULL` first orders (`NULLS FIRST`, or `SET default_null_order = 'nulls_first'`), descending orders
@@ -55,4 +59,3 @@
 You can check whether your query is currently being optimized by prepending the `EXPLAIN` keyword to your search query and checking if a `DUCKIR_VSS` or `Duckir Vss` operator is part of the query plan.
 
 See [#27](https://github.com/cwida/DuckIR/pull/27) for a full list of supported query shapes.
-

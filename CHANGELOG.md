@@ -22,6 +22,7 @@ Types of changes:
 ### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.4.0...HEAD)
 
 - Incorporated a faster FHT rotation for preprocessing. Storage version bump: 9 -> 10 [(#116)](https://github.com/cwida/DuckIR/pull/116).
+- Improved clarity of the incompatible index storage version error [(#117)](https://github.com/cwida/DuckIR/pull/117).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
