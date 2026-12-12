@@ -141,13 +141,13 @@ jobs:
       SHA: ${{ needs.release.outputs.sha }}
       PREV_TAG: ${{ needs.release.outputs.prev_tag }}
     steps:
-      # docs/ce from the release commit, so the published description matches the released code.
+      # docs/community-extensions-mirror from the release commit, so the published description matches the released code.
       - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.sha }}
           path: duckir
-          sparse-checkout: docs/ce
+          sparse-checkout: docs/community-extensions-mirror
           persist-credentials: false
 
       - name: Prepare bump commit
@@ -161,12 +161,12 @@ jobs:
 
           dir=extensions/duckir
           mkdir -p "$dir"
-          rsync -a --delete ../duckir/docs/ce/ "$dir/"
+          rsync -a --delete ../duckir/docs/community-extensions-mirror/ "$dir/"
 
           f="$dir/description.yml"
           for anchor in VERSION_ANCHOR_DO_NOT_CHANGE_HERE REF_ANCHOR_DO_NOT_CHANGE_HERE; do
             if [[ $(grep -c "$anchor" "$f") -ne 1 ]]; then
-              echo "::error::Expected exactly one $anchor in docs/ce/description.yml."
+              echo "::error::Expected exactly one $anchor in docs/community-extensions-mirror/description.yml."
               exit 1
             fi
           done
