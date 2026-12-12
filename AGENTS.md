@@ -32,7 +32,7 @@ build/release/duckdb                                       # shell with DuckIR l
 1. `make format-check` is clean.
 2. The release build has no new warnings.
 3. All tests pass. New behaviour has a sqllogictest. A bug fix has a regression test, run before the fix: it fails on
-   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite.
+   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite. Before creating a new test, ask yourself: does an existing unit test already verify this behavior? 
 4. Optimizer, operator, or plan changes: the affected test dirs also pass on debug (debug verifies plans).
 5. `make tidy-check` is clean: once, at the end; skip it when no C++ changed.
 6. This file still matches the code.
@@ -119,7 +119,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 ### Mirrors and u4
 
 - One rotation and one pruner (`VSSWrapper::pruner`) rotate every query and fetched row (`PreprocessEmbeddings`), so
-  swapping them reaches every reader. Add no other copies (the join's on-the-fly indexes are the exception).
+  swapping them reaches every reader. Add no other copies.
+- PDX owns the rotation: `ADSamplingPruner(d, seed)` picks FHT or a dense matrix (platform-dependent).
 - u4 needs d >= 64. Mirrors stay Flat until the u4 fit: at CREATE INDEX for >= 2048 rows, else at the first sync that
   builds an IVF mirror. The fit rebuilds the Flats before it swaps, so a throw changes nothing. Only one fit runs at a
   time, never inside CREATE INDEX's concurrent builds.
@@ -186,8 +187,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
   `require parquet` (if reading the asset), `require duckir`.
 - Setup: test/assets/sift-128-euclidean-245760.parquet (`id`, `emb`);
   `ATTACH '{TEST_DIR}/<name>.db' AS <name> (ROW_GROUP_SIZE 8192)`, `USE <name>`, `SET checkpoint_threshold = '10GB'`.
-- Compare against an unindexed copy (`CREATE TABLE t_bf AS FROM t`) in paired `query … nosort <label>` blocks. Exact
-  equality only with `quantization = 'f32', n_probe = 0` on the SIFT asset; u4 also varies with thread timing.
+- Compare against an unindexed copy (`CREATE TABLE t_bf AS FROM t`) in paired `query … nosort <label>` blocks. u4 also
+  varies with thread timing.
 - LATERAL: compare with single-query searches (`SET VARIABLE` + `getvariable`), two-way `EXCEPT ALL` count 0.
 - Plans: `physical_plan<TAB><REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*` (`.` matches newlines; `<!REGEX>:` negates). For
   parameters, `EXPLAIN (FORMAT json)` anchored on `"DuckIR VSS Index": "<idx>",\s*"Projections": …`.
