@@ -1129,10 +1129,12 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
                                                       std::optional<PDX::SAQModel> &saq_model) {
 	const auto version = info.options.find("storage_version");
 	if (version == info.options.end() || version->second.GetValue<uint32_t>() != VSS_STORAGE_VERSION) {
-		throw NotImplementedException(
-		    "The DuckIR VSS index \"%s\" was persisted in a storage format this version of the "
-		    "extension cannot read. Update the extension, or DROP INDEX and create it again.",
-		    name);
+		throw SerializationException(
+		    "The persisted DuckIR VSS index %s cannot be loaded. The persisted index's storage format version (%s) is "
+		    "incompatible with the storage version (%u) supported by this version of the DuckIR extension. Indexes are "
+		    "currently not backward compatible. Delete the index (DROP INDEX) and recreate it.",
+		    name, (version == info.options.end() ? "unknown" : to_string(version->second.GetValue<uint32_t>())),
+		    VSS_STORAGE_VERSION);
 	}
 	const auto &allocator_info = info.allocator_infos[0];
 	if (allocator_info.segment_size != allocator->GetSegmentSize()) {
