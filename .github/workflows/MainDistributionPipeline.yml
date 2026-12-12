@@ -4,7 +4,11 @@
 name: Main Extension Distribution Pipeline
 on:
   push:
+    paths-ignore: &paths_ignore
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore: *paths_ignore
   workflow_dispatch:
 
 concurrency:
