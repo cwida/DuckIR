@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "New version (e.g. v0.1.1)."
+        description: "The new version (e.g. v0.1.1; see DEVELOPMENT.md for versioning rules)."
         required: true
         type: string
       sha:
-        description: "Commit to release (default: latest main commit)"
+        description: "[Optional] The commit to release (if left blank, the latest main commit will be released (recommended); short and full SHA formats are both supported)."
         required: false
         type: string
 
