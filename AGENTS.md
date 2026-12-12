@@ -187,8 +187,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
   `require parquet` (if reading the asset), `require duckir`.
 - Setup: test/assets/sift-128-euclidean-245760.parquet (`id`, `emb`);
   `ATTACH '{TEST_DIR}/<name>.db' AS <name> (ROW_GROUP_SIZE 8192)`, `USE <name>`, `SET checkpoint_threshold = '10GB'`.
-- Compare against an unindexed copy (`CREATE TABLE t_bf AS FROM t`) in paired `query … nosort <label>` blocks. Exact
-  equality only with `quantization = 'f32', n_probe = 0` on the SIFT asset; u4 also varies with thread timing.
+- Compare against an unindexed copy (`CREATE TABLE t_bf AS FROM t`) in paired `query … nosort <label>` blocks. u4 also
+  varies with thread timing.
 - LATERAL: compare with single-query searches (`SET VARIABLE` + `getvariable`), two-way `EXCEPT ALL` count 0.
 - Plans: `physical_plan<TAB><REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*` (`.` matches newlines; `<!REGEX>:` negates). For
   parameters, `EXPLAIN (FORMAT json)` anchored on `"DuckIR VSS Index": "<idx>",\s*"Projections": …`.
