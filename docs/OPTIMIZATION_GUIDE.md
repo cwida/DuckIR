@@ -57,7 +57,7 @@ If your data fits in memory, you can deactivate our optimizations for out-of-cor
 
 ### Tuning `n_probe`
 
-`n_probe` determines how many clusters are probed **per row group**. The default value is 24. `n_probe` can be overridden per session with `SET duckir_vss_n_probe`. A value of `n_probe=0` probes all the data.
+`n_probe` determines how many clusters are probed **per row group**. The default value is 24. The index's `n_probe` option can be overridden per session with `SET duckir_vss_n_probe`. A value of `n_probe=0` probes all the data.
 
 What to expect from `n_probe` 24 → 96 with `u8`, with the index in memory:
 
