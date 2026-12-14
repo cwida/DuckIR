@@ -96,8 +96,9 @@ void VSSModule::RegisterSyncIndex(ExtensionLoader &loader) {
 	CreateTableFunctionInfo info(std::move(sync_function));
 	FunctionDescription desc;
 	desc.parameter_types = {LogicalType::VARCHAR};
-	desc.description = "Synchronize the index to force it to process its maintenance backlog. "
-	                   "Otherwise, the first search after a bulk load pays this indexing cost. "
+	desc.description = "Synchronizes the index to force it to process its maintenance/indexing backlog. "
+	                   "Otherwise, the first search after a bulk load pays this maintenance cost (see "
+	                   "https://github.com/cwida/DuckIR/blob/main/docs/MAINTENANCE.md). "
 	                   "Returns the index name and whether it had rows to index.";
 	desc.examples = {"CALL duckir_vss_sync_index('my_idx');"};
 	info.descriptions.push_back(std::move(desc));

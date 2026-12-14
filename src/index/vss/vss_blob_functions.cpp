@@ -337,8 +337,9 @@ void VSSBlobFunctions::Register(ExtensionLoader &loader) {
 	FunctionDescription encode_query_desc;
 	encode_query_desc.parameter_types = {LogicalType::VARCHAR};
 	encode_query_desc.description =
-	    "Reads a list literal written as a string and returns its float32 values as a BLOB. "
-	    "Use it as the query vector of a search. It bypasses the cost of binding a list literal element by element.";
+	    "Encodes a list of float32 values written as a string literal (i.e., a query vector) as a BLOB. This is meant "
+	    "to be used with the BLOB distance function overloads to reduce DuckDB's parsing overhead; see the "
+	    "documentation (https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).";
 	encode_query_desc.examples = {"SELECT id FROM t ORDER BY array_distance(embedding, duckir_vss_encode_query('[0.25, "
 	                              "0.79, -0.50]')) LIMIT 10;"};
 	encode_query_info.descriptions.push_back(std::move(encode_query_desc));
@@ -348,33 +349,39 @@ void VSSBlobFunctions::Register(ExtensionLoader &loader) {
 	RegisterDistanceOverloads<BlobDistanceOp>(
 	    loader, /*func_name=*/"array_distance",
 	    /*description=*/
-	    "Euclidean distance between a FLOAT[d] array and a query vector given as a BLOB of float32 values. "
-	    "DuckIR adds this BLOB overload, also as the <-> operator. The BLOB must hold exactly d float32 values.",
+	    "Calculates the Euclidean distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Intended to be used with the duckir_vss_encode_query function (or a bound BLOB "
+	    "parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
 	    /*example=*/
 	    "SELECT id FROM t ORDER BY array_distance(embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) LIMIT "
 	    "10;");
 	RegisterDistanceOverloads<BlobDistanceOp>(
 	    loader, /*func_name=*/"<->",
 	    /*description=*/
-	    "Euclidean distance between a FLOAT[d] array and a query vector given as a BLOB of float32 values. "
-	    "Operator form of the array_distance BLOB overload that DuckIR adds. The BLOB must hold exactly d float32 "
-	    "values.",
+	    "Calculates the Euclidean distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Operator form of array_distance. Intended to be used with the "
+	    "duckir_vss_encode_query function (or a bound BLOB parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
 	    /*example=*/
 	    "SELECT id FROM t ORDER BY embedding <-> duckir_vss_encode_query('[0.25, 0.79, -0.50]') LIMIT 10;");
 	RegisterDistanceOverloads<BlobCosineDistanceOp>(
 	    loader, /*func_name=*/"array_cosine_distance",
 	    /*description=*/
-	    "Cosine distance between a FLOAT[d] array and a query vector given as a BLOB of float32 values. "
-	    "DuckIR adds this BLOB overload, also as the <=> operator. The BLOB must hold exactly d float32 values.",
+	    "Calculates the cosine distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Intended to be used with the duckir_vss_encode_query function (or a bound BLOB "
+	    "parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
 	    /*example=*/
 	    "SELECT id FROM t ORDER BY array_cosine_distance(embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) "
 	    "LIMIT 10;");
 	RegisterDistanceOverloads<BlobCosineDistanceOp>(
 	    loader, /*func_name=*/"<=>",
 	    /*description=*/
-	    "Cosine distance between a FLOAT[d] array and a query vector given as a BLOB of float32 values. "
-	    "Operator form of the array_cosine_distance BLOB overload that DuckIR adds. The BLOB must hold exactly d "
-	    "float32 values.",
+	    "Calculates the cosine distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Operator form of array_cosine_distance. Intended to be used with the "
+	    "duckir_vss_encode_query function (or a bound BLOB parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
 	    /*example=*/
 	    "SELECT id FROM t ORDER BY embedding <=> duckir_vss_encode_query('[0.25, 0.79, -0.50]') LIMIT 10;");
 }
