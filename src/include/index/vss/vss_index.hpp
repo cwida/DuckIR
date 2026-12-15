@@ -429,6 +429,10 @@ public:
 	// The row ids the index's row group at row_group_idx covers.
 	VSSRowRange GetRowGroupRange(idx_t row_group_idx) const;
 
+	// Under the search guard. No filter if every row is visible, an empty filter if none are.
+	std::optional<std::vector<size_t>> GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
+	                                                    idx_t row_group_idx) const;
+
 	// Every row of the index's row group at row_group_idx was deleted.
 	bool IsEmptyRowGroup(idx_t row_group_idx) const;
 

@@ -45,6 +45,18 @@ public:
 	VSSIndexJoinSearch(ClientContext &context, const PhysicalVSSIndexJoin &op)
 	    : guard(AcquireSearchGuard(context, op.table, op.index_info.oid)), index(guard->index), limit(op.limit),
 	      buffer_manager(BufferManager::GetBufferManager(context)) {
+		shared_predicate_evaluators.resize(index.GetNumRowGroups());
+		// A filtered join already gets snapshot-visible row ids from its child. Otherwise share each row group's
+		// visibility filter across all query vectors.
+		if (!op.IsSink()) {
+			auto &transaction = DuckTransaction::Get(context, op.table.catalog);
+			auto &storage = op.table.GetStorage();
+			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
+				if (const auto rows = index.GetVisibleRowIds(transaction, storage, i)) {
+					shared_predicate_evaluators[i] = index.GetRowGroupIndex(i).CreateSharedPredicateEvaluator(*rows);
+				}
+			}
+		}
 		auto n_probe = index.GetEffectiveNProbe(context);
 		const idx_t max_num_clusters = index.GetMaxNumClusters();
 		clusters_to_probe_on_first_iteration =
@@ -418,7 +430,6 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 	const auto &passing_row_ids_per_row_group = search.passing_row_ids_per_row_group;
 	const bool any_row_passes = std::any_of(passing_row_ids_per_row_group.begin(), passing_row_ids_per_row_group.end(),
 	                                        [](const std::vector<size_t> &row_ids) { return !row_ids.empty(); });
-	search.shared_predicate_evaluators.resize(passing_row_ids_per_row_group.size());
 	// Without rows no query has neighbours.
 	if (!any_row_passes) {
 		return SinkFinalizeType::NO_OUTPUT_POSSIBLE;
@@ -615,12 +626,9 @@ static void ProbeNearestClustersAcrossRowGroups(const VSSIndexJoinSearch &search
 	state.clusters_ranked_across_row_groups.clear();
 	idx_t num_row_groups_searched = 0;
 	for (idx_t row_group_idx = 0; row_group_idx < search.index.GetNumRowGroups(); row_group_idx++) {
-		const PDX::PredicateEvaluator *evaluator = nullptr;
-		if (search.is_filtered) {
-			evaluator = search.shared_predicate_evaluators[row_group_idx].get();
-			if (!evaluator) {
-				continue;
-			}
+		const auto *evaluator = search.shared_predicate_evaluators[row_group_idx].get();
+		if (search.is_filtered && !evaluator) {
+			continue;
 		}
 		BeginSearchAndRankClusters(search, state, search.index.GetRowGroupIndex(row_group_idx), evaluator);
 		num_row_groups_searched++;
@@ -644,15 +652,15 @@ static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &
 static void ProbeNearestClustersPerRowGroup(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
 	for (idx_t row_group_idx = 0; row_group_idx < search.index.GetNumRowGroups(); row_group_idx++) {
 		unique_ptr<PDX::IIterativeSearch> search_cursor;
-		if (!search.is_filtered) {
+		const auto *evaluator = search.shared_predicate_evaluators[row_group_idx].get();
+		if (search.is_filtered && !evaluator) {
+			continue;
+		}
+		if (!evaluator) {
 			search_cursor =
 			    search.index.BeginSearchForRowGroup(row_group_idx, state.query.get(), search.limit, state.heap, nullptr,
 			                                        nullptr, state.ranking_query.get(), state.sketch_query_table.get());
 		} else {
-			const auto *evaluator = search.shared_predicate_evaluators[row_group_idx].get();
-			if (!evaluator) {
-				continue;
-			}
 			search_cursor = unique_ptr<PDX::IIterativeSearch>(
 			    search.index.GetRowGroupIndex(row_group_idx)
 			        .BeginIterativeSearchWithSharedEvaluator(state.query.get(), static_cast<uint32_t>(search.limit),
@@ -775,8 +783,7 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 	}
 
 	// One query per call: the nearest rows of the next input row's query (at most K, which fits in one chunk), with the
-	// input row's columns. Fetch skips the rows this transaction cannot see, so a query can have
-	// fewer rows; when none are left, the next input row is searched.
+	// input row's columns. Fetch still checks visibility before emitting the rows.
 	// TODO: Bulk search for IVF
 	auto &transaction = DuckTransaction::Get(context.client, table.catalog);
 	while (state.next_input_row < input.size()) {

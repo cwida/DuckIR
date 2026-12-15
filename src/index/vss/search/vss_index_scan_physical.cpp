@@ -25,7 +25,8 @@ class VSSScanGlobalSourceState : public GlobalSourceState {
 public:
 	VSSScanGlobalSourceState(ClientContext &context, const PhysicalVSSIndexScan &op,
 	                         const VSSIndexScanBindData &bind_data, const vector<ColumnIndex> &operator_column_ids)
-	    : context(context), op(op), limit(bind_data.limit),
+	    : context(context), op(op), table(bind_data.table.GetStorage()),
+	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)), limit(bind_data.limit),
 	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
 	      search_started(false), search_completed(false), vss_row_ids(nullptr), vss_row_ids_idx(0) {
 		// Set up column IDs for fetching data from storage.
@@ -38,7 +39,7 @@ public:
 		// Initialize the storage scan state.
 		local_storage_state.Initialize(column_ids, context, nullptr);
 		auto &local_storage = LocalStorage::Get(context, bind_data.table.catalog);
-		local_storage.InitializeScan(bind_data.table.GetStorage(), local_storage_state.local_state, nullptr);
+		local_storage.InitializeScan(table, local_storage_state.local_state, nullptr);
 	}
 
 	// Takes the guard when the index search starts.
@@ -70,6 +71,8 @@ public:
 
 	ClientContext &context;
 	const PhysicalVSSIndexScan &op;
+	DataTable &table;
+	DuckTransaction &transaction;
 	// The limit (the K in KNN search).
 	const idx_t limit;
 
@@ -109,9 +112,11 @@ public:
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		// The cursor goes before FinishTask, after which the search can end.
 		{
-			auto search_cursor = g_state.guard->index.BeginSearchForRowGroup(
-			    row_group_id, g_state.preprocessed_query_embedding.get(), g_state.limit, g_state.top_k_heap, nullptr,
-			    nullptr, g_state.ranking_query.get(), g_state.sketch_query_table.get());
+			auto &index = g_state.guard->index;
+			const auto rows = index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id);
+			auto search_cursor = index.BeginSearchForRowGroup(
+			    row_group_id, g_state.preprocessed_query_embedding.get(), g_state.limit, g_state.top_k_heap,
+			    rows ? &*rows : nullptr, nullptr, g_state.ranking_query.get(), g_state.sketch_query_table.get());
 			search_cursor->Next(g_state.num_clusters_to_probe_per_row_group);
 		}
 		event->FinishTask();
@@ -218,9 +223,8 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 	g_state.vss_row_ids_idx += num_results_to_emit;
 
 	// Fetch the data (visible to the transaction) from storage.
-	auto &transaction = DuckTransaction::Get(context.client, bind_data->table.catalog);
-	bind_data->table.GetStorage().Fetch(transaction, output_chunk, g_state.column_ids, row_ids_vector,
-	                                    num_results_to_emit, g_state.fetch_state);
+	g_state.table.Fetch(g_state.transaction, output_chunk, g_state.column_ids, row_ids_vector, num_results_to_emit,
+	                    g_state.fetch_state);
 
 	return SourceResultType::HAVE_MORE_OUTPUT;
 }
