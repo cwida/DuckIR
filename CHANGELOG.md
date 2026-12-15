@@ -24,6 +24,7 @@ Types of changes:
 - Incorporated a faster FHT rotation for preprocessing. Storage version bump: 9 -> 10 [(#116)](https://github.com/cwida/DuckIR/pull/116).
 - Improved clarity of the incompatible index storage version error [(#117)](https://github.com/cwida/DuckIR/pull/117).
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
+- Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
