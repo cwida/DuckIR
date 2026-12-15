@@ -871,6 +871,25 @@ VSSIndex::BeginSearchForRowGroup(const idx_t row_group_idx, const float *const p
 	});
 }
 
+std::unique_ptr<PDX::PassingRowMap> VSSIndex::CreatePassingRowMap(const idx_t row_group_idx) {
+	const auto row_group_range = GetRowGroupRange(row_group_idx);
+	return std::make_unique<PDX::PassingRowMap>(static_cast<size_t>(row_group_range.start),
+	                                            static_cast<size_t>(row_group_range.end - row_group_range.start),
+	                                            memory_allocator);
+}
+
+unique_ptr<PDX::IIterativeSearch> VSSIndex::BeginSearchForRowGroupWithRowMap(
+    const idx_t row_group_idx, const float *const preprocessed_query, const idx_t limit, PDX::TopKHeap &top_k_heap,
+    std::unique_ptr<PDX::PassingRowMap> passing_row_map, const std::vector<uint32_t> *const clusters_access_order,
+    const PDX::CentroidRankingQuery *const ranking_query,
+    const PDX::ClusterSketchQueryTable *const sketch_query_table) {
+	return DispatchWrapper([&](auto &wrapper) {
+		return wrapper.BeginSearchForRowGroupWithRowMap(row_group_idx, preprocessed_query, limit, top_k_heap,
+		                                                std::move(passing_row_map), clusters_access_order,
+		                                                ranking_query, sketch_query_table);
+	});
+}
+
 std::vector<uint32_t>
 VSSIndex::GetClustersAccessOrderForRowGroup(const idx_t row_group_idx, const float *const preprocessed_query,
                                             const PDX::CentroidRankingQuery *const ranking_query) {

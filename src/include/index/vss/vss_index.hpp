@@ -448,6 +448,14 @@ public:
 	    idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit, PDX::TopKHeap &top_k_heap,
 	    const std::vector<size_t> *passing_row_ids, const std::vector<uint32_t> *clusters_access_order,
 	    const PDX::CentroidRankingQuery *ranking_query, const PDX::ClusterSketchQueryTable *sketch_query_table);
+	// A zeroed map of the row ids of the row group at row_group_idx: the caller sets the byte of each passing row
+	// (row id - the row group's first row id).
+	std::unique_ptr<PDX::PassingRowMap> CreatePassingRowMap(idx_t row_group_idx);
+	// As BeginSearchForRowGroup, filtered by a row map (from CreatePassingRowMap) that the search keeps.
+	unique_ptr<PDX::IIterativeSearch> BeginSearchForRowGroupWithRowMap(
+	    idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit, PDX::TopKHeap &top_k_heap,
+	    std::unique_ptr<PDX::PassingRowMap> passing_row_map, const std::vector<uint32_t> *clusters_access_order,
+	    const PDX::CentroidRankingQuery *ranking_query, const PDX::ClusterSketchQueryTable *sketch_query_table);
 	std::vector<uint32_t> GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
 	                                                        const float *preprocessed_query_embedding,
 	                                                        const PDX::CentroidRankingQuery *ranking_query);

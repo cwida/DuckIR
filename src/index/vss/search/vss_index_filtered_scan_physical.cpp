@@ -143,6 +143,8 @@ public:
 	// The row ids of the current row group that passed the predicate and were thus emitted by the child operator (e.g.,
 	// sequential scan operator). size_t because they are handed to PDX as-is.
 	std::vector<size_t> current_row_group_passing_rowids;
+	// The same rows as a dense map for PDX (used when more tuples than LAZY_FILTER_MIN_SELECTIVITY pass).
+	std::unique_ptr<PDX::PassingRowMap> current_row_group_passing_row_map;
 
 	// The search cursors started by this thread. Moved into the global sink state's `search_cursors` in Combine().
 	std::vector<unique_ptr<PDX::IIterativeSearch>> search_cursors;
@@ -156,10 +158,10 @@ unique_ptr<LocalSinkState> PhysicalVSSIndexFilteredScan::GetLocalSinkState(Execu
 // iteration: the n_probe (scaled by the inverse selectivity) nearest clusters that hold passing tuples. The row group's
 // clusters are ranked once for the query and shared by all of its searches. A row group with at most n_probe passing
 // rows is not ranked: they are in at most n_probe clusters, which the first iteration probes in any order.
-static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &index,
-                                                                      PhysicalFilteredScanGlobalSinkState &g_sink,
-                                                                      const idx_t row_group_idx,
-                                                                      const std::vector<size_t> &passing_rowids) {
+static unique_ptr<PDX::IIterativeSearch>
+BeginSearchForStagedRowGroup(VSSIndex &index, PhysicalFilteredScanGlobalSinkState &g_sink, const idx_t row_group_idx,
+                             const std::vector<size_t> &passing_rowids,
+                             std::unique_ptr<PDX::PassingRowMap> *const passing_row_map = nullptr) {
 	if (passing_rowids.size() <= g_sink.partitions_to_probe_per_row_group_on_first_iteration) {
 		auto search_cursor = index.BeginSearchForRowGroup(
 		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap, &passing_rowids,
@@ -176,10 +178,20 @@ static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &
 	const auto row_group_rows = static_cast<idx_t>(row_group_range.end - row_group_range.start);
 	// Every row id in the row group's range passed, so all of its indexed rows did: search it unfiltered.
 	const bool all_rows_pass = passing_rowids.size() == row_group_rows;
-	auto search_cursor = index.BeginSearchForRowGroup(row_group_idx, g_sink.preprocessed_query_embedding.get(),
-	                                                  g_sink.limit, g_sink.top_k_heap,
-	                                                  all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order,
-	                                                  g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
+	const bool most_rows_pass =
+	    static_cast<double>(passing_rowids.size()) > LAZY_FILTER_MIN_SELECTIVITY * static_cast<double>(row_group_rows);
+	unique_ptr<PDX::IIterativeSearch> search_cursor;
+	if (passing_row_map && most_rows_pass && !all_rows_pass) {
+		search_cursor = index.BeginSearchForRowGroupWithRowMap(
+		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap,
+		    std::move(*passing_row_map), &clusters_access_order, g_sink.ranking_query.get(),
+		    g_sink.sketch_query_table.get());
+	} else {
+		search_cursor = index.BeginSearchForRowGroup(row_group_idx, g_sink.preprocessed_query_embedding.get(),
+		                                             g_sink.limit, g_sink.top_k_heap,
+		                                             all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order,
+		                                             g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
+	}
 	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.partitions_to_probe_per_row_group_on_first_iteration,
 	                                             row_group_rows, passing_rowids.size()));
 	return search_cursor;
@@ -192,12 +204,27 @@ static void BeginSearchForRowGroupOrBufferRowIds(VSSIndex &index, PhysicalFilter
 	const auto row_group_idx = l_sink.current_row_group_id;
 	const auto &passing_rowids = l_sink.current_row_group_passing_rowids;
 	if (!g_sink.search_started[row_group_idx].exchange(true)) {
-		l_sink.search_cursors.push_back(BeginSearchForStagedRowGroup(index, g_sink, row_group_idx, passing_rowids));
+		l_sink.search_cursors.push_back(BeginSearchForStagedRowGroup(index, g_sink, row_group_idx, passing_rowids,
+		                                                             &l_sink.current_row_group_passing_row_map));
 		return;
 	}
 	const annotated_lock_guard<annotated_mutex> guard(g_sink.lock);
 	auto &late_passing_rowids = g_sink.late_passing_rowids[row_group_idx];
 	late_passing_rowids.insert(late_passing_rowids.end(), passing_rowids.begin(), passing_rowids.end());
+}
+
+// A zeroed row map for the thread's current row group: the previous row group's, when no search took it and it
+// has the same size, or a new one.
+static void ResetPassingRowMap(VSSIndex &index, PhysicalFilteredScanLocalSinkState &l_sink) {
+	auto &passing_row_map = l_sink.current_row_group_passing_row_map;
+	const auto &row_group_range = l_sink.current_row_group_range;
+	const auto num_rows = static_cast<size_t>(row_group_range.end - row_group_range.start);
+	if (passing_row_map && passing_row_map->num_rows == num_rows) {
+		passing_row_map->Clear();
+		passing_row_map->first_row_id = static_cast<size_t>(row_group_range.start);
+		return;
+	}
+	passing_row_map = index.CreatePassingRowMap(l_sink.current_row_group_id);
 }
 
 SinkResultType PhysicalVSSIndexFilteredScan::Sink(ExecutionContext &context, DataChunk &input_chunk,
@@ -232,6 +259,8 @@ SinkResultType PhysicalVSSIndexFilteredScan::Sink(ExecutionContext &context, Dat
 	passing_rowids.resize(num_passing_rowids + input_chunk_size);
 	size_t *passing_rowids_data = passing_rowids.data();
 	VSSRowRange row_group_range = l_sink.current_row_group_range;
+	auto &passing_row_map = l_sink.current_row_group_passing_row_map;
+	uint8_t *passing_row_map_data = passing_row_map ? passing_row_map->bytes.get() : nullptr;
 	for (idx_t i = 0; i < input_chunk_size; i++) {
 		const row_t row_id = input_chunk_row_ids[i];
 		if (row_id < row_group_range.start || row_id >= row_group_range.end) {
@@ -254,8 +283,11 @@ SinkResultType PhysicalVSSIndexFilteredScan::Sink(ExecutionContext &context, Dat
 			l_sink.current_row_group_id = row_group_idx.GetIndex();
 			row_group_range = index.GetRowGroupRange(l_sink.current_row_group_id);
 			l_sink.current_row_group_range = row_group_range;
+			ResetPassingRowMap(index, l_sink);
+			passing_row_map_data = passing_row_map->bytes.get();
 		}
 		passing_rowids_data[num_passing_rowids++] = static_cast<size_t>(row_id);
+		passing_row_map_data[row_id - row_group_range.start] = 1;
 	}
 	passing_rowids.resize(num_passing_rowids);
 	D_ASSERT(num_passing_rowids <= static_cast<idx_t>(row_group_range.end - row_group_range.start));

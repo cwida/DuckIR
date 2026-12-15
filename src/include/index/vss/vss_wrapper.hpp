@@ -427,6 +427,18 @@ public:
 		return unique_ptr<PDX::IIterativeSearch>(search_cursor.release());
 	}
 
+	// As BeginSearchForRowGroup, filtered by a row map that the search keeps.
+	unique_ptr<PDX::IIterativeSearch> BeginSearchForRowGroupWithRowMap(
+	    const idx_t row_group_idx, const float *const preprocessed_query_embedding, const idx_t limit,
+	    PDX::TopKHeap &top_k_heap, std::unique_ptr<PDX::PassingRowMap> passing_row_map,
+	    const std::vector<uint32_t> *const clusters_access_order, const PDX::CentroidRankingQuery *const ranking_query,
+	    const PDX::ClusterSketchQueryTable *const sketch_query_table) {
+		auto search_cursor = row_groups[row_group_idx]->index->BeginIterativeSearchWithRowMap(
+		    preprocessed_query_embedding, static_cast<uint32_t>(limit), top_k_heap, std::move(passing_row_map),
+		    /*is_query_transformed=*/true, clusters_access_order, ranking_query, sketch_query_table);
+		return unique_ptr<PDX::IIterativeSearch>(search_cursor.release());
+	}
+
 	// The row group's clusters, nearest to the query first (searches of one query share it).
 	std::vector<uint32_t> GetClustersAccessOrderForRowGroup(const idx_t row_group_idx,
 	                                                        const float *const preprocessed_query_embedding,

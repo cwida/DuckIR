@@ -24,6 +24,10 @@ namespace duckdb {
 
 static constexpr idx_t MAX_SELECTIVITY_N_PROBE_SCALE = 4;
 
+// Above this fraction of passing rows, a row group's filter is read from its row map as clusters are probed
+// (PDX's BeginIterativeSearchWithRowMap) instead of being prepared for every cluster up front.
+static constexpr double LAZY_FILTER_MIN_SELECTIVITY = 0.5;
+
 // n_probe scaled by the inverse selectivity (capped): filtered searches examine as many rows as unfiltered ones.
 [[nodiscard]] inline idx_t ScaleNProbeBySelectivity(const idx_t n_probe, const idx_t num_rows,
                                                     const idx_t num_passing_rows) {
