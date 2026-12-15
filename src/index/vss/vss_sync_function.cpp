@@ -91,8 +91,9 @@ static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data
 }
 
 void VSSModule::RegisterSyncIndex(ExtensionLoader &loader) {
-	TableFunction sync_function("duckir_vss_sync_index", {LogicalType::VARCHAR}, VSSSyncIndexExecute, VSSSyncIndexBind,
-	                            VSSSyncIndexInitGlobal);
+	TableFunction sync_function("duckir_vss_sync_index",
+	                            FunctionSignature().AddPositionalOnly("index_name", LogicalType::VARCHAR),
+	                            VSSSyncIndexExecute, VSSSyncIndexBind, VSSSyncIndexInitGlobal);
 	CreateTableFunctionInfo info(std::move(sync_function));
 	FunctionDescription desc;
 	desc.parameter_types = {LogicalType::VARCHAR};
