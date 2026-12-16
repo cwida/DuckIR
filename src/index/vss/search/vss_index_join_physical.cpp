@@ -44,11 +44,12 @@ class VSSIndexJoinSearch {
 public:
 	VSSIndexJoinSearch(ClientContext &context, const PhysicalVSSIndexJoin &op)
 	    : guard(AcquireSearchGuard(context, op.table, op.index_info.oid)), index(guard->index), limit(op.limit),
+	      is_filtered(op.IsSink()), shared_predicate_evaluators(index.GetNumRowGroups()),
 	      buffer_manager(BufferManager::GetBufferManager(context)) {
-		shared_predicate_evaluators.resize(index.GetNumRowGroups());
-		// A filtered join already gets snapshot-visible row ids from its child. Otherwise share each row group's
-		// visibility filter across all query vectors.
-		if (!op.IsSink()) {
+		// A filtered join gets visible row ids from its child. Otherwise share each mirror's filter across queries.
+		if (is_filtered) {
+			passing_row_ids_per_row_group.resize(shared_predicate_evaluators.size());
+		} else {
 			auto &transaction = DuckTransaction::Get(context, op.table.catalog);
 			auto &storage = op.table.GetStorage();
 			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
@@ -129,7 +130,7 @@ public:
 	// the k-means scratch (0.1).
 	static constexpr double ON_THE_FLY_INDEX_BUILD_PEAK_MEMORY_FACTOR = 1.1;
 
-	bool is_filtered {false};
+	const bool is_filtered;
 	vector<std::vector<size_t>> passing_row_ids_per_row_group;
 	vector<std::unique_ptr<PDX::PredicateEvaluator>> shared_predicate_evaluators;
 	// Built at Finalize over the passing rows: one Flat index (brute force) or IVF indexes.
@@ -145,13 +146,6 @@ public:
 // Holds the search state when the table is filtered (the sink runs first).
 class VSSIndexJoinGlobalSinkState : public GlobalSinkState {
 public:
-	// Takes the guard when the index search starts.
-	void StartSearch(ClientContext &client, const PhysicalVSSIndexJoin &op) {
-		search = make_uniq<VSSIndexJoinSearch>(client, op);
-		search->is_filtered = true;
-		search->passing_row_ids_per_row_group.resize(search->index.GetNumRowGroups());
-	}
-
 	std::once_flag start_search_once;
 	unique_ptr<VSSIndexJoinSearch> search;
 };
@@ -191,7 +185,8 @@ unique_ptr<LocalSinkState> PhysicalVSSIndexJoin::GetLocalSinkState(ExecutionCont
 SinkResultType PhysicalVSSIndexJoin::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &l_sink = input.local_state.Cast<VSSIndexJoinLocalSinkState>();
 	auto &g_sink = input.global_state.Cast<VSSIndexJoinGlobalSinkState>();
-	std::call_once(g_sink.start_search_once, [&]() { g_sink.StartSearch(context.client, *this); });
+	std::call_once(g_sink.start_search_once,
+	               [&]() { g_sink.search = make_uniq<VSSIndexJoinSearch>(context.client, *this); });
 	auto &vss_index = g_sink.search->index;
 	l_sink.passing_row_ids_per_row_group.resize(vss_index.GetNumRowGroups());
 
@@ -507,13 +502,26 @@ public:
 		fetched.Initialize(Allocator::Get(context), fetch_types);
 	}
 
+	std::unique_ptr<PDX::IIterativeSearch> BeginSearch(const PDX::IPDXIndex &index, const idx_t limit,
+	                                                   const PDX::PredicateEvaluator *evaluator,
+	                                                   const std::vector<uint32_t> *order = nullptr) {
+		const auto k = static_cast<uint32_t>(limit);
+		if (evaluator) {
+			return index.BeginIterativeSearchWithSharedEvaluator(query.get(), k, heap, *evaluator,
+			                                                     /*is_query_transformed=*/true, order,
+			                                                     ranking_query.get(), sketch_query_table.get());
+		}
+		return index.BeginIterativeSearch(query.get(), k, heap, nullptr, /*is_query_transformed=*/true, order,
+		                                  ranking_query.get(), sketch_query_table.get());
+	}
+
 	const idx_t num_dimensions;
 	const unique_ptr<float[]> raw_query;
 	const unique_ptr<float[]> query;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
 	PDX::TopKHeap heap;
-	std::vector<unique_ptr<PDX::IIterativeSearch>> search_cursors;
+	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
 
 	std::vector<float> centroid_distances;
 	std::vector<uint32_t> clusters_access_order;
@@ -587,17 +595,8 @@ static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSInde
 	std::sort(clusters_access_order.begin(), clusters_access_order.end(),
 	          [&distances](const uint32_t a, const uint32_t b) { return distances[a] < distances[b]; });
 	// The cursor copies the order, so the scratch vectors serve the next index.
-	auto search_cursor =
-	    evaluator
-	        ? index.BeginIterativeSearchWithSharedEvaluator(state.query.get(), static_cast<uint32_t>(search.limit),
-	                                                        state.heap, *evaluator, /*is_query_transformed=*/true,
-	                                                        &clusters_access_order, state.ranking_query.get(),
-	                                                        state.sketch_query_table.get())
-	        : index.BeginIterativeSearch(state.query.get(), static_cast<uint32_t>(search.limit), state.heap, nullptr,
-	                                     /*is_query_transformed=*/true, &clusters_access_order,
-	                                     state.ranking_query.get(), state.sketch_query_table.get());
 	const idx_t cursor_idx = state.search_cursors.size();
-	state.search_cursors.push_back(unique_ptr<PDX::IIterativeSearch>(search_cursor.release()));
+	state.search_cursors.push_back(state.BeginSearch(index, search.limit, evaluator, &clusters_access_order));
 	// The clusters the cursor queues: not empty and, when filtered, with passing rows.
 	for (uint32_t cluster_id = 0; cluster_id < num_clusters; cluster_id++) {
 		if (index.GetClusterSize(cluster_id) > 0 && (!evaluator || evaluator->n_passing_tuples[cluster_id] > 0)) {
@@ -620,20 +619,27 @@ static void ProbeNearestRankedClusters(VSSIndexJoinOperatorState &state, const i
 	}
 }
 
-// The first round of a query's search: the n_probe x (row groups searched) clusters nearest to the query across all
-// row groups (when filtered, only clusters with passing rows), probed nearest first.
-static void ProbeNearestClustersAcrossRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
+static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
 	state.clusters_ranked_across_row_groups.clear();
-	idx_t num_row_groups_searched = 0;
-	for (idx_t row_group_idx = 0; row_group_idx < search.index.GetNumRowGroups(); row_group_idx++) {
-		const auto *evaluator = search.shared_predicate_evaluators[row_group_idx].get();
+	for (idx_t i = 0; i < search.shared_predicate_evaluators.size(); i++) {
+		const auto *evaluator = search.shared_predicate_evaluators[i].get();
+		// With a SQL filter, no evaluator means no rows passed. Otherwise the entire mirror is visible.
 		if (search.is_filtered && !evaluator) {
 			continue;
 		}
-		BeginSearchAndRankClusters(search, state, search.index.GetRowGroupIndex(row_group_idx), evaluator);
-		num_row_groups_searched++;
+		const auto &index = search.index.GetRowGroupIndex(i);
+		if (search.rank_clusters_across_row_groups) {
+			BeginSearchAndRankClusters(search, state, index, evaluator);
+		} else {
+			auto cursor = state.BeginSearch(index, search.limit, evaluator);
+			cursor->Next(search.clusters_to_probe_on_first_iteration);
+			state.search_cursors.push_back(std::move(cursor));
+		}
 	}
-	ProbeNearestRankedClusters(state, search.clusters_to_probe_on_first_iteration * num_row_groups_searched);
+	if (search.rank_clusters_across_row_groups) {
+		// One cursor per searched row group contributes its probe budget to the global ranking.
+		ProbeNearestRankedClusters(state, search.clusters_to_probe_on_first_iteration * state.search_cursors.size());
+	}
 }
 
 // The search of a query over the indexes built on the fly over the passing rows (every row in them passes): their
@@ -645,33 +651,6 @@ static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &
 		BeginSearchAndRankClusters(search, state, *on_the_fly_index, nullptr);
 	}
 	ProbeNearestRankedClusters(state, search.on_the_fly_indexes_clusters_to_probe);
-}
-
-// The first round with each row group searched alone: its own n_probe nearest clusters (when filtered, with passing
-// rows). Used when duckir_vss_rank_clusters_across_row_groups is false.
-static void ProbeNearestClustersPerRowGroup(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
-	for (idx_t row_group_idx = 0; row_group_idx < search.index.GetNumRowGroups(); row_group_idx++) {
-		unique_ptr<PDX::IIterativeSearch> search_cursor;
-		const auto *evaluator = search.shared_predicate_evaluators[row_group_idx].get();
-		if (search.is_filtered && !evaluator) {
-			continue;
-		}
-		if (!evaluator) {
-			search_cursor =
-			    search.index.BeginSearchForRowGroup(row_group_idx, state.query.get(), search.limit, state.heap, nullptr,
-			                                        nullptr, state.ranking_query.get(), state.sketch_query_table.get());
-		} else {
-			search_cursor = unique_ptr<PDX::IIterativeSearch>(
-			    search.index.GetRowGroupIndex(row_group_idx)
-			        .BeginIterativeSearchWithSharedEvaluator(state.query.get(), static_cast<uint32_t>(search.limit),
-			                                                 state.heap, *evaluator, /*is_query_transformed=*/true,
-			                                                 nullptr, state.ranking_query.get(),
-			                                                 state.sketch_query_table.get())
-			        .release());
-		}
-		search_cursor->Next(search.clusters_to_probe_on_first_iteration);
-		state.search_cursors.push_back(std::move(search_cursor));
-	}
 }
 
 // Searches the index for the query in raw_query, and writes the row ids of its nearest rows (nearest first) to
@@ -688,10 +667,8 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	    search.on_the_fly_indexes.empty() ? search.index.CreateSketchQueryTable(state.query.get()) : nullptr;
 	if (!search.on_the_fly_indexes.empty()) {
 		ProbeNearestClustersAcrossOnTheFlyIndexes(search, state);
-	} else if (search.rank_clusters_across_row_groups) {
-		ProbeNearestClustersAcrossRowGroups(search, state);
 	} else {
-		ProbeNearestClustersPerRowGroup(search, state);
+		ProbeRowGroups(search, state);
 	}
 	if (search.is_filtered) {
 		// Then more clusters until the heap holds K rows or no cluster with passing rows is left.
