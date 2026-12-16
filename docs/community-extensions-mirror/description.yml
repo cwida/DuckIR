@@ -42,7 +42,7 @@ docs:
     LIMIT 5;
 
   extended_description: |
-    DuckIR is a DuckDB extension for Information Retrieval. Vector Search is ready, and Full Text Search and Hybrid Search are on their way.
+    DuckIR is a DuckDB extension for Information Retrieval. Vector Search is ready, and Full Text Search is on its way.
 
     Why DuckIR:
 
