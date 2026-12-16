@@ -300,9 +300,6 @@ private:
 	// - DuckDB dropped a rowgroup (e.g., VACUUM, CHECKPOINT merging)
 	vector<VSSRowGroupBounds> FindStaleRowGroups(DataTable &table) const;
 
-	// Marks the mirrors of the row groups DuckDB closed since (IsClosedRowGroup).
-	void MarkClosedRowGroups(DataTable &table);
-
 	void RemoveRowGroupsOverlapping(row_t start, row_t end);
 
 	// Staged rows that a mirror already holds reuse the ids of a row group DuckDB dropped (all its rows deleted): the
@@ -325,8 +322,8 @@ private:
 	// - Every mirrored row group matches its DuckDB row group.
 	bool IsInSyncWithTable(DataTable &table) const;
 	// todo@gropaul: Move up to RGPartitionedIndex
-	// The index's own work at the end of a sync, after the closed row groups are marked.
-	void FinishSync();
+	// Record insert bounds and close row groups before writing their temporary chains.
+	void FinishSync(DataTable &table);
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// The memory the index holds outside DuckDB's buffers, which the index reserves itself (UpdateReservedMemory).
 	uint64_t GetSelfManagedMemorySizeInBytes() const;

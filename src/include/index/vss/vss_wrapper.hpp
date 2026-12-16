@@ -193,6 +193,8 @@ struct VSSRowGroupBounds {
 struct PDXRowGroup {
 	row_t row_start;
 	row_t row_end;
+	// Upper bound on the commit ids of this mirror's inserts. A new or reloaded mirror needs a sync first.
+	transaction_t max_insert_commit = MAX_TRANSACTION_ID;
 	// Null when the index holds its clusters: paging is off, the index is Flat, or the row group is being built or
 	// changed. Declared before the index, which points to it, to outlive it.
 	unique_ptr<VSSClusterCache> cluster_cache;
@@ -492,6 +494,7 @@ public:
 		row_group.index->SetMaxClusterSize(GetMaxClusterSize());
 		// Before the append: a BulkAppend that throws may have appended part of the rows.
 		row_group.row_end = MaxValue<row_t>(row_group.row_end, max_row_id + 1);
+		row_group.max_insert_commit = MAX_TRANSACTION_ID;
 		row_group.is_dirty = true;
 		// The executor ends with the sync: later appends and deletes run serially.
 		row_group.index->SetExecutor(executor);
@@ -615,10 +618,12 @@ public:
 		return stale;
 	}
 
-	// Marks the row groups DuckDB closed since (is_closed of their row_start), whose clusters then lose their room for
-	// appends: now if they are in memory, else when they are next fully loaded (MaterializeRowGroup).
-	void MarkClosedRowGroups(const std::function<bool(row_t)> &is_closed) {
+	// Only mirrors that gained rows need a new bound. Closed mirrors shrink now or on materialization.
+	void FinalizeRowGroups(const std::function<bool(row_t)> &is_closed, const transaction_t last_commit) {
 		for (auto &row_group : row_groups) {
+			if (row_group->max_insert_commit == MAX_TRANSACTION_ID) {
+				row_group->max_insert_commit = last_commit;
+			}
 			if (row_group->is_closed || !is_closed(row_group->row_start)) {
 				continue;
 			}

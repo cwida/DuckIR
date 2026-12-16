@@ -78,7 +78,11 @@ t1_idx	false
 statement ok con1
 COMMIT;
 
-query I con1
+# con2 sees the first insert and keeps its snapshot across the next append to the same mirror.
+statement ok con2
+BEGIN;
+
+query I con2
 SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_A}::FLOAT[{DIMS}]) LIMIT 1;
 ----
 -1
@@ -102,6 +106,15 @@ query I con1
 SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
 ----
 -2
+
+# con1 already synced the append. con2 must still get its nearest visible row.
+query I con2
+SELECT id <> -2 FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
+----
+true
+
+statement ok con2
+COMMIT;
 
 # A row deleted by this transaction must not displace its nearest visible neighbor.
 statement ok con1

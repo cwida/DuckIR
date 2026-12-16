@@ -284,18 +284,18 @@ VSSRowRange VSSIndex::GetRowGroupRange(const idx_t row_group_idx) const {
 
 std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
                                                               const idx_t row_group_idx) const {
-	// Sync can include commits newer than this snapshot. Filtering only at Fetch would let an invisible row
-	// displace a visible neighbor, even with every cluster probed.
-	if (transaction.IsReadOnly() &&
-	    transaction.GetSnapshotView().Sees(transaction.GetTransactionManager().GetLastCommit())) {
+	const auto &mirror =
+	    DispatchWrapper([&](auto &wrapper) -> const PDXRowGroup & { return wrapper.GetRowGroup(row_group_idx); });
+	// Sync applied committed deletes. Only newer inserts in this mirror or the reader's own deletes need filtering.
+	if (transaction.IsReadOnly() && transaction.GetSnapshotView().Sees(mirror.max_insert_commit)) {
 		return std::nullopt;
 	}
-	const auto range = GetRowGroupRange(row_group_idx);
-	const auto count = static_cast<idx_t>(range.end - range.start);
+	const auto start = static_cast<idx_t>(mirror.row_start);
+	const auto count = static_cast<idx_t>(mirror.row_end - mirror.row_start);
 	auto groups = table.GetRowGroupCollection()->GetRowGroups();
-	auto node = groups->GetSegment(static_cast<idx_t>(range.start));
+	auto node = groups->GetSegment(start);
 	// A checkpoint can merge row groups. Never apply a selection at the wrong offset.
-	if (node->GetRowStart() != static_cast<idx_t>(range.start) || node->GetCount() < count) {
+	if (node->GetRowStart() != start || node->GetCount() < count) {
 		throw TransactionException("Row group changed during DuckIR search, retry the query");
 	}
 	auto &group = node->GetNode();
@@ -305,12 +305,13 @@ std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &t
 	}
 	std::vector<size_t> rows;
 	rows.reserve(visible);
+	const ScanOptions options(transaction);
 	SelectionVector sel(STANDARD_VECTOR_SIZE);
 	for (idx_t offset = 0; offset < count; offset += STANDARD_VECTOR_SIZE) {
 		const auto size = MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - offset);
-		const auto selected = group.GetSelVector(ScanOptions(transaction), offset / STANDARD_VECTOR_SIZE, sel, size);
+		const auto selected = group.GetSelVector(options, offset / STANDARD_VECTOR_SIZE, sel, size);
 		for (idx_t i = 0; i < selected; i++) {
-			rows.push_back(static_cast<size_t>(range.start) + offset + (selected == size ? i : sel.get_index(i)));
+			rows.push_back(start + offset + (selected == size ? i : sel.get_index(i)));
 		}
 	}
 	return rows;
@@ -331,14 +332,6 @@ void VSSIndex::DeleteRow(const row_t row_id) {
 vector<VSSRowGroupBounds> VSSIndex::FindStaleRowGroups(DataTable &table) const {
 	const auto physical_row_groups = GetPhysicalRowGroups(table);
 	return DispatchWrapper([&](auto &wrapper) { return wrapper.FindStaleRowGroups(physical_row_groups); });
-}
-
-void VSSIndex::MarkClosedRowGroups(DataTable &table) {
-	const auto is_closed = [&](const row_t row_start) {
-		VSSRowGroupBounds row_group;
-		return TryGetPhysicalRowGroup(table, row_start, row_group) && IsClosedRowGroup(table, row_group);
-	};
-	DispatchWrapper([&](auto &wrapper) { wrapper.MarkClosedRowGroups(is_closed); });
 }
 
 void VSSIndex::RemoveRowGroupsOverlapping(const row_t start, const row_t end) {
@@ -776,11 +769,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
 	}
 
-	// We need to close rowgroups before the temporary chains are written so that they are written without the appends
-	// headroom.
-	MarkClosedRowGroups(table);
-
-	FinishSync();
+	FinishSync(table);
 
 	// After a sync, the self-managed size of the index can differ from the reserved memory. Reserving the difference
 	// makes the two equal again. A negative difference frees memory that the index no longer uses.
@@ -788,8 +777,15 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	UpdateReservedMemory(self_managed_bytes - static_cast<int64_t>(reserved_memory_bytes.load()));
 }
 
-void VSSIndex::FinishSync() {
-	// The closed row groups the sync loaded fully go back to temporary chains; the open one stays on the heap.
+void VSSIndex::FinishSync(DataTable &table) {
+	const auto is_closed = [&](const row_t row_start) {
+		VSSRowGroupBounds row_group;
+		return TryGetPhysicalRowGroup(table, row_start, row_group) && IsClosedRowGroup(table, row_group);
+	};
+	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
+	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
+	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
+	// Page closed mirrors without append headroom. The open one stays on the heap.
 	if (cluster_paging) {
 		WriteTemporaryChains();
 	}
