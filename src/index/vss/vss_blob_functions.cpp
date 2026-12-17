@@ -2,11 +2,13 @@
 #include "index/vss/vss_blob_codec.hpp"
 #include "index/vss/vss_module.hpp"
 
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include <algorithm>
@@ -285,12 +287,15 @@ static void ArrayBlobDistanceExecute(DataChunk &args, ExpressionState &state, Ve
 }
 
 template <class OP>
-static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier &func_name) {
+static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier &func_name, const string &description,
+                                      const string &example) {
 	auto array_type = LogicalType::ARRAY(LogicalType::FLOAT, optional_idx());
 
 	// (BLOB, ARRAY<FLOAT>[N]) → FLOAT
 	ScalarFunction blob_array(func_name, {LogicalType::BLOB, array_type}, LogicalType::FLOAT,
 	                          BlobArrayDistanceExecute<OP>, BlobArrayDistanceBind);
+	blob_array.GetSignature().GetParameter(0).SetName("encoded_vector");
+	blob_array.GetSignature().GetParameter(1).SetName("vector");
 	blob_array.SetResolveTypesCallback(BlobArrayDistanceResolveTypes);
 	blob_array.SetFallible();
 	loader.AddFunctionOverload(blob_array);
@@ -298,9 +303,29 @@ static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier 
 	// (ARRAY<FLOAT>[N], BLOB) → FLOAT
 	ScalarFunction array_blob(func_name, {array_type, LogicalType::BLOB}, LogicalType::FLOAT,
 	                          ArrayBlobDistanceExecute<OP>, ArrayBlobDistanceBind);
+	array_blob.GetSignature().GetParameter(0).SetName("vector");
+	array_blob.GetSignature().GetParameter(1).SetName("encoded_vector");
 	array_blob.SetResolveTypesCallback(ArrayBlobDistanceResolveTypes);
 	array_blob.SetFallible();
 	loader.AddFunctionOverload(array_blob);
+
+	// AddFunctionOverload does not take descriptions, so we append them to the existing catalog entry directly.
+	// Using RegisterFunction with ALTER_ON_CONFLICT instead would replace the entry and wipe its alias_of and
+	// extension_name (e.g. <-> would lose alias_of = 'list_distance' and extension_name = 'core_functions').
+	auto &entry = loader.GetFunction(func_name);
+	FunctionDescription blob_array_desc;
+	blob_array_desc.parameter_types = {LogicalType::BLOB, array_type};
+	blob_array_desc.description = description;
+	blob_array_desc.examples = {example};
+	blob_array_desc.categories = {"array"};
+	entry.descriptions.push_back(std::move(blob_array_desc));
+
+	FunctionDescription array_blob_desc;
+	array_blob_desc.parameter_types = {array_type, LogicalType::BLOB};
+	array_blob_desc.description = description;
+	array_blob_desc.examples = {example};
+	array_blob_desc.categories = {"array"};
+	entry.descriptions.push_back(std::move(array_blob_desc));
 }
 
 //------------------------------------------------------------------------------
@@ -309,16 +334,60 @@ static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier 
 
 void VSSBlobFunctions::Register(ExtensionLoader &loader) {
 	// Utility functions
-	ScalarFunction encode_query("duckir_vss_encode_query", {LogicalType::VARCHAR}, LogicalType::BLOB,
-	                            EncodeQueryFunction);
+	ScalarFunction encode_query("duckir_vss_encode_query", {}, LogicalType::BLOB, EncodeQueryFunction);
+	encode_query.GetSignature().AddParameter("query_vector_literal", LogicalType::VARCHAR);
 	encode_query.SetFallible();
-	loader.RegisterFunction(encode_query);
+	CreateScalarFunctionInfo encode_query_info(std::move(encode_query));
+	FunctionDescription encode_query_desc;
+	encode_query_desc.parameter_types = {LogicalType::VARCHAR};
+	encode_query_desc.description =
+	    "Encodes a list of float32 values written as a string literal (i.e., a query vector) as a BLOB. This is meant "
+	    "to be used with the BLOB distance function overloads to reduce DuckDB's parsing overhead; see the "
+	    "documentation (https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).";
+	encode_query_desc.examples = {"SELECT id FROM t ORDER BY array_distance(embedding, duckir_vss_encode_query('[0.25, "
+	                              "0.79, -0.50]')) LIMIT 10;"};
+	encode_query_info.descriptions.push_back(std::move(encode_query_desc));
+	loader.RegisterFunction(std::move(encode_query_info));
 
 	// Distance function overloads
-	RegisterDistanceOverloads<BlobDistanceOp>(loader, "array_distance");
-	RegisterDistanceOverloads<BlobDistanceOp>(loader, "<->");
-	RegisterDistanceOverloads<BlobCosineDistanceOp>(loader, "array_cosine_distance");
-	RegisterDistanceOverloads<BlobCosineDistanceOp>(loader, "<=>");
+	RegisterDistanceOverloads<BlobDistanceOp>(
+	    loader, /*func_name=*/"array_distance",
+	    /*description=*/
+	    "Calculates the Euclidean distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Intended to be used with the duckir_vss_encode_query function (or a bound BLOB "
+	    "parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
+	    /*example=*/
+	    "SELECT id FROM t ORDER BY array_distance(embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) LIMIT "
+	    "10;");
+	RegisterDistanceOverloads<BlobDistanceOp>(
+	    loader, /*func_name=*/"<->",
+	    /*description=*/
+	    "Calculates the Euclidean distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Operator form of array_distance. Intended to be used with the "
+	    "duckir_vss_encode_query function (or a bound BLOB parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
+	    /*example=*/
+	    "SELECT id FROM t ORDER BY embedding <-> duckir_vss_encode_query('[0.25, 0.79, -0.50]') LIMIT 10;");
+	RegisterDistanceOverloads<BlobCosineDistanceOp>(
+	    loader, /*func_name=*/"array_cosine_distance",
+	    /*description=*/
+	    "Calculates the cosine distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Intended to be used with the duckir_vss_encode_query function (or a bound BLOB "
+	    "parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
+	    /*example=*/
+	    "SELECT id FROM t ORDER BY array_cosine_distance(embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) "
+	    "LIMIT 10;");
+	RegisterDistanceOverloads<BlobCosineDistanceOp>(
+	    loader, /*func_name=*/"<=>",
+	    /*description=*/
+	    "Calculates the cosine distance between a FLOAT[d] vector and a d-dimensional (query) vector encoded as a "
+	    "little-endian float32 BLOB. Operator form of array_cosine_distance. Intended to be used with the "
+	    "duckir_vss_encode_query function (or a bound BLOB parameter) to reduce DuckDB's parsing overhead (see "
+	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
+	    /*example=*/
+	    "SELECT id FROM t ORDER BY embedding <=> duckir_vss_encode_query('[0.25, 0.79, -0.50]') LIMIT 10;");
 }
 
 void VSSModule::RegisterBlobFunctions(ExtensionLoader &loader) {

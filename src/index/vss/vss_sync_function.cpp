@@ -2,6 +2,7 @@
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/data_table.hpp"
 
 #include "index/vss/vss_index.hpp"
@@ -90,9 +91,19 @@ static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data
 }
 
 void VSSModule::RegisterSyncIndex(ExtensionLoader &loader) {
-	TableFunction sync_function("duckir_vss_sync_index", {LogicalType::VARCHAR}, VSSSyncIndexExecute, VSSSyncIndexBind,
-	                            VSSSyncIndexInitGlobal);
-	loader.RegisterFunction(sync_function);
+	TableFunction sync_function("duckir_vss_sync_index",
+	                            FunctionSignature().AddPositionalOnly("index_name", LogicalType::VARCHAR),
+	                            VSSSyncIndexExecute, VSSSyncIndexBind, VSSSyncIndexInitGlobal);
+	CreateTableFunctionInfo info(std::move(sync_function));
+	FunctionDescription desc;
+	desc.parameter_types = {LogicalType::VARCHAR};
+	desc.description = "Synchronizes the index to force it to process its maintenance/indexing backlog. "
+	                   "Otherwise, the first search after a bulk load pays this maintenance cost (see "
+	                   "https://github.com/cwida/DuckIR/blob/main/docs/MAINTENANCE.md). "
+	                   "Returns the index name and whether it had rows to index.";
+	desc.examples = {"CALL duckir_vss_sync_index('my_idx');"};
+	info.descriptions.push_back(std::move(desc));
+	loader.RegisterFunction(std::move(info));
 }
 
 } // namespace duckdb

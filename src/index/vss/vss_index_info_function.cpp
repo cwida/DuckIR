@@ -6,6 +6,7 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "index/vss/search/vss_search_guard.hpp"
 #include "index/vss/vss_index.hpp"
@@ -188,7 +189,13 @@ static void VSSIndexInfoExecute(ClientContext &context, TableFunctionInput &data
 void VSSModule::RegisterIndexInfo(ExtensionLoader &loader) {
 	TableFunction info_function("duckir_vss_index_info", {}, VSSIndexInfoExecute, VSSIndexInfoBind,
 	                            VSSIndexInfoInitGlobal);
-	loader.RegisterFunction(info_function);
+	CreateTableFunctionInfo info(std::move(info_function));
+	FunctionDescription desc;
+	desc.description = "Returns metadata about all DuckIR vector indexes. "
+	                   "One row per index, with its table, index options, and in-memory size.";
+	desc.examples = {"CALL duckir_vss_index_info();"};
+	info.descriptions.push_back(std::move(desc));
+	loader.RegisterFunction(std::move(info));
 }
 
 } // namespace duckdb
