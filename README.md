@@ -7,7 +7,7 @@
   A DuckDB extension for Information Retrieval
 </h3>
 <p align="center">
-  Vector Search ✅ | Full Text Search (WIP ⏱️) | Hybrid Search (WIP ⏱️)
+  Vector Search ✅ | Full Text Search (WIP ⏱️) 
 </p>
 
 <div align="center">
@@ -27,8 +27,7 @@
 - **Filtered search** on any predicate DuckDB can evaluate.
 - **Lightweight maintenance**: Our index [updates](/docs/MAINTENANCE.md) alongside your table and never needs a full rebuild.
 - **Morsel-driven parallelism**: Operators work one row group at a time, as DuckDB does.
-- **Portable**: Linux (x86, ARM), macOS, Wasm, Windows (x86).
-- *FTS and Hybrid Search are WIP*.
+- **[Portable](https://www.lkuffo.com/duckdb-vector-search-on-phone/)**: Linux (x86, ARM), macOS, Wasm, Windows (x86).
 
 > [!WARNING]
 > **Status: Alpha.** Production use is not advised. Dropping and recreating indexes might be needed between updates. Check our known [limitations](/docs/LIMITATIONS.md).
@@ -240,7 +239,7 @@ See [LIMITATIONS.md](/docs/LIMITATIONS.md)
 
 ## Roadmap
 
-- Q1'2027: Full Text Search and Hybrid Search with local indexes.
+- Q1'2027: Full Text Search with local indexes.
 - Q1'2027: Beta release.
 - Q2'2027: Integration in [DuckLake](https://ducklake.select/).
 
@@ -253,6 +252,20 @@ The extension would not be possible without the underlying technologies and the 
 
 - **[Vector search research](/docs/VECTOR_INDEX.md)**: We take inspiration and ideas from many vector search research papers (e.g., [PDX](https://github.com/cwida/PDX), [SuperKMeans](https://github.com/cwida/SuperKMeans), [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library), [SPFresh](https://arxiv.org/abs/2410.14452), [SAQ](https://arxiv.org/abs/2509.12086)).
 - **[duckdb-vss](https://github.com/duckdb/duckdb-vss)**: We've taken inspiration from the VSS interface, and we reuse parts of the VSS extension's code.
+
+## Citation
+If you use DuckIR for your research, consider citing us:
+
+```
+@inproceedings{kuffo2027rethinking,
+  author    = {Kuffo, Leonardo and van Noort, Simon and Boncz, Peter},
+  title     = {Rethinking Vector Search in Databases with Local Indexes},
+  booktitle = {Proceedings of the 17th Annual Conference on
+               Innovative Data Systems Research (CIDR)},
+  year      = {2027}
+}
+```
+
 
 ## License
 

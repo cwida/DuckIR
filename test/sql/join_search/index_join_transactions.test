@@ -40,8 +40,7 @@ statement ok
 CREATE INDEX t_idx ON t USING DUCKIR_VSS (emb) WITH (metric = 'l2sq', seed = 0);
 
 # ============================================
-# Deleting the nearest row of query 0 inside the transaction: it is still in the index, and the fetch skips it.
-# Unfiltered, query 0 then has 9 rows. Filtered, only visible rows pass, and query 0 has 10.
+# A locally deleted row must not displace the tenth visible neighbor of query 0.
 # ============================================
 
 statement ok
@@ -72,12 +71,10 @@ INSERT INTO single_result SELECT {i}, id FROM t ORDER BY array_distance(emb, get
 
 endloop
 
-# TODO: We'll probably want to ensure this returns 100 in the future. K rows pass the filter, so we should return K
-# items. This is the downside of removing the uncommitted transaction deletion after performing the top-K search.
 query II
 SELECT count(*), count(*) FILTER (WHERE id = getvariable('deleted_id')) FROM join_result;
 ----
-99	0
+100	0
 
 query I
 SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
@@ -111,8 +108,12 @@ SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL
 ----
 0
 
+# Also exercise independent per-row-group probing.
+statement ok
+SET duckir_vss_rank_clusters_across_row_groups = false;
+
 # A filter DuckDB folds to true from statistics (v2.0.1): no filter is left (neither a FILTER nor one pushed into a
-# scan), the index join searches unfiltered, and query 0 has 9 rows, as the single-query searches.
+# scan). The unfiltered index join must still return ten visible neighbors for each query.
 query II
 EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t WHERE t.id % 3 <> 5 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
 ----
@@ -142,7 +143,7 @@ endloop
 query II
 SELECT count(*), count(*) FILTER (WHERE id = getvariable('deleted_id')) FROM join_result;
 ----
-99	0
+100	0
 
 query I
 SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
