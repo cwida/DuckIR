@@ -90,7 +90,7 @@ EXPLAIN (FORMAT json) SELECT 42 FROM t ORDER BY array_distance(emb, {QUERY_EMB}:
 ----
 physical_plan	<REGEX>:.*"DUCKIR_VSS_INDEX_SCAN".*"DuckIR VSS Index": "t_idx",\s*"Projections": "rowid",.*
 
-# The rowid fetch still drops a row deleted in the transaction.
+# A rowid-only fetch still returns the nearest visible row after a delete.
 statement ok
 SET VARIABLE nearest = (SELECT id FROM t_bf ORDER BY array_distance(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT 1);
 
@@ -103,7 +103,7 @@ DELETE FROM t WHERE id = getvariable('nearest');
 query I
 SELECT count(*) FROM (SELECT 42 FROM t ORDER BY array_distance(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT 1);
 ----
-0
+1
 
 statement ok
 ROLLBACK;

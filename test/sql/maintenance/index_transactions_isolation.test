@@ -1,5 +1,5 @@
 # name: test/sql/maintenance/index_transactions_isolation.test
-# description: Two connections: a search under an old snapshot syncs rows committed after the snapshot but never returns them; a transaction's own uncommitted inserts are not in the index yet, and its own uncommitted deletes are dropped when the results are materialized; CREATE INDEX catches up with rows other connections commit or delete during its build.
+# description: Invisible rows must not consume top-k slots. CREATE INDEX catches up with concurrent changes.
 # group: [maintenance]
 
 require parquet
@@ -53,12 +53,16 @@ SELECT COUNT(*) FROM t1;
 statement ok con2
 INSERT INTO t1 VALUES (-1, {MARKER_A}::FLOAT[{DIMS}]);
 
-# con1's search syncs the committed row into the index but cannot see it: the candidate is dropped when the results
-# are materialized, so the search returns one row less than asked.
+# The new nearest row is indexed but outside con1's snapshot. It must not consume a top-k slot.
+query I con1
+SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_A}::FLOAT[{DIMS}]) LIMIT 1);
+----
+1
+
 query II con1
 SELECT COUNT(*) FILTER (WHERE id = -1), COUNT(*) FROM (SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_A}::FLOAT[{DIMS}]) LIMIT 5);
 ----
-0	4
+0	5
 
 query I con1
 SELECT COUNT(*) FROM t1;
@@ -74,7 +78,11 @@ t1_idx	false
 statement ok con1
 COMMIT;
 
-query I con1
+# con2 sees the first insert and keeps its snapshot across the next append to the same mirror.
+statement ok con2
+BEGIN;
+
+query I con2
 SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_A}::FLOAT[{DIMS}]) LIMIT 1;
 ----
 -1
@@ -99,8 +107,16 @@ SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 
 ----
 -2
 
-# A transaction's own uncommitted delete: the row stays in the index until COMMIT, but the transaction cannot see it,
-# so the candidate is dropped.
+# con1 already synced the append. con2 must still get its nearest visible row.
+query I con2
+SELECT id <> -2 FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
+----
+true
+
+statement ok con2
+COMMIT;
+
+# A row deleted by this transaction must not displace its nearest visible neighbor.
 statement ok con1
 BEGIN;
 
@@ -108,9 +124,9 @@ statement ok con1
 DELETE FROM t1 WHERE id = -2;
 
 query I con1
-SELECT COUNT(*) FROM (SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1);
+SELECT id <> -2 FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
 ----
-0
+true
 
 query I con2
 SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
