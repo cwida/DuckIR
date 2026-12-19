@@ -116,7 +116,9 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				                      DEFAULT_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
 			}
 		} else {
-			throw BinderException("Unknown option for DuckIR VSS index: '%s'", k);
+			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, CLUSTER_SKETCHES};
+			throw BinderException("Unknown option for DuckIR VSS index: '%s'%s", k,
+			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
 	}
 

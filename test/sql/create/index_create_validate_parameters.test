@@ -45,6 +45,19 @@ statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (unknown_opt);
 ----
 Binder Error: Unknown option for DuckIR VSS index: 'unknown_opt'
+Did you mean: "n_probe"
+
+statement error
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (nprobe = 10);
+----
+Binder Error: Unknown option for DuckIR VSS index: 'nprobe'
+Did you mean: "n_probe"
+
+statement error
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (metrics = 'cosine');
+----
+Binder Error: Unknown option for DuckIR VSS index: 'metrics'
+Did you mean: "metric"
 
 # ============================================
 # Parameter: metric
