@@ -19,12 +19,13 @@ static constexpr const char *CLUSTER_PAGING = "duckir_vss_cluster_paging";
 static constexpr bool DEFAULT_CLUSTER_PAGING = true;
 
 static void RegisterClusterPaging(DatabaseInstance &db) {
-	db.config.AddExtensionOption(CLUSTER_PAGING,
-	                             "indexes loaded from a database file read their clusters from it as searches need "
-	                             "them, so they can be larger than memory_limit; false loads them fully when they "
-	                             "load (default: true)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(DEFAULT_CLUSTER_PAGING), nullptr,
-	                             SetScope::GLOBAL);
+	ExtensionOption option("indexes loaded from a database file read their clusters from it as searches need "
+	                       "them, so they can be larger than memory_limit; false loads them fully when they "
+	                       "load (default: true)",
+	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_CLUSTER_PAGING), SetScope::GLOBAL,
+	                       false, false);
+	option.supports_session = false;
+	db.config.AddExtensionOption(CLUSTER_PAGING, std::move(option));
 }
 
 bool VSSSettings::GetClusterPaging(const DatabaseInstance &db) {
@@ -41,12 +42,13 @@ static constexpr const char *PAGING_COUNTERS = "duckir_vss_paging_counters";
 static constexpr bool DEFAULT_PAGING_COUNTERS = false;
 
 static void RegisterPagingCounters(DatabaseInstance &db) {
-	db.config.AddExtensionOption(PAGING_COUNTERS,
-	                             "indexes loaded with it on count their cluster cache's acquires, misses and bytes "
-	                             "read, of the clusters and of their sketches, and the blocks read, in "
-	                             "duckir_vss_index_info (default: false)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(DEFAULT_PAGING_COUNTERS), nullptr,
-	                             SetScope::GLOBAL);
+	ExtensionOption option("indexes loaded with it on count their cluster cache's acquires, misses and bytes "
+	                       "read, of the clusters and of their sketches, and the blocks read, in "
+	                       "duckir_vss_index_info (default: false)",
+	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_PAGING_COUNTERS), SetScope::GLOBAL,
+	                       false, false);
+	option.supports_session = false;
+	db.config.AddExtensionOption(PAGING_COUNTERS, std::move(option));
 }
 
 bool VSSSettings::GetPagingCounters(const DatabaseInstance &db) {
@@ -63,10 +65,12 @@ static constexpr const char *CACHE_TIERS = "duckir_vss_cache_tiers";
 static constexpr bool DEFAULT_CACHE_TIERS = true;
 
 static void RegisterCacheTiers(DatabaseInstance &db) {
-	db.config.AddExtensionOption(CACHE_TIERS,
-	                             "in indexes loaded with it on, the clusters searches read most often are the last "
-	                             "DuckDB evicts from memory (default: true)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(DEFAULT_CACHE_TIERS), nullptr, SetScope::GLOBAL);
+	ExtensionOption option("in indexes loaded with it on, the clusters searches read most often are the last "
+	                       "DuckDB evicts from memory (default: true)",
+	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_CACHE_TIERS), SetScope::GLOBAL, false,
+	                       false);
+	option.supports_session = false;
+	db.config.AddExtensionOption(CACHE_TIERS, std::move(option));
 }
 
 bool VSSSettings::GetCacheTiers(const DatabaseInstance &db) {
@@ -101,17 +105,18 @@ static PDX::ClusterSketchCheck ParseClusterSketchCheck(const Value &value, strin
 }
 
 static void RegisterClusterSketchCheck(DatabaseInstance &db) {
-	db.config.AddExtensionOption(
-	    CLUSTER_SKETCH_CHECK,
+	ExtensionOption option(
 	    "when searches of indexes loaded with it check a cluster's sketch before probing it: 'never' or "
 	    "'when_cluster_not_cached', when the cluster must be read from disk (default: when_cluster_not_cached)",
-	    LogicalType::VARCHAR, Value(DEFAULT_CLUSTER_SKETCH_CHECK_STR),
+	    LogicalType::VARCHAR,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    string normalized;
 		    ParseClusterSketchCheck(parameter, &normalized);
 		    parameter = Value(normalized);
 	    },
-	    SetScope::GLOBAL);
+	    Value(DEFAULT_CLUSTER_SKETCH_CHECK_STR), SetScope::GLOBAL, false, false);
+	option.supports_session = false;
+	db.config.AddExtensionOption(CLUSTER_SKETCH_CHECK, std::move(option));
 }
 
 PDX::ClusterSketchCheck VSSSettings::GetClusterSketchCheck(const DatabaseInstance &db) {
@@ -130,10 +135,9 @@ static constexpr uint32_t DEFAULT_MAX_CLUSTER_SIZE = 384;
 static constexpr uint32_t MAX_CLUSTER_SIZE_UPPER_BOUND = 2048;
 
 static void RegisterMaxClusterSize(DatabaseInstance &db) {
-	db.config.AddExtensionOption(
-	    EXPERIMENTAL_MAX_CLUSTER_SIZE,
+	ExtensionOption option(
 	    "incremental maintenance splits clusters when they reach this size, between 32 and 2048 (default: 384)",
-	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_MAX_CLUSTER_SIZE),
+	    LogicalType::UBIGINT,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    const auto max_cluster_size = parameter.GetValue<uint64_t>();
 		    if (max_cluster_size < PDX::MAX_CLUSTER_SIZE_LOWER_BOUND ||
@@ -143,7 +147,9 @@ static void RegisterMaxClusterSize(DatabaseInstance &db) {
 			        PDX::MAX_CLUSTER_SIZE_LOWER_BOUND, MAX_CLUSTER_SIZE_UPPER_BOUND, max_cluster_size);
 		    }
 	    },
-	    SetScope::GLOBAL);
+	    Value::UBIGINT(DEFAULT_MAX_CLUSTER_SIZE), SetScope::GLOBAL, false, false);
+	option.supports_session = false;
+	db.config.AddExtensionOption(EXPERIMENTAL_MAX_CLUSTER_SIZE, std::move(option));
 }
 
 uint32_t VSSSettings::GetMaxClusterSize(const DatabaseInstance &db) {
@@ -161,10 +167,10 @@ uint32_t VSSSettings::GetMaxClusterSize(const DatabaseInstance &db) {
 static constexpr const char *N_PROBE = "duckir_vss_n_probe";
 
 static void RegisterNProbe(DatabaseInstance &db) {
-	db.config.AddExtensionOption(N_PROBE,
-	                             "override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
-	                                 to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
-	                             LogicalType::INTEGER, Value());
+	ExtensionOption option("override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
+	                           to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
+	                       LogicalType::INTEGER, nullptr, Value(), SetScope::SESSION, false, false);
+	db.config.AddExtensionOption(N_PROBE, std::move(option));
 }
 
 optional_idx VSSSettings::TryGetNProbe(const ClientContext &context) {
@@ -186,11 +192,12 @@ static constexpr const char *RANK_CLUSTERS_ACROSS_ROW_GROUPS = "duckir_vss_rank_
 static constexpr bool DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS = true;
 
 static void RegisterRankClustersAcrossRowGroups(DatabaseInstance &db) {
-	db.config.AddExtensionOption(RANK_CLUSTERS_ACROSS_ROW_GROUPS,
-	                             "LATERAL index joins probe clusters nearest to the "
-	                             "query across all row groups (default: true); false probes the n_probe nearest of "
-	                             "each row group",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS));
+	ExtensionOption option("LATERAL index joins probe clusters nearest to the "
+	                       "query across all row groups (default: true); false probes the n_probe nearest of "
+	                       "each row group",
+	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS),
+	                       SetScope::SESSION, false, false);
+	db.config.AddExtensionOption(RANK_CLUSTERS_ACROSS_ROW_GROUPS, std::move(option));
 }
 
 bool VSSSettings::GetRankClustersAcrossRowGroups(const ClientContext &context) {
@@ -207,12 +214,13 @@ static constexpr const char *BRUTEFORCE_ROWS_PER_CLUSTER = "duckir_vss_bruteforc
 static constexpr double DEFAULT_BRUTEFORCE_ROWS_PER_CLUSTER = 2.0;
 
 static void RegisterBruteforceRowsPerCluster(DatabaseInstance &db) {
-	db.config.AddExtensionOption(
-	    BRUTEFORCE_ROWS_PER_CLUSTER,
+	ExtensionOption option(
 	    "filtered LATERAL index joins search the passing rows by brute force, without the index, when they number "
 	    "at most this many per cluster of the row groups they are in, and at most duckir_vss_bruteforce_max_rows "
 	    "(default: 2, 0 disables it)",
-	    LogicalType::DOUBLE, Value::DOUBLE(DEFAULT_BRUTEFORCE_ROWS_PER_CLUSTER));
+	    LogicalType::DOUBLE, nullptr, Value::DOUBLE(DEFAULT_BRUTEFORCE_ROWS_PER_CLUSTER), SetScope::SESSION, false,
+	    false);
+	db.config.AddExtensionOption(BRUTEFORCE_ROWS_PER_CLUSTER, std::move(option));
 }
 
 double VSSSettings::GetBruteforceRowsPerCluster(const ClientContext &context) {
@@ -229,10 +237,11 @@ static constexpr const char *BRUTEFORCE_MAX_ROWS = "duckir_vss_bruteforce_max_ro
 static constexpr uint64_t DEFAULT_BRUTEFORCE_MAX_ROWS = 100000;
 
 static void RegisterBruteforceMaxRows(DatabaseInstance &db) {
-	db.config.AddExtensionOption(BRUTEFORCE_MAX_ROWS,
-	                             "the most passing rows a filtered LATERAL index join searches by brute force "
-	                             "(default: 100000, 0 disables it)",
-	                             LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_BRUTEFORCE_MAX_ROWS));
+	ExtensionOption option("the most passing rows a filtered LATERAL index join searches by brute force "
+	                       "(default: 100000, 0 disables it)",
+	                       LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_BRUTEFORCE_MAX_ROWS),
+	                       SetScope::SESSION, false, false);
+	db.config.AddExtensionOption(BRUTEFORCE_MAX_ROWS, std::move(option));
 }
 
 idx_t VSSSettings::GetBruteforceMaxRows(const ClientContext &context) {
@@ -269,16 +278,18 @@ static OnTheFlyIndexingMode ParseOnTheFlyIndexingMode(const Value &value, string
 }
 
 static void RegisterOnTheFlyIndexingMode(DatabaseInstance &db) {
-	db.config.AddExtensionOption(
-	    EXPERIMENTAL_ON_THE_FLY_INDEXING,
+	ExtensionOption option(
 	    "filtered LATERAL index joins whose passing rows are too many for a brute-force search build indexes over only "
 	    "the passing rows and search them instead of the row groups: 'always', 'never' or 'auto' (when there are at "
 	    "most duckir_vss_on_the_fly_indexing_threshold passing rows per query, queries as estimated; default: never)",
-	    LogicalType::VARCHAR, Value(DEFAULT_ON_THE_FLY_INDEXING_STR), [](ClientContext &, SetScope, Value &parameter) {
+	    LogicalType::VARCHAR,
+	    [](ClientContext &, SetScope, Value &parameter) {
 		    string normalized;
 		    ParseOnTheFlyIndexingMode(parameter, &normalized);
 		    parameter = Value(normalized);
-	    });
+	    },
+	    Value(DEFAULT_ON_THE_FLY_INDEXING_STR), SetScope::SESSION, false, false);
+	db.config.AddExtensionOption(EXPERIMENTAL_ON_THE_FLY_INDEXING, std::move(option));
 }
 
 OnTheFlyIndexingMode VSSSettings::GetOnTheFlyIndexingMode(const ClientContext &context) {
@@ -295,11 +306,12 @@ static constexpr const char *ON_THE_FLY_INDEXING_THRESHOLD = "duckir_vss_on_the_
 static constexpr uint64_t DEFAULT_ON_THE_FLY_INDEXING_THRESHOLD = 20;
 
 static void RegisterOnTheFlyIndexingThreshold(DatabaseInstance &db) {
-	db.config.AddExtensionOption(
-	    ON_THE_FLY_INDEXING_THRESHOLD,
+	ExtensionOption option(
 	    "with duckir_vss_experimental_on_the_fly_indexing = 'auto', the indexes over the passing rows are built when "
 	    "there are at most this many passing rows per query, queries as estimated (default: 20)",
-	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_THRESHOLD));
+	    LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_THRESHOLD), SetScope::SESSION, false,
+	    false);
+	db.config.AddExtensionOption(ON_THE_FLY_INDEXING_THRESHOLD, std::move(option));
 }
 
 idx_t VSSSettings::GetOnTheFlyIndexingThreshold(const ClientContext &context) {
@@ -316,10 +328,11 @@ static constexpr const char *ON_THE_FLY_INDEXING_MAX_ROW_GROUPS = "duckir_vss_on
 static constexpr uint64_t DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS = 0;
 
 static void RegisterOnTheFlyIndexingMaxRowGroups(DatabaseInstance &db) {
-	db.config.AddExtensionOption(ON_THE_FLY_INDEXING_MAX_ROW_GROUPS,
-	                             "the most consecutive row groups whose passing rows go into one index built on the "
-	                             "fly (default: 0, no limit: the memory left decides)",
-	                             LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS));
+	ExtensionOption option("the most consecutive row groups whose passing rows go into one index built on the "
+	                       "fly (default: 0, no limit: the memory left decides)",
+	                       LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS),
+	                       SetScope::SESSION, false, false);
+	db.config.AddExtensionOption(ON_THE_FLY_INDEXING_MAX_ROW_GROUPS, std::move(option));
 }
 
 idx_t VSSSettings::GetOnTheFlyIndexingMaxRowGroups(const ClientContext &context) {

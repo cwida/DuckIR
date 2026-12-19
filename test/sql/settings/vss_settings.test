@@ -1,0 +1,121 @@
+# name: test/sql/settings/vss_settings.test
+# description: Validate scope and values of duckir_vss_* extension settings.
+# group: [settings]
+
+require duckir
+
+# ============================================
+# Scope: database-global settings reject SESSION
+# ============================================
+
+statement error
+SET SESSION duckir_vss_cluster_paging = false;
+----
+Invalid Input Error: Setting "duckir_vss_cluster_paging" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_cluster_paging;
+----
+Invalid Input Error: Setting "duckir_vss_cluster_paging" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_paging_counters = true;
+----
+Invalid Input Error: Setting "duckir_vss_paging_counters" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_paging_counters;
+----
+Invalid Input Error: Setting "duckir_vss_paging_counters" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_cache_tiers = false;
+----
+Invalid Input Error: Setting "duckir_vss_cache_tiers" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_cache_tiers;
+----
+Invalid Input Error: Setting "duckir_vss_cache_tiers" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_cluster_sketch_check = 'never';
+----
+Invalid Input Error: Setting "duckir_vss_cluster_sketch_check" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_cluster_sketch_check;
+----
+Invalid Input Error: Setting "duckir_vss_cluster_sketch_check" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_experimental_max_cluster_size = 64;
+----
+Invalid Input Error: Setting "duckir_vss_experimental_max_cluster_size" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_experimental_max_cluster_size;
+----
+Invalid Input Error: Setting "duckir_vss_experimental_max_cluster_size" cannot be set as a session variable - it can only be set globally
+
+# Default (GLOBAL) and explicit GLOBAL scopes succeed on database-global settings
+statement ok
+SET duckir_vss_cluster_paging = false;
+
+statement ok
+RESET duckir_vss_cluster_paging;
+
+statement ok
+SET GLOBAL duckir_vss_cluster_paging = false;
+
+statement ok
+RESET GLOBAL duckir_vss_cluster_paging;
+
+# Query-time settings allow both SESSION and GLOBAL scopes
+foreach scope SESSION GLOBAL
+
+statement ok
+SET {scope} duckir_vss_n_probe = 16;
+
+statement ok
+RESET {scope} duckir_vss_n_probe;
+
+statement ok
+SET {scope} duckir_vss_rank_clusters_across_row_groups = false;
+
+statement ok
+RESET {scope} duckir_vss_rank_clusters_across_row_groups;
+
+endloop
+
+# ============================================
+# Setting: duckir_vss_experimental_max_cluster_size
+# ============================================
+
+statement ok
+CREATE TABLE t1 (id INTEGER, emb FLOAT[4]);
+
+foreach invalid_max_cluster_size 31 2049
+
+statement error
+SET duckir_vss_experimental_max_cluster_size = {invalid_max_cluster_size};
+----
+<REGEX>:Invalid Input Error: duckir_vss_experimental_max_cluster_size must be between 32 and 2048, not .*
+
+endloop
+
+foreach valid_max_cluster_size 32 2048
+
+statement ok
+SET duckir_vss_experimental_max_cluster_size = {valid_max_cluster_size};
+
+statement ok
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb);
+
+statement ok
+DROP INDEX IF EXISTS idx;
+
+endloop
+
+statement ok
+RESET duckir_vss_experimental_max_cluster_size;
