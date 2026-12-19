@@ -53,61 +53,56 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 		const auto &k = option.first;
 		const auto &v = option.second;
 		if (StringUtil::CIEquals(k, METRIC)) {
-			if (v.IsNull() || v.type() != LogicalType::VARCHAR) {
-				throw BinderException("DuckIR VSS index 'metric' must be a non-NULL string");
-			}
-			const auto metric = v.GetValue<string>();
-			if (DISTANCE_METRIC_MAP.find(metric) == DISTANCE_METRIC_MAP.end()) {
+			const auto is_valid_metric = !v.IsNull() && v.type() == LogicalType::VARCHAR &&
+			                             DISTANCE_METRIC_MAP.find(v.GetValue<string>()) != DISTANCE_METRIC_MAP.end();
+			if (!is_valid_metric) {
 				vector<string> allowed_metrics;
 				for (const auto &entry : DISTANCE_METRIC_MAP) {
 					allowed_metrics.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_metrics.begin(), allowed_metrics.end());
-				throw BinderException("DuckIR VSS index 'metric' must be one of: %s, not '%s'",
-				                      StringUtil::Join(allowed_metrics, ", "), metric);
+				throw BinderException("DuckIR VSS index 'metric' must be one of: %s, not %s",
+				                      StringUtil::Join(allowed_metrics, ", "), v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, QUANTIZATION)) {
-			if (v.IsNull() || v.type() != LogicalType::VARCHAR) {
-				throw BinderException("DuckIR VSS index 'quantization' must be a non-NULL string");
+			auto quantization_entry = QUANTIZATION_MAP.end();
+			if (!v.IsNull() && v.type() == LogicalType::VARCHAR) {
+				quantization_entry = QUANTIZATION_MAP.find(v.GetValue<string>());
 			}
-			const auto quantization_str = v.GetValue<string>();
-			const auto quantization_entry = QUANTIZATION_MAP.find(quantization_str);
 			if (quantization_entry == QUANTIZATION_MAP.end()) {
 				vector<string> allowed_quantizations;
 				for (const auto &entry : QUANTIZATION_MAP) {
 					allowed_quantizations.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_quantizations.begin(), allowed_quantizations.end());
-				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s, not '%s'",
-				                      StringUtil::Join(allowed_quantizations, ", "), quantization_str);
+				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s, not %s",
+				                      StringUtil::Join(allowed_quantizations, ", "), v.ToSQLString());
 			}
 			quantization = quantization_entry->second;
 		} else if (StringUtil::CIEquals(k, N_PROBE)) {
-			if (v.IsNull() || (!v.type().IsIntegral() && v.type().id() != LogicalTypeId::BIGNUM)) {
-				throw BinderException(
-				    "DuckIR VSS index 'n_probe' must be a non-NULL integer between %d and %d (inclusive)", MIN_N_PROBE,
-				    MAX_N_PROBE);
+			optional<Value> n_probe_val;
+			if (!v.IsNull() && (v.type().IsIntegral() || v.type().id() == LogicalTypeId::BIGNUM)) {
+				n_probe_val = v.DefaultTryCastAs(LogicalType::INTEGER);
 			}
-			const auto n_probe_val = v.DefaultTryCastAs(LogicalType::INTEGER);
 			if (!n_probe_val || n_probe_val->GetValue<int32_t>() < MIN_N_PROBE ||
 			    n_probe_val->GetValue<int32_t>() > MAX_N_PROBE) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be between %d and %d (inclusive), not %s",
-				                      MIN_N_PROBE, MAX_N_PROBE, v.ToString());
+				throw BinderException("DuckIR VSS index 'n_probe' must be an integer between %d and %d (inclusive), "
+				                      "not %s",
+				                      MIN_N_PROBE, MAX_N_PROBE, v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, SEED)) {
-			if (v.IsNull() || (!v.type().IsIntegral() && v.type().id() != LogicalTypeId::BIGNUM)) {
-				throw BinderException(
-				    "DuckIR VSS index 'seed' must be a non-NULL integer between %d and %d (inclusive)", MIN_SEED,
-				    MAX_SEED);
+			optional<Value> seed_val;
+			if (!v.IsNull() && (v.type().IsIntegral() || v.type().id() == LogicalTypeId::BIGNUM)) {
+				seed_val = v.DefaultTryCastAs(LogicalType::INTEGER);
 			}
-			const auto seed_val = v.DefaultTryCastAs(LogicalType::INTEGER);
 			if (!seed_val || seed_val->GetValue<int32_t>() < MIN_SEED || seed_val->GetValue<int32_t>() > MAX_SEED) {
-				throw BinderException("DuckIR VSS index 'seed' must be between %d and %d (inclusive), not %s", MIN_SEED,
-				                      MAX_SEED, v.ToString());
+				throw BinderException("DuckIR VSS index 'seed' must be an integer between %d and %d (inclusive), "
+				                      "not %s",
+				                      MIN_SEED, MAX_SEED, v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, CLUSTER_SKETCHES)) {
 			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
-				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a non-NULL boolean");
+				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean, not %s", v.ToSQLString());
 			}
 		} else {
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'", k);
