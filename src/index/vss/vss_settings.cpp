@@ -19,11 +19,17 @@ static constexpr const char *CLUSTER_PAGING = "duckir_vss_cluster_paging";
 static constexpr bool DEFAULT_CLUSTER_PAGING = true;
 
 static void RegisterClusterPaging(DatabaseInstance &db) {
-	ExtensionOption option("indexes loaded from a database file read their clusters from it as searches need "
-	                       "them, so they can be larger than memory_limit; false loads them fully when they "
-	                       "load (default: true)",
-	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_CLUSTER_PAGING), SetScope::GLOBAL,
-	                       false, false);
+	ExtensionOption option(
+	    "indexes loaded from a database file read their clusters from it as searches need "
+	    "them, so they can be larger than memory_limit; false loads them fully when they "
+	    "load (default: true)",
+	    LogicalType::BOOLEAN,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", CLUSTER_PAGING);
+		    }
+	    },
+	    Value::BOOLEAN(DEFAULT_CLUSTER_PAGING), SetScope::GLOBAL, false, false);
 	option.supports_session = false;
 	db.config.AddExtensionOption(CLUSTER_PAGING, std::move(option));
 }
@@ -42,11 +48,17 @@ static constexpr const char *PAGING_COUNTERS = "duckir_vss_paging_counters";
 static constexpr bool DEFAULT_PAGING_COUNTERS = false;
 
 static void RegisterPagingCounters(DatabaseInstance &db) {
-	ExtensionOption option("indexes loaded with it on count their cluster cache's acquires, misses and bytes "
-	                       "read, of the clusters and of their sketches, and the blocks read, in "
-	                       "duckir_vss_index_info (default: false)",
-	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_PAGING_COUNTERS), SetScope::GLOBAL,
-	                       false, false);
+	ExtensionOption option(
+	    "indexes loaded with it on count their cluster cache's acquires, misses and bytes "
+	    "read, of the clusters and of their sketches, and the blocks read, in "
+	    "duckir_vss_index_info (default: false)",
+	    LogicalType::BOOLEAN,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", PAGING_COUNTERS);
+		    }
+	    },
+	    Value::BOOLEAN(DEFAULT_PAGING_COUNTERS), SetScope::GLOBAL, false, false);
 	option.supports_session = false;
 	db.config.AddExtensionOption(PAGING_COUNTERS, std::move(option));
 }
@@ -65,10 +77,16 @@ static constexpr const char *CACHE_TIERS = "duckir_vss_cache_tiers";
 static constexpr bool DEFAULT_CACHE_TIERS = true;
 
 static void RegisterCacheTiers(DatabaseInstance &db) {
-	ExtensionOption option("in indexes loaded with it on, the clusters searches read most often are the last "
-	                       "DuckDB evicts from memory (default: true)",
-	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_CACHE_TIERS), SetScope::GLOBAL, false,
-	                       false);
+	ExtensionOption option(
+	    "in indexes loaded with it on, the clusters searches read most often are the last "
+	    "DuckDB evicts from memory (default: true)",
+	    LogicalType::BOOLEAN,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", CACHE_TIERS);
+		    }
+	    },
+	    Value::BOOLEAN(DEFAULT_CACHE_TIERS), SetScope::GLOBAL, false, false);
 	option.supports_session = false;
 	db.config.AddExtensionOption(CACHE_TIERS, std::move(option));
 }
@@ -89,19 +107,21 @@ static constexpr PDX::ClusterSketchCheck DEFAULT_CLUSTER_SKETCH_CHECK =
     PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED;
 
 static PDX::ClusterSketchCheck ParseClusterSketchCheck(const Value &value, string *normalized = nullptr) {
-	const auto policy = StringUtil::Lower(value.ToString());
-	if (normalized) {
-		*normalized = policy;
-	}
-	if (policy == "never") {
-		return PDX::ClusterSketchCheck::NEVER;
-	}
-	if (policy == "when_cluster_not_cached") {
-		return PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED;
+	if (!value.IsNull()) {
+		const auto policy = StringUtil::Lower(value.ToString());
+		if (normalized) {
+			*normalized = policy;
+		}
+		if (policy == "never") {
+			return PDX::ClusterSketchCheck::NEVER;
+		}
+		if (policy == "when_cluster_not_cached") {
+			return PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED;
+		}
 	}
 	throw InvalidInputException("duckir_vss_cluster_sketch_check must be 'never' or "
-	                            "'when_cluster_not_cached', not '%s'",
-	                            value.ToString());
+	                            "'when_cluster_not_cached', not %s",
+	                            value.IsNull() ? "NULL" : value.ToSQLString());
 }
 
 static void RegisterClusterSketchCheck(DatabaseInstance &db) {
@@ -139,12 +159,11 @@ static void RegisterMaxClusterSize(DatabaseInstance &db) {
 	    "incremental maintenance splits clusters when they reach this size, between 32 and 2048 (default: 384)",
 	    LogicalType::UBIGINT,
 	    [](ClientContext &, SetScope, Value &parameter) {
-		    const auto max_cluster_size = parameter.GetValue<uint64_t>();
-		    if (max_cluster_size < PDX::MAX_CLUSTER_SIZE_LOWER_BOUND ||
-		        max_cluster_size > MAX_CLUSTER_SIZE_UPPER_BOUND) {
+		    if (parameter.IsNull() || parameter.GetValue<uint64_t>() < PDX::MAX_CLUSTER_SIZE_LOWER_BOUND ||
+		        parameter.GetValue<uint64_t>() > MAX_CLUSTER_SIZE_UPPER_BOUND) {
 			    throw InvalidInputException(
-			        "duckir_vss_experimental_max_cluster_size must be between %d and %d, not %d",
-			        PDX::MAX_CLUSTER_SIZE_LOWER_BOUND, MAX_CLUSTER_SIZE_UPPER_BOUND, max_cluster_size);
+			        "duckir_vss_experimental_max_cluster_size must be between %d and %d, not %s",
+			        PDX::MAX_CLUSTER_SIZE_LOWER_BOUND, MAX_CLUSTER_SIZE_UPPER_BOUND, parameter.ToString());
 		    }
 	    },
 	    Value::UBIGINT(DEFAULT_MAX_CLUSTER_SIZE), SetScope::GLOBAL, false, false);
@@ -169,7 +188,7 @@ static constexpr const char *N_PROBE = "duckir_vss_n_probe";
 static void RegisterNProbe(DatabaseInstance &db) {
 	ExtensionOption option("override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
 	                           to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
-	                       LogicalType::INTEGER, nullptr, Value(), SetScope::SESSION, false, false);
+	                       LogicalType::INTEGER, nullptr, Value(LogicalType::INTEGER), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(N_PROBE, std::move(option));
 }
 
@@ -192,11 +211,17 @@ static constexpr const char *RANK_CLUSTERS_ACROSS_ROW_GROUPS = "duckir_vss_rank_
 static constexpr bool DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS = true;
 
 static void RegisterRankClustersAcrossRowGroups(DatabaseInstance &db) {
-	ExtensionOption option("LATERAL index joins probe clusters nearest to the "
-	                       "query across all row groups (default: true); false probes the n_probe nearest of "
-	                       "each row group",
-	                       LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS),
-	                       SetScope::SESSION, false, false);
+	ExtensionOption option(
+	    "LATERAL index joins probe clusters nearest to the "
+	    "query across all row groups (default: true); false probes the n_probe nearest of "
+	    "each row group",
+	    LogicalType::BOOLEAN,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", RANK_CLUSTERS_ACROSS_ROW_GROUPS);
+		    }
+	    },
+	    Value::BOOLEAN(DEFAULT_RANK_CLUSTERS_ACROSS_ROW_GROUPS), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(RANK_CLUSTERS_ACROSS_ROW_GROUPS, std::move(option));
 }
 
@@ -218,8 +243,13 @@ static void RegisterBruteforceRowsPerCluster(DatabaseInstance &db) {
 	    "filtered LATERAL index joins search the passing rows by brute force, without the index, when they number "
 	    "at most this many per cluster of the row groups they are in, and at most duckir_vss_bruteforce_max_rows "
 	    "(default: 2, 0 disables it)",
-	    LogicalType::DOUBLE, nullptr, Value::DOUBLE(DEFAULT_BRUTEFORCE_ROWS_PER_CLUSTER), SetScope::SESSION, false,
-	    false);
+	    LogicalType::DOUBLE,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", BRUTEFORCE_ROWS_PER_CLUSTER);
+		    }
+	    },
+	    Value::DOUBLE(DEFAULT_BRUTEFORCE_ROWS_PER_CLUSTER), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(BRUTEFORCE_ROWS_PER_CLUSTER, std::move(option));
 }
 
@@ -237,10 +267,16 @@ static constexpr const char *BRUTEFORCE_MAX_ROWS = "duckir_vss_bruteforce_max_ro
 static constexpr uint64_t DEFAULT_BRUTEFORCE_MAX_ROWS = 100000;
 
 static void RegisterBruteforceMaxRows(DatabaseInstance &db) {
-	ExtensionOption option("the most passing rows a filtered LATERAL index join searches by brute force "
-	                       "(default: 100000, 0 disables it)",
-	                       LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_BRUTEFORCE_MAX_ROWS),
-	                       SetScope::SESSION, false, false);
+	ExtensionOption option(
+	    "the most passing rows a filtered LATERAL index join searches by brute force "
+	    "(default: 100000, 0 disables it)",
+	    LogicalType::UBIGINT,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", BRUTEFORCE_MAX_ROWS);
+		    }
+	    },
+	    Value::UBIGINT(DEFAULT_BRUTEFORCE_MAX_ROWS), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(BRUTEFORCE_MAX_ROWS, std::move(option));
 }
 
@@ -259,22 +295,24 @@ static constexpr const char *DEFAULT_ON_THE_FLY_INDEXING_STR = "never";
 static constexpr OnTheFlyIndexingMode DEFAULT_ON_THE_FLY_INDEXING = OnTheFlyIndexingMode::NEVER;
 
 static OnTheFlyIndexingMode ParseOnTheFlyIndexingMode(const Value &value, string *normalized = nullptr) {
-	const auto mode = StringUtil::Lower(value.ToString());
-	if (normalized) {
-		*normalized = mode;
+	if (!value.IsNull()) {
+		const auto mode = StringUtil::Lower(value.ToString());
+		if (normalized) {
+			*normalized = mode;
+		}
+		if (mode == "always") {
+			return OnTheFlyIndexingMode::ALWAYS;
+		}
+		if (mode == "never") {
+			return OnTheFlyIndexingMode::NEVER;
+		}
+		if (mode == "auto") {
+			return OnTheFlyIndexingMode::AUTO;
+		}
 	}
-	if (mode == "always") {
-		return OnTheFlyIndexingMode::ALWAYS;
-	}
-	if (mode == "never") {
-		return OnTheFlyIndexingMode::NEVER;
-	}
-	if (mode == "auto") {
-		return OnTheFlyIndexingMode::AUTO;
-	}
-	throw InvalidInputException("duckir_vss_experimental_on_the_fly_indexing must be 'always', 'never' or 'auto', not "
-	                            "'%s'",
-	                            value.ToString());
+	throw InvalidInputException("duckir_vss_experimental_on_the_fly_indexing must be 'always', 'never' or 'auto', "
+	                            "not %s",
+	                            value.IsNull() ? "NULL" : value.ToSQLString());
 }
 
 static void RegisterOnTheFlyIndexingMode(DatabaseInstance &db) {
@@ -309,8 +347,13 @@ static void RegisterOnTheFlyIndexingThreshold(DatabaseInstance &db) {
 	ExtensionOption option(
 	    "with duckir_vss_experimental_on_the_fly_indexing = 'auto', the indexes over the passing rows are built when "
 	    "there are at most this many passing rows per query, queries as estimated (default: 20)",
-	    LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_THRESHOLD), SetScope::SESSION, false,
-	    false);
+	    LogicalType::UBIGINT,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", ON_THE_FLY_INDEXING_THRESHOLD);
+		    }
+	    },
+	    Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_THRESHOLD), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(ON_THE_FLY_INDEXING_THRESHOLD, std::move(option));
 }
 
@@ -328,10 +371,16 @@ static constexpr const char *ON_THE_FLY_INDEXING_MAX_ROW_GROUPS = "duckir_vss_on
 static constexpr uint64_t DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS = 0;
 
 static void RegisterOnTheFlyIndexingMaxRowGroups(DatabaseInstance &db) {
-	ExtensionOption option("the most consecutive row groups whose passing rows go into one index built on the "
-	                       "fly (default: 0, no limit: the memory left decides)",
-	                       LogicalType::UBIGINT, nullptr, Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS),
-	                       SetScope::SESSION, false, false);
+	ExtensionOption option(
+	    "the most consecutive row groups whose passing rows go into one index built on the "
+	    "fly (default: 0, no limit: the memory left decides)",
+	    LogicalType::UBIGINT,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull()) {
+			    throw InvalidInputException("%s setting cannot be NULL", ON_THE_FLY_INDEXING_MAX_ROW_GROUPS);
+		    }
+	    },
+	    Value::UBIGINT(DEFAULT_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS), SetScope::SESSION, false, false);
 	db.config.AddExtensionOption(ON_THE_FLY_INDEXING_MAX_ROW_GROUPS, std::move(option));
 }
 
