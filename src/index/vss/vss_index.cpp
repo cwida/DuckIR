@@ -840,7 +840,7 @@ unique_ptr<PDX::ClusterSketchQueryTable>
 VSSIndex::CreateSketchQueryTable(const float *const preprocessed_query_embedding) const {
 	const auto check = vss_wrapper->GetClusterSketchCheck();
 	// Without paging every cluster is in memory, so WHEN_CLUSTER_NOT_CACHED never checks
-	if (!vss_wrapper->BuildsClusterSketches() || check == PDX::ClusterSketchCheck::NEVER ||
+	if (!vss_wrapper->options.cluster_sketches || check == PDX::ClusterSketchCheck::NEVER ||
 	    (check == PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED && !cluster_paging)) {
 		return nullptr;
 	}
@@ -1073,13 +1073,14 @@ unique_ptr<VSSIndexStats> VSSIndex::GetStats(const ClientContext &context) const
 	auto result = make_uniq<VSSIndexStats>();
 
 	// Make sure to sync any changes made here to `vss_index_info_function.cpp`.
-	result->metric = GetDistanceMetric();
-	result->quantization = GetQuantization();
+	const auto &options = vss_wrapper->options;
+	result->metric = options.DistanceMetricToString();
+	result->quantization = options.QuantizationToString();
 	result->num_dimensions = static_cast<int64_t>(GetNumDimensions());
-	result->n_probe = static_cast<int64_t>(vss_wrapper->GetNProbe());
-	result->seed = static_cast<int64_t>(vss_wrapper->GetSeed());
+	result->n_probe = options.n_probe;
+	result->seed = options.seed;
 	result->is_normalized = IsNormalized();
-	result->cluster_sketches = vss_wrapper->BuildsClusterSketches();
+	result->cluster_sketches = options.cluster_sketches;
 	result->approximate_lower_bound_memory_usage_bytes = static_cast<int64_t>(vss_wrapper->GetInMemorySizeInBytes());
 	result->table_scan_reserved_bytes = static_cast<int64_t>(table_scan_reserved_bytes.load());
 	if (storage_reader) {
@@ -1279,7 +1280,7 @@ IndexStorageInfo VSSIndex::MakeStorageInfo() const {
 	info.root = directory_chain.head.Get();
 	info.options.emplace("storage_version", Value::UINTEGER(VSS_STORAGE_VERSION));
 	info.options.emplace("directory_bytes", Value::UBIGINT(directory_chain.num_bytes));
-	vss_wrapper->GetOptions().AddIndexOptionsToStorageInfo(info);
+	vss_wrapper->options.AddIndexOptionsToStorageInfo(info);
 	info.allocator_infos.push_back(allocator->GetInfo());
 	return info;
 }
@@ -1442,23 +1443,15 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 	return false;
 }
 
-string VSSIndex::GetQuantization() const {
-	return VSSIndexOptions::QuantizationToString(vss_wrapper->GetQuantization());
-}
-
 const case_insensitive_map_t<PDX::ClusterSketchCheck> VSSIndex::CLUSTER_SKETCH_CHECK_MAP = {
     {"never", PDX::ClusterSketchCheck::NEVER},
     {"when_cluster_not_cached", PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED},
 };
 
-string VSSIndex::GetDistanceMetric() const {
-	return VSSIndexOptions::DistanceMetricToString(vss_wrapper->GetDistanceMetric());
-}
-
 unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vss_wrapper) {
 	identifier_set_t distance_functions;
 
-	switch (vss_wrapper.GetDistanceMetric()) {
+	switch (vss_wrapper.options.metric) {
 	case PDX::DistanceMetric::L2SQ:
 		distance_functions = {"array_distance", "<->"};
 		break;

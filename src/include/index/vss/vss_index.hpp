@@ -191,7 +191,7 @@ private:
 	// Calls f with the wrapper as its quantization's VSSWrapperParallel, and returns what f returns.
 	template <class F>
 	decltype(auto) DispatchWrapper(F &&f) const {
-		switch (vss_wrapper->GetQuantization()) {
+		switch (vss_wrapper->options.quantization) {
 		case PDX::F32:
 			return f(*static_cast<const VSSWrapperF32 *>(vss_wrapper.get()));
 		case PDX::U8:
@@ -204,7 +204,7 @@ private:
 	}
 	template <class F>
 	decltype(auto) DispatchWrapper(F &&f) {
-		switch (vss_wrapper->GetQuantization()) {
+		switch (vss_wrapper->options.quantization) {
 		case PDX::F32:
 			return f(*static_cast<VSSWrapperF32 *>(vss_wrapper.get()));
 		case PDX::U8:
@@ -543,16 +543,13 @@ public:
 		return max_num_clusters;
 	}
 
-	string GetQuantization() const;
-	PDX::Quantization GetQuantizationType() const {
-		return vss_wrapper->GetQuantization();
+	const VSSIndexOptions &GetOptions() const {
+		return vss_wrapper->options;
 	}
 
 	idx_t GetNumDimensions() const {
 		return vss_wrapper->GetNumDimensions();
 	}
-
-	string GetDistanceMetric() const;
 
 	bool IsNormalized() const {
 		return vss_wrapper->IsNormalized();
@@ -560,7 +557,7 @@ public:
 
 	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
 	idx_t GetEffectiveNProbe(const ClientContext &context) const {
-		auto current_n_probe = static_cast<idx_t>(vss_wrapper->GetNProbe());
+		auto current_n_probe = static_cast<idx_t>(vss_wrapper->options.n_probe);
 
 		Value vss_n_probe_opt;
 		if (context.TryGetCurrentSetting("duckir_vss_n_probe", vss_n_probe_opt)) {

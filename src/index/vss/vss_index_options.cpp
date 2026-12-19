@@ -19,7 +19,7 @@ const case_insensitive_map_t<PDX::Quantization> VSSIndexOptions::QUANTIZATION_MA
     {"u4", PDX::Quantization::SAQ},
 };
 
-string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric) {
+string VSSIndexOptions::DistanceMetricToString() const {
 	switch (metric) {
 	case PDX::DistanceMetric::L2SQ:
 		return "l2sq";
@@ -32,7 +32,7 @@ string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric)
 	}
 }
 
-string VSSIndexOptions::QuantizationToString(const PDX::Quantization quantization) {
+string VSSIndexOptions::QuantizationToString() const {
 	switch (quantization) {
 	case PDX::Quantization::F32:
 		return "f32";
@@ -155,8 +155,8 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 }
 
 void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {
-	info.options.emplace(METRIC, Value(DistanceMetricToString(metric)));
-	info.options.emplace(QUANTIZATION, Value(QuantizationToString(quantization)));
+	info.options.emplace(METRIC, Value(DistanceMetricToString()));
+	info.options.emplace(QUANTIZATION, Value(QuantizationToString()));
 	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
 	info.options.emplace(SEED, Value::INTEGER(seed));
 	info.options.emplace(CLUSTER_SKETCHES, Value::BOOLEAN(cluster_sketches));

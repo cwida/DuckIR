@@ -40,8 +40,8 @@ struct VSSIndexOptions {
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool cluster_sketches;
 
-	static string DistanceMetricToString(PDX::DistanceMetric metric);
-	static string QuantizationToString(PDX::Quantization quantization);
+	string DistanceMetricToString() const;
+	string QuantizationToString() const;
 
 	// Validates user-supplied WITH (...) options when creating the index for the first time (VSSIndex::CreatePlan).
 	static void Validate(const case_insensitive_map_t<Value> &options, idx_t num_dimensions);

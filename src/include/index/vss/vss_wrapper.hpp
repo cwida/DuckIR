@@ -38,6 +38,8 @@ public:
 	static constexpr uint32_t DEFAULT_MAX_CLUSTER_SIZE = 384;
 	static constexpr uint32_t MAX_CLUSTER_SIZE_UPPER_BOUND = 2048;
 
+	const VSSIndexOptions options;
+
 private:
 	const uint32_t num_dimensions;
 	// Whether the embeddings (both the query embeddings and those stored in the
@@ -45,7 +47,6 @@ private:
 	// distance (L2SQ). To compute the cosine and inner product distances we
 	// normalize and then use L2SQ.
 	const bool is_normalized;
-	const VSSIndexOptions options;
 
 	// The clusters of a row group that still receives rows split at this size: the
 	// duckir_vss_experimental_max_cluster_size setting when the index was created or loaded.
@@ -63,9 +64,10 @@ public:
 	VSSWrapper(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
 	           PDX::ClusterSketchCheck cluster_sketch_check, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
-	    : num_dimensions(num_dimensions), is_normalized(PDX::DistanceMetricRequiresNormalization(options.metric)),
-	      options(options), max_cluster_size(max_cluster_size), cluster_sketch_check(cluster_sketch_check),
-	      memory_allocator(memory_allocator), pruner(std::move(pruner_p)), saq_model(std::move(saq_model_p)) {
+	    : options(options), num_dimensions(num_dimensions),
+	      is_normalized(PDX::DistanceMetricRequiresNormalization(options.metric)), max_cluster_size(max_cluster_size),
+	      cluster_sketch_check(cluster_sketch_check), memory_allocator(memory_allocator), pruner(std::move(pruner_p)),
+	      saq_model(std::move(saq_model_p)) {
 	}
 	virtual ~VSSWrapper() = default;
 
@@ -102,29 +104,11 @@ public:
 	uint32_t GetNumDimensions() const {
 		return num_dimensions;
 	}
-	const VSSIndexOptions &GetOptions() const {
-		return options;
-	}
-	PDX::DistanceMetric GetDistanceMetric() const {
-		return options.metric;
-	}
-	PDX::Quantization GetQuantization() const {
-		return options.quantization;
-	}
 	bool IsNormalized() const {
 		return is_normalized;
 	}
-	uint32_t GetNProbe() const {
-		return static_cast<uint32_t>(options.n_probe);
-	}
-	int32_t GetSeed() const {
-		return options.seed;
-	}
 	uint32_t GetMaxClusterSize() const {
 		return max_cluster_size;
-	}
-	bool BuildsClusterSketches() const {
-		return options.cluster_sketches;
 	}
 	PDX::ClusterSketchCheck GetClusterSketchCheck() const {
 		return cluster_sketch_check;
@@ -247,7 +231,7 @@ public:
 
 	uint64_t EstimateBuildPeakBytes(const idx_t num_embeddings) const {
 		idx_t bytes_per_embedding = GetNumDimensions() * sizeof(PDX::pdx_data_t<Q>) + sizeof(uint32_t);
-		if (BuildsClusterSketches()) {
+		if (options.cluster_sketches) {
 			bytes_per_embedding += PDX::ClusterSketchQuantizer(GetNumDimensions()).row_size_in_bytes;
 		}
 		return static_cast<uint64_t>(BUILD_PEAK_FACTOR * static_cast<double>(num_embeddings * bytes_per_embedding));
@@ -276,8 +260,9 @@ public:
 		}
 		const uint32_t d = GetNumDimensions();
 		skmeans::SerialExecutor serial_executor;
-		auto fit = PDX::SAQQuantizer::Fit(rows, num_rows, d, SAQ_BITS_PER_DIMENSION, static_cast<uint32_t>(GetSeed()),
-		                                  executor ? *executor : serial_executor, memory_allocator);
+		auto fit =
+		    PDX::SAQQuantizer::Fit(rows, num_rows, d, SAQ_BITS_PER_DIMENSION, static_cast<uint32_t>(options.seed),
+		                           executor ? *executor : serial_executor, memory_allocator);
 		auto fitted_pruner = make_uniq<PDX::ADSamplingPruner>(d, fit.rotation.get(), d, &memory_allocator);
 		std::vector<std::unique_ptr<PDX::IPDXIndex>> rotated_flat_indexes(row_groups.size());
 		for (idx_t i = 0; i < row_groups.size(); i++) {
@@ -871,7 +856,7 @@ private:
 	}
 
 	unique_ptr<PDX::PDXIndex<Q>> MakeIVFIndex(PDX::PDXIndexConfig config) const {
-		config.build_cluster_sketches = BuildsClusterSketches();
+		config.build_cluster_sketches = options.cluster_sketches;
 		if constexpr (Q == PDX::SAQ) {
 			if (!saq_model) {
 				throw InternalException(
