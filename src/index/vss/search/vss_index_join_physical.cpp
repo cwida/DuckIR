@@ -13,6 +13,7 @@
 #include "index/vss/vss_blob_codec.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_parallel_executor.hpp"
+#include "index/vss/vss_settings.hpp"
 
 #include "pdx/ivf_searcher.hpp"
 
@@ -36,14 +37,20 @@ PhysicalVSSIndexJoin::PhysicalVSSIndexJoin(PhysicalPlan &physical_plan, vector<L
 	}
 }
 
-// duckir_vss_experimental_on_the_fly_indexing: whether a filtered join builds indexes over the passing rows.
-enum class OnTheFlyIndexingMode : uint8_t { NEVER, ALWAYS, AUTO };
-
 // The part of the search that is the same for every query, set up once per operator.
 class VSSIndexJoinSearch {
 public:
 	VSSIndexJoinSearch(ClientContext &context, const PhysicalVSSIndexJoin &op)
 	    : guard(AcquireSearchGuard(context, op.table, op.index_info.oid)), index(guard->index), limit(op.limit),
+	      rank_clusters_across_row_groups(VSSSettings::GetRankClustersAcrossRowGroups(context)),
+	      max_passing_rows_per_cluster_for_flat_search(VSSSettings::GetBruteforceRowsPerCluster(context)),
+	      max_passing_rows_for_flat_search(VSSSettings::GetBruteforceMaxRows(context)),
+	      // The on-the-fly indexes prune with ADSampling, which needs a random rotation: u4's is its SAQ fit's.
+	      on_the_fly_indexing(index.GetOptions().quantization == PDX::Quantization::SAQ
+	                              ? OnTheFlyIndexingMode::NEVER
+	                              : VSSSettings::GetOnTheFlyIndexingMode(context)),
+	      on_the_fly_indexing_threshold(VSSSettings::GetOnTheFlyIndexingThreshold(context)),
+	      max_row_groups_per_on_the_fly_index(VSSSettings::GetOnTheFlyIndexingMaxRowGroups(context)),
 	      is_filtered(op.IsSink()), shared_predicate_evaluators(index.GetNumRowGroups()),
 	      buffer_manager(BufferManager::GetBufferManager(context)) {
 		// A filtered join gets visible row ids from its child. Otherwise share each mirror's filter across queries.
@@ -62,48 +69,6 @@ public:
 		const idx_t max_num_clusters = index.GetMaxNumClusters();
 		clusters_to_probe_on_first_iteration =
 		    (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
-		Value rank_clusters_across_row_groups_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_rank_clusters_across_row_groups",
-		                                 rank_clusters_across_row_groups_setting) &&
-		    !rank_clusters_across_row_groups_setting.IsNull()) {
-			rank_clusters_across_row_groups = rank_clusters_across_row_groups_setting.GetValue<bool>();
-		}
-		Value max_passing_rows_per_cluster_for_flat_search_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_bruteforce_rows_per_cluster",
-		                                 max_passing_rows_per_cluster_for_flat_search_setting) &&
-		    !max_passing_rows_per_cluster_for_flat_search_setting.IsNull()) {
-			max_passing_rows_per_cluster_for_flat_search =
-			    max_passing_rows_per_cluster_for_flat_search_setting.GetValue<double>();
-		}
-		Value max_passing_rows_for_flat_search_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_bruteforce_max_rows", max_passing_rows_for_flat_search_setting) &&
-		    !max_passing_rows_for_flat_search_setting.IsNull()) {
-			max_passing_rows_for_flat_search = max_passing_rows_for_flat_search_setting.GetValue<uint64_t>();
-		}
-		Value on_the_fly_indexing_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_experimental_on_the_fly_indexing", on_the_fly_indexing_setting) &&
-		    !on_the_fly_indexing_setting.IsNull()) {
-			const auto mode = on_the_fly_indexing_setting.ToString();
-			on_the_fly_indexing = mode == "always" ? OnTheFlyIndexingMode::ALWAYS
-			                      : mode == "auto" ? OnTheFlyIndexingMode::AUTO
-			                                       : OnTheFlyIndexingMode::NEVER;
-		}
-		// The on-the-fly indexes prune with ADSampling, which needs a random rotation: u4's is its SAQ fit's.
-		if (index.GetOptions().quantization == PDX::Quantization::SAQ) {
-			on_the_fly_indexing = OnTheFlyIndexingMode::NEVER;
-		}
-		Value on_the_fly_indexing_threshold_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_on_the_fly_indexing_threshold",
-		                                 on_the_fly_indexing_threshold_setting) &&
-		    !on_the_fly_indexing_threshold_setting.IsNull()) {
-			on_the_fly_indexing_threshold = on_the_fly_indexing_threshold_setting.GetValue<uint64_t>();
-		}
-		Value max_row_groups_per_on_the_fly_index_setting;
-		if (context.TryGetCurrentSetting("duckir_vss_on_the_fly_indexing_max_row_groups",
-		                                 max_row_groups_per_on_the_fly_index_setting) &&
-		    !max_row_groups_per_on_the_fly_index_setting.IsNull()) {
-			max_row_groups_per_on_the_fly_index = max_row_groups_per_on_the_fly_index_setting.GetValue<uint64_t>();
-		}
 	}
 
 	~VSSIndexJoinSearch() {
@@ -120,12 +85,12 @@ public:
 
 	idx_t clusters_to_probe_on_first_iteration {0};
 	static constexpr idx_t CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION = 5;
-	bool rank_clusters_across_row_groups {true};
-	double max_passing_rows_per_cluster_for_flat_search {2.0};
-	idx_t max_passing_rows_for_flat_search {100000};
-	OnTheFlyIndexingMode on_the_fly_indexing {OnTheFlyIndexingMode::NEVER};
-	idx_t on_the_fly_indexing_threshold {20};
-	idx_t max_row_groups_per_on_the_fly_index {0};
+	const bool rank_clusters_across_row_groups;
+	const double max_passing_rows_per_cluster_for_flat_search;
+	const idx_t max_passing_rows_for_flat_search;
+	const OnTheFlyIndexingMode on_the_fly_indexing;
+	const idx_t on_the_fly_indexing_threshold;
+	const idx_t max_row_groups_per_on_the_fly_index;
 	// The build's peak memory beyond the indexes, in embeddings of the largest window: its gathered embeddings (1) and
 	// the k-means scratch (0.1).
 	static constexpr double ON_THE_FLY_INDEX_BUILD_PEAK_MEMORY_FACTOR = 1.1;

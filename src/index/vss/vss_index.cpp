@@ -17,6 +17,7 @@
 #include "pdx/utils.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_parallel_executor.hpp"
+#include "index/vss/vss_settings.hpp"
 
 #include "index/vss/vss_module.hpp"
 
@@ -49,22 +50,11 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	const auto index_options =
 	    VSSIndexOptions::Parse(persistence_info.IsValid() ? persistence_info.options : index_creation_options);
 
-	Value max_cluster_size_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_experimental_max_cluster_size", max_cluster_size_setting);
-	const auto max_cluster_size = max_cluster_size_setting.IsNull() ? VSSWrapper::DEFAULT_MAX_CLUSTER_SIZE
-	                                                                : max_cluster_size_setting.GetValue<uint32_t>();
-	Value cluster_sketch_check_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cluster_sketch_check", cluster_sketch_check_setting);
-	const auto cluster_sketch_check = cluster_sketch_check_setting.IsNull()
-	                                      ? PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED
-	                                      : CLUSTER_SKETCH_CHECK_MAP.at(cluster_sketch_check_setting.ToString());
-
-	Value cluster_paging_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cluster_paging", cluster_paging_setting);
-	cluster_paging = cluster_paging_setting.IsNull() || cluster_paging_setting.GetValue<bool>();
-	Value paging_counters_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_paging_counters", paging_counters_setting);
-	record_paging_counters = !paging_counters_setting.IsNull() && paging_counters_setting.GetValue<bool>();
+	auto &db_instance = db.GetDatabase();
+	const auto max_cluster_size = VSSSettings::GetMaxClusterSize(db_instance);
+	const auto cluster_sketch_check = VSSSettings::GetClusterSketchCheck(db_instance);
+	cluster_paging = VSSSettings::GetClusterPaging(db_instance);
+	record_paging_counters = VSSSettings::GetPagingCounters(db_instance);
 
 	auto &block_manager = table_io_manager.GetIndexBlockManager();
 	allocator = make_uniq<FixedSizeAllocator>(VSSBlockChain::GetSegmentSize(block_manager), block_manager);
@@ -106,9 +96,7 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		vss_wrapper->CreatePruner();
 		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
 	}
-	Value cache_tiers_setting;
-	db.GetDatabase().TryGetCurrentSetting("duckir_vss_cache_tiers", cache_tiers_setting);
-	cache_tiers = cache_tiers_setting.IsNull() || cache_tiers_setting.GetValue<bool>();
+	cache_tiers = VSSSettings::GetCacheTiers(db_instance);
 	// An index created in this session pages its row groups from their temporary chains.
 	if (cluster_paging && !storage_reader) {
 		storage_reader = make_uniq<VSSBlockChainReader>(table_io_manager.GetIndexBlockManager(), allocator->GetInfo());
@@ -1443,10 +1431,10 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 	return false;
 }
 
-const case_insensitive_map_t<PDX::ClusterSketchCheck> VSSIndex::CLUSTER_SKETCH_CHECK_MAP = {
-    {"never", PDX::ClusterSketchCheck::NEVER},
-    {"when_cluster_not_cached", PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED},
-};
+idx_t VSSIndex::GetEffectiveNProbe(const ClientContext &context) const {
+	const auto n_probe_override = VSSSettings::TryGetNProbe(context);
+	return n_probe_override.IsValid() ? n_probe_override.GetIndex() : static_cast<idx_t>(vss_wrapper->options.n_probe);
+}
 
 unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vss_wrapper) {
 	identifier_set_t distance_functions;
@@ -1508,92 +1496,6 @@ void VSSModule::RegisterIndex(DatabaseInstance &db) {
 		return std::move(res);
 	};
 	index_type.create_plan = VSSIndex::CreatePlan;
-
-	db.config.AddExtensionOption("duckir_vss_n_probe",
-	                             "override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
-	                                 to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
-	                             LogicalType::INTEGER, Value());
-	db.config.AddExtensionOption("duckir_vss_rank_clusters_across_row_groups",
-	                             "LATERAL index joins probe clusters nearest to the "
-	                             "query across all row groups (default: true); false probes the n_probe nearest of "
-	                             "each row group",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(true));
-	db.config.AddExtensionOption(
-	    "duckir_vss_bruteforce_rows_per_cluster",
-	    "filtered LATERAL index joins search the passing rows by brute force, without the index, when they number "
-	    "at most this many per cluster of the row groups they are in, and at most duckir_vss_bruteforce_max_rows "
-	    "(default: 2, 0 disables it)",
-	    LogicalType::DOUBLE, Value::DOUBLE(2.0));
-	db.config.AddExtensionOption("duckir_vss_bruteforce_max_rows",
-	                             "the most passing rows a filtered LATERAL index join searches by brute force "
-	                             "(default: 100000, 0 disables it)",
-	                             LogicalType::UBIGINT, Value::UBIGINT(100000));
-	db.config.AddExtensionOption(
-	    "duckir_vss_experimental_on_the_fly_indexing",
-	    "filtered LATERAL index joins whose passing rows are too many for a brute-force search build indexes over only "
-	    "the passing rows and search them instead of the row groups: 'always', 'never' or 'auto' (when there are at "
-	    "most duckir_vss_on_the_fly_indexing_threshold passing rows per query, queries as estimated; default: never)",
-	    LogicalType::VARCHAR, Value("never"), [](ClientContext &, SetScope, Value &parameter) {
-		    const auto mode = StringUtil::Lower(parameter.ToString());
-		    if (mode != "always" && mode != "never" && mode != "auto") {
-			    throw InvalidInputException(
-			        "duckir_vss_experimental_on_the_fly_indexing must be 'always', 'never' or 'auto', not '%s'",
-			        parameter.ToString());
-		    }
-		    parameter = Value(mode);
-	    });
-	db.config.AddExtensionOption(
-	    "duckir_vss_on_the_fly_indexing_threshold",
-	    "with duckir_vss_experimental_on_the_fly_indexing = 'auto', the indexes over the passing rows are built when "
-	    "there are at most this many passing rows per query, queries as estimated (default: 20)",
-	    LogicalType::UBIGINT, Value::UBIGINT(20));
-	db.config.AddExtensionOption("duckir_vss_on_the_fly_indexing_max_row_groups",
-	                             "the most consecutive row groups whose passing rows go into one index built on the "
-	                             "fly (default: 0, no limit: the memory left decides)",
-	                             LogicalType::UBIGINT, Value::UBIGINT(0));
-	db.config.AddExtensionOption("duckir_vss_cluster_paging",
-	                             "indexes loaded from a database file read their clusters from it as searches need "
-	                             "them, so they can be larger than memory_limit; false loads them fully when they "
-	                             "load (default: true)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
-	db.config.AddExtensionOption("duckir_vss_paging_counters",
-	                             "indexes loaded with it on count their cluster cache's acquires, misses and bytes "
-	                             "read, of the clusters and of their sketches, and the blocks read, in "
-	                             "duckir_vss_index_info (default: false)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
-	db.config.AddExtensionOption("duckir_vss_cache_tiers",
-	                             "in indexes loaded with it on, the clusters searches read most often are the last "
-	                             "DuckDB evicts from memory (default: true)",
-	                             LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
-	db.config.AddExtensionOption(
-	    "duckir_vss_cluster_sketch_check",
-	    "when searches of indexes loaded with it check a cluster's sketch before probing it: 'never' or "
-	    "'when_cluster_not_cached', when the cluster must be read from disk (default: when_cluster_not_cached)",
-	    LogicalType::VARCHAR, Value("when_cluster_not_cached"),
-	    [](ClientContext &, SetScope, Value &parameter) {
-		    const auto policy = StringUtil::Lower(parameter.ToString());
-		    if (VSSIndex::CLUSTER_SKETCH_CHECK_MAP.find(policy) == VSSIndex::CLUSTER_SKETCH_CHECK_MAP.end()) {
-			    throw InvalidInputException("duckir_vss_cluster_sketch_check must be 'never' or "
-			                                "'when_cluster_not_cached', not '%s'",
-			                                parameter.ToString());
-		    }
-		    parameter = Value(policy);
-	    },
-	    SetScope::GLOBAL);
-	db.config.AddExtensionOption(
-	    "duckir_vss_experimental_max_cluster_size",
-	    "incremental maintenance splits clusters when they reach this size, between 32 and 2048 (default: 384)",
-	    LogicalType::UBIGINT, Value::UBIGINT(VSSWrapper::DEFAULT_MAX_CLUSTER_SIZE),
-	    [](ClientContext &, SetScope, Value &parameter) {
-		    const auto max_cluster_size = parameter.GetValue<uint64_t>();
-		    if (max_cluster_size < PDX::MAX_CLUSTER_SIZE_LOWER_BOUND ||
-		        max_cluster_size > VSSWrapper::MAX_CLUSTER_SIZE_UPPER_BOUND) {
-			    throw InvalidInputException(
-			        "duckir_vss_experimental_max_cluster_size must be between %d and %d, not %d",
-			        PDX::MAX_CLUSTER_SIZE_LOWER_BOUND, VSSWrapper::MAX_CLUSTER_SIZE_UPPER_BOUND, max_cluster_size);
-		    }
-	    },
-	    SetScope::GLOBAL);
 
 	// Register the index type
 	db.config.GetIndexTypes().RegisterIndexType(index_type);

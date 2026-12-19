@@ -165,8 +165,6 @@ class VSSIndex : public BoundIndex {
 public:
 	static constexpr const char *TYPE_NAME = "DUCKIR_VSS";
 
-	static const case_insensitive_map_t<PDX::ClusterSketchCheck> CLUSTER_SKETCH_CHECK_MAP;
-
 private:
 	// Null only when the index was not loaded from storage and paging is off.
 	unique_ptr<VSSBlockChainReader> storage_reader;
@@ -556,21 +554,7 @@ public:
 	}
 
 	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
-	idx_t GetEffectiveNProbe(const ClientContext &context) const {
-		auto current_n_probe = static_cast<idx_t>(vss_wrapper->options.n_probe);
-
-		Value vss_n_probe_opt;
-		if (context.TryGetCurrentSetting("duckir_vss_n_probe", vss_n_probe_opt)) {
-			if (!vss_n_probe_opt.IsNull() && vss_n_probe_opt.type() == LogicalType::INTEGER) {
-				auto val = vss_n_probe_opt.GetValue<int32_t>();
-				if (val >= 0) {
-					current_n_probe = static_cast<idx_t>(val);
-				}
-			}
-		}
-
-		return current_n_probe;
-	}
+	idx_t GetEffectiveNProbe(const ClientContext &context) const;
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {
 		return memory_allocator;

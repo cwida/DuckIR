@@ -34,9 +34,6 @@ public:
 	static constexpr PDX::CentroidQuantization CENTROID_QUANTIZATION = PDX::CentroidQuantization::LVQ8;
 	static constexpr uint32_t SAQ_BITS_PER_DIMENSION = 4;
 	static constexpr float SAQ_PRUNING_SIGNIFICANCE = 0.01f;
-	// Clusters average about 256 rows, one u8 block
-	static constexpr uint32_t DEFAULT_MAX_CLUSTER_SIZE = 384;
-	static constexpr uint32_t MAX_CLUSTER_SIZE_UPPER_BOUND = 2048;
 
 	const VSSIndexOptions options;
 
