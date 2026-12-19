@@ -20,6 +20,8 @@ struct VSSIndexOptions {
 	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;
 	static constexpr PDX::Quantization DEFAULT_QUANTIZATION = PDX::Quantization::U8;
 	static constexpr int32_t DEFAULT_N_PROBE = 24; // 5% of the data in a full search
+	static constexpr int32_t MIN_N_PROBE = 0;      // 0 means all clusters will be probed.
+	static constexpr int32_t MAX_N_PROBE = NumericLimits<int32_t>::Maximum();
 	static constexpr bool DEFAULT_CLUSTER_SKETCHES = true;
 	// Symmetric, so every valid seed literal is an INTEGER: DuckDB types -2147483648 as a BIGINT.
 	static constexpr int32_t MIN_SEED = -NumericLimits<int32_t>::Maximum();

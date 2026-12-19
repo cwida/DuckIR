@@ -83,17 +83,27 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 			}
 			quantization = quantization_entry->second;
 		} else if (StringUtil::CIEquals(k, N_PROBE)) {
-			if (v.IsNull() || v.type() != LogicalType::INTEGER) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be a non-NULL integer");
+			if (v.IsNull() || (!v.type().IsIntegral() && v.type().id() != LogicalTypeId::BIGNUM)) {
+				throw BinderException(
+				    "DuckIR VSS index 'n_probe' must be a non-NULL integer between %d and %d (inclusive)", MIN_N_PROBE,
+				    MAX_N_PROBE);
 			}
-			if (v.GetValue<int32_t>() < 0) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be at least 0, default is %d", DEFAULT_N_PROBE);
+			const auto n_probe_val = v.DefaultTryCastAs(LogicalType::INTEGER);
+			if (!n_probe_val || n_probe_val->GetValue<int32_t>() < MIN_N_PROBE ||
+			    n_probe_val->GetValue<int32_t>() > MAX_N_PROBE) {
+				throw BinderException("DuckIR VSS index 'n_probe' must be between %d and %d (inclusive), not %s",
+				                      MIN_N_PROBE, MAX_N_PROBE, v.ToString());
 			}
 		} else if (StringUtil::CIEquals(k, SEED)) {
-			if (v.IsNull() || v.type() != LogicalType::INTEGER || v.GetValue<int32_t>() < MIN_SEED ||
-			    v.GetValue<int32_t>() > MAX_SEED) {
-				throw BinderException("DuckIR VSS index 'seed' must be a non-NULL integer between %d and %d, inclusive",
-				                      MIN_SEED, MAX_SEED);
+			if (v.IsNull() || (!v.type().IsIntegral() && v.type().id() != LogicalTypeId::BIGNUM)) {
+				throw BinderException(
+				    "DuckIR VSS index 'seed' must be a non-NULL integer between %d and %d (inclusive)", MIN_SEED,
+				    MAX_SEED);
+			}
+			const auto seed_val = v.DefaultTryCastAs(LogicalType::INTEGER);
+			if (!seed_val || seed_val->GetValue<int32_t>() < MIN_SEED || seed_val->GetValue<int32_t>() > MAX_SEED) {
+				throw BinderException("DuckIR VSS index 'seed' must be between %d and %d (inclusive), not %s", MIN_SEED,
+				                      MAX_SEED, v.ToString());
 			}
 		} else if (StringUtil::CIEquals(k, CLUSTER_SKETCHES)) {
 			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
