@@ -58,7 +58,7 @@ Binder Error: DuckIR VSS index 'metric' must be a non-NULL string
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (metric = 'test');
 ----
-Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq'
+Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq', not 'test'
 
 foreach metric l2sq
 
@@ -82,7 +82,7 @@ Binder Error: DuckIR VSS index 'quantization' must be a non-NULL string
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 'test');
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8'
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not 'test'
 
 foreach quantization f32 u4 u8
 

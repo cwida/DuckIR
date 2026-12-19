@@ -63,8 +63,8 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 					allowed_metrics.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_metrics.begin(), allowed_metrics.end());
-				throw BinderException("DuckIR VSS index 'metric' must be one of: %s",
-				                      StringUtil::Join(allowed_metrics, ", "));
+				throw BinderException("DuckIR VSS index 'metric' must be one of: %s, not '%s'",
+				                      StringUtil::Join(allowed_metrics, ", "), metric);
 			}
 		} else if (StringUtil::CIEquals(k, QUANTIZATION)) {
 			if (v.IsNull() || v.type() != LogicalType::VARCHAR) {
@@ -78,8 +78,8 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 					allowed_quantizations.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_quantizations.begin(), allowed_quantizations.end());
-				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s",
-				                      StringUtil::Join(allowed_quantizations, ", "));
+				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s, not '%s'",
+				                      StringUtil::Join(allowed_quantizations, ", "), quantization_str);
 			}
 			quantization = quantization_entry->second;
 		} else if (StringUtil::CIEquals(k, N_PROBE)) {
