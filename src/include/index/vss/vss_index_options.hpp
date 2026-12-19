@@ -42,6 +42,8 @@ struct VSSIndexOptions {
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool cluster_sketches;
 
+	static string DistanceMetricToString(PDX::DistanceMetric metric);
+	static string QuantizationToString(PDX::Quantization quantization);
 	string DistanceMetricToString() const;
 	string QuantizationToString() const;
 

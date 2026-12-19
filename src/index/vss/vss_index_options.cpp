@@ -19,7 +19,7 @@ const case_insensitive_map_t<PDX::Quantization> VSSIndexOptions::QUANTIZATION_MA
     {"u4", PDX::Quantization::SAQ},
 };
 
-string VSSIndexOptions::DistanceMetricToString() const {
+string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric) {
 	switch (metric) {
 	case PDX::DistanceMetric::L2SQ:
 		return "l2sq";
@@ -32,7 +32,11 @@ string VSSIndexOptions::DistanceMetricToString() const {
 	}
 }
 
-string VSSIndexOptions::QuantizationToString() const {
+string VSSIndexOptions::DistanceMetricToString() const {
+	return DistanceMetricToString(metric);
+}
+
+string VSSIndexOptions::QuantizationToString(const PDX::Quantization quantization) {
 	switch (quantization) {
 	case PDX::Quantization::F32:
 		return "f32";
@@ -43,6 +47,10 @@ string VSSIndexOptions::QuantizationToString() const {
 	default:
 		throw InternalException("Unknown quantization");
 	}
+}
+
+string VSSIndexOptions::QuantizationToString() const {
+	return QuantizationToString(quantization);
 }
 
 void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, const idx_t num_dimensions) {
@@ -61,8 +69,9 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 					allowed_metrics.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_metrics.begin(), allowed_metrics.end());
-				throw BinderException("DuckIR VSS index 'metric' must be one of: %s, not %s",
-				                      StringUtil::Join(allowed_metrics, ", "), v.ToSQLString());
+				throw BinderException("DuckIR VSS index 'metric' must be one of: %s (default: '%s'), not %s",
+				                      StringUtil::Join(allowed_metrics, ", "),
+				                      DistanceMetricToString(DEFAULT_DISTANCE_METRIC), v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, QUANTIZATION)) {
 			auto quantization_entry = QUANTIZATION_MAP.end();
@@ -75,8 +84,9 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 					allowed_quantizations.push_back(StringUtil::Format("'%s'", entry.first));
 				}
 				std::sort(allowed_quantizations.begin(), allowed_quantizations.end());
-				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s, not %s",
-				                      StringUtil::Join(allowed_quantizations, ", "), v.ToSQLString());
+				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s (default: '%s'), not %s",
+				                      StringUtil::Join(allowed_quantizations, ", "),
+				                      QuantizationToString(DEFAULT_QUANTIZATION), v.ToSQLString());
 			}
 			quantization = quantization_entry->second;
 		} else if (StringUtil::CIEquals(k, N_PROBE)) {
@@ -86,9 +96,9 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 			}
 			if (!n_probe_val || n_probe_val->GetValue<int32_t>() < MIN_N_PROBE ||
 			    n_probe_val->GetValue<int32_t>() > MAX_N_PROBE) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be an integer between %d and %d (inclusive), "
-				                      "not %s",
-				                      MIN_N_PROBE, MAX_N_PROBE, v.ToSQLString());
+				throw BinderException(
+				    "DuckIR VSS index 'n_probe' must be an integer between %d and %d (inclusive; default: %d), not %s",
+				    MIN_N_PROBE, MAX_N_PROBE, DEFAULT_N_PROBE, v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, SEED)) {
 			optional<Value> seed_val;
@@ -96,13 +106,14 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				seed_val = v.DefaultTryCastAs(LogicalType::INTEGER);
 			}
 			if (!seed_val || seed_val->GetValue<int32_t>() < MIN_SEED || seed_val->GetValue<int32_t>() > MAX_SEED) {
-				throw BinderException("DuckIR VSS index 'seed' must be an integer between %d and %d (inclusive), "
-				                      "not %s",
-				                      MIN_SEED, MAX_SEED, v.ToSQLString());
+				throw BinderException(
+				    "DuckIR VSS index 'seed' must be an integer between %d and %d (inclusive; default: random), not %s",
+				    MIN_SEED, MAX_SEED, v.ToSQLString());
 			}
 		} else if (StringUtil::CIEquals(k, CLUSTER_SKETCHES)) {
 			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
-				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean, not %s", v.ToSQLString());
+				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean (default: %s), not %s",
+				                      DEFAULT_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
 			}
 		} else {
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'", k);

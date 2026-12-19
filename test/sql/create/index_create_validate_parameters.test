@@ -29,17 +29,17 @@ DROP INDEX IF EXISTS idx;
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = NULL);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = NONE);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (unknown_opt);
@@ -53,12 +53,12 @@ Binder Error: Unknown option for DuckIR VSS index: 'unknown_opt'
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (metric = 1);
 ----
-Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq', not 1
+Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq' (default: 'l2sq'), not 1
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (metric = 'test');
 ----
-Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq', not 'test'
+Binder Error: DuckIR VSS index 'metric' must be one of: 'cosine', 'l2sq' (default: 'l2sq'), not 'test'
 
 foreach metric l2sq
 
@@ -77,12 +77,12 @@ endloop
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 1);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not 1
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not 1
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 'test');
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8', not 'test'
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not 'test'
 
 foreach quantization f32 u4 u8
 
@@ -116,27 +116,27 @@ CREATE INDEX idx64 ON t64 USING DUCKIR_VSS (emb) WITH (quantization = 'u4');
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (n_probe = 'test');
 ----
-Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive), not 'test'
+Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive; default: 24), not 'test'
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (n_probe = NULL);
 ----
-Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive), not NULL
+Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive; default: 24), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (n_probe = 1.5);
 ----
-Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive), not 1.5
+Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive; default: 24), not 1.5
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (n_probe = -1);
 ----
-Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive), not -1
+Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive; default: 24), not -1
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (n_probe = 2147483648);
 ----
-Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive), not 2147483648
+Binder Error: DuckIR VSS index 'n_probe' must be an integer between 0 and 2147483647 (inclusive; default: 24), not 2147483648
 
 foreach valid_n_probe 0 1 10000
 
@@ -157,32 +157,32 @@ endloop
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = 'test');
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not 'test'
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not 'test'
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = NULL);
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not NULL
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = 1.5);
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not 1.5
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not 1.5
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = -2147483649);
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not -2147483649
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not -2147483649
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = -2147483648);
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not -2147483648
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not -2147483648
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (seed = 2147483648);
 ----
-Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive), not 2147483648
+Binder Error: DuckIR VSS index 'seed' must be an integer between -2147483647 and 2147483647 (inclusive; default: random), not 2147483648
 
 foreach valid_seed -2147483647 -1 0 1 2147483647
 
@@ -206,12 +206,12 @@ endloop
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (cluster_sketches = 1);
 ----
-Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean, not 1
+Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean (default: true), not 1
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (cluster_sketches = 'test');
 ----
-Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean, not 'test'
+Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean (default: true), not 'test'
 
 foreach valid_cluster_sketches true false
 
