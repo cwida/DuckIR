@@ -23,6 +23,7 @@
 #include "pdx/ivf_searcher.hpp"
 #include "pdx/pruners/adsampling.hpp"
 #include "pdx/quantizers/saq.hpp"
+#include "index/vss/vss_index_options.hpp"
 #include "index/vss/vss_index_utils.hpp"
 #include "index/vss/vss_storage.hpp"
 
@@ -30,16 +31,9 @@ namespace duckdb {
 
 class VSSWrapper {
 public:
-	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;
-	static constexpr PDX::Quantization DEFAULT_QUANTIZATION = PDX::Quantization::U8;
 	static constexpr PDX::CentroidQuantization CENTROID_QUANTIZATION = PDX::CentroidQuantization::LVQ8;
 	static constexpr uint32_t SAQ_BITS_PER_DIMENSION = 4;
 	static constexpr float SAQ_PRUNING_SIGNIFICANCE = 0.01f;
-	static constexpr int32_t DEFAULT_N_PROBE = 24; // 5% of the data in a full search
-	static constexpr bool DEFAULT_CLUSTER_SKETCHES = true;
-	// Symmetric, so every valid seed literal is an INTEGER: DuckDB types -2147483648 as a BIGINT.
-	static constexpr int32_t MIN_SEED = -NumericLimits<int32_t>::Maximum();
-	static constexpr int32_t MAX_SEED = NumericLimits<int32_t>::Maximum();
 	// Clusters average about 256 rows, one u8 block
 	static constexpr uint32_t DEFAULT_MAX_CLUSTER_SIZE = 384;
 	static constexpr uint32_t MAX_CLUSTER_SIZE_UPPER_BOUND = 2048;
@@ -51,27 +45,13 @@ private:
 	// distance (L2SQ). To compute the cosine and inner product distances we
 	// normalize and then use L2SQ.
 	const bool is_normalized;
-
-	// The fields below are index options that can be set during index creation:
-	// `CREATE INDEX ON t USING DUCKIR_VSS(vec) WITH (n_probe = 10, seed = 42)`.
-	// See `create/vss_index_create_plan.cpp` for the validation logic, and
-	// `vss_index.cpp` for the usage.
-	const PDX::DistanceMetric distance_metric;
-	const PDX::Quantization quantization;
-	// Between 16 and 128 is common. Setting this to 0 will probe all clusters.
-	// Can be set at index build time using the 'n_probe' index option, else
-	// uses `DEFAULT_N_PROBE`. At query time the 'duckir_vss_n_probe' runtime
-	// setting will take precedence over the n_probe saved here.
-	const uint32_t n_probe;
-	// Seed of a new index's rotation, its k-means and its u4 fit.
-	const int32_t seed;
+	const VSSIndexOptions options;
 
 	// The clusters of a row group that still receives rows split at this size: the
 	// duckir_vss_experimental_max_cluster_size setting when the index was created or loaded.
 	const uint32_t max_cluster_size;
-	// The index's cluster_sketches option: whether its IVF row groups get cluster sketches. And the
-	// duckir_vss_cluster_sketch_check setting when the index was created or loaded: when searches check them.
-	const bool build_cluster_sketches;
+	// The duckir_vss_cluster_sketch_check setting when the index was created or loaded: when searches check cluster
+	// sketches.
 	const PDX::ClusterSketchCheck cluster_sketch_check;
 
 protected:
@@ -80,15 +60,12 @@ protected:
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
-	VSSWrapper(PDX::Quantization quantization, PDX::DistanceMetric distance_metric, uint32_t num_dimensions,
-	           uint32_t n_probe, int32_t seed, uint32_t max_cluster_size, bool build_cluster_sketches,
+	VSSWrapper(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
 	           PDX::ClusterSketchCheck cluster_sketch_check, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
-	    : num_dimensions(num_dimensions), is_normalized(PDX::DistanceMetricRequiresNormalization(distance_metric)),
-	      distance_metric(distance_metric), quantization(quantization), n_probe(n_probe), seed(seed),
-	      max_cluster_size(max_cluster_size), build_cluster_sketches(build_cluster_sketches),
-	      cluster_sketch_check(cluster_sketch_check), memory_allocator(memory_allocator), pruner(std::move(pruner_p)),
-	      saq_model(std::move(saq_model_p)) {
+	    : num_dimensions(num_dimensions), is_normalized(PDX::DistanceMetricRequiresNormalization(options.metric)),
+	      options(options), max_cluster_size(max_cluster_size), cluster_sketch_check(cluster_sketch_check),
+	      memory_allocator(memory_allocator), pruner(std::move(pruner_p)), saq_model(std::move(saq_model_p)) {
 	}
 	virtual ~VSSWrapper() = default;
 
@@ -96,12 +73,12 @@ public:
 		if (pruner) {
 			return;
 		}
-		if (quantization == PDX::Quantization::SAQ) {
+		if (options.quantization == PDX::Quantization::SAQ) {
 			const auto identity = GenerateIdentityRotationMatrix(num_dimensions);
 			pruner =
 			    make_uniq<PDX::ADSamplingPruner>(num_dimensions, identity.get(), num_dimensions, &memory_allocator);
 		} else {
-			pruner = make_uniq<PDX::ADSamplingPruner>(num_dimensions, seed, &memory_allocator);
+			pruner = make_uniq<PDX::ADSamplingPruner>(num_dimensions, options.seed, &memory_allocator);
 		}
 	}
 
@@ -125,26 +102,29 @@ public:
 	uint32_t GetNumDimensions() const {
 		return num_dimensions;
 	}
+	const VSSIndexOptions &GetOptions() const {
+		return options;
+	}
 	PDX::DistanceMetric GetDistanceMetric() const {
-		return distance_metric;
+		return options.metric;
 	}
 	PDX::Quantization GetQuantization() const {
-		return quantization;
+		return options.quantization;
 	}
 	bool IsNormalized() const {
 		return is_normalized;
 	}
 	uint32_t GetNProbe() const {
-		return n_probe;
+		return static_cast<uint32_t>(options.n_probe);
 	}
 	int32_t GetSeed() const {
-		return seed;
+		return options.seed;
 	}
 	uint32_t GetMaxClusterSize() const {
 		return max_cluster_size;
 	}
 	bool BuildsClusterSketches() const {
-		return build_cluster_sketches;
+		return options.cluster_sketches;
 	}
 	PDX::ClusterSketchCheck GetClusterSketchCheck() const {
 		return cluster_sketch_check;
@@ -156,7 +136,7 @@ public:
 		return saq_model ? &saq_model.value() : nullptr;
 	}
 	bool NeedsSAQFit() const {
-		return quantization == PDX::Quantization::SAQ && !saq_model;
+		return options.quantization == PDX::Quantization::SAQ && !saq_model;
 	}
 
 	// The config of every PDX index over this index's rows (the row groups' and the join's on-the-fly ones), which all
@@ -165,8 +145,8 @@ public:
 	                                       const idx_t base_row_id) const {
 		PDX::PDXIndexConfig config;
 		config.num_dimensions = num_dimensions;
-		config.distance_metric = distance_metric;
-		config.seed = static_cast<uint32_t>(seed);
+		config.distance_metric = options.metric;
+		config.seed = static_cast<uint32_t>(options.seed);
 		config.num_clusters = static_cast<uint32_t>(num_clusters);
 		config.kmeans_iters = 8;
 		config.hierarchical_indexing = true;
@@ -273,14 +253,14 @@ public:
 		return static_cast<uint64_t>(BUILD_PEAK_FACTOR * static_cast<double>(num_embeddings * bytes_per_embedding));
 	}
 
-	VSSWrapperParallel(PDX::DistanceMetric distance_metric, uint32_t num_dimensions, uint32_t n_probe, int32_t seed,
-	                   uint32_t max_cluster_size, bool build_cluster_sketches,
+	VSSWrapperParallel(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
 	                   PDX::ClusterSketchCheck cluster_sketch_check, idx_t row_group_size,
 	                   unique_ptr<PDX::ADSamplingPruner> pruner, std::optional<PDX::SAQModel> saq_model,
 	                   PDX::MemoryAllocator &memory_allocator)
-	    : VSSWrapper(Q, distance_metric, num_dimensions, n_probe, seed, max_cluster_size, build_cluster_sketches,
-	                 cluster_sketch_check, std::move(pruner), std::move(saq_model), memory_allocator),
+	    : VSSWrapper(options, num_dimensions, max_cluster_size, cluster_sketch_check, std::move(pruner),
+	                 std::move(saq_model), memory_allocator),
 	      row_group_size(row_group_size) {
+		D_ASSERT(options.quantization == Q);
 	}
 
 	idx_t GetRowGroupSize() const {

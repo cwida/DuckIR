@@ -165,8 +165,6 @@ class VSSIndex : public BoundIndex {
 public:
 	static constexpr const char *TYPE_NAME = "DUCKIR_VSS";
 
-	static const case_insensitive_map_t<PDX::DistanceMetric> DISTANCE_METRIC_MAP;
-	static const case_insensitive_map_t<PDX::Quantization> QUANTIZATION_MAP;
 	static const case_insensitive_map_t<PDX::ClusterSketchCheck> CLUSTER_SKETCH_CHECK_MAP;
 
 private:

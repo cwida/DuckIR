@@ -16,8 +16,6 @@
 #include "pdx/common.hpp"
 #include "pdx/utils.hpp"
 #include "index/vss/vss_index.hpp"
-
-#include <random>
 #include "index/vss/vss_parallel_executor.hpp"
 
 #include "index/vss/vss_module.hpp"
@@ -44,50 +42,12 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 
 	const auto num_dimensions = ArrayType::GetSize(embedding_type);
 
-	// DuckDB v1.5.6 does not persist the WITH options in its catalog, so a
-	// persisted index reads them from its storage info (MakeStorageInfo).
-	const auto &options = persistence_info.IsValid() ? persistence_info.options : index_creation_options;
-
-	// Try to get the vector metric from the options, this parameter should be verified during binding.
-	auto dist_metric = VSSWrapper::DEFAULT_DISTANCE_METRIC;
-	const auto dist_metric_opt = options.find("metric");
-	if (dist_metric_opt != options.end()) {
-		const auto dist_metric_val = VSSIndex::DISTANCE_METRIC_MAP.find(dist_metric_opt->second.GetValue<string>());
-		if (dist_metric_val != VSSIndex::DISTANCE_METRIC_MAP.end()) {
-			dist_metric = dist_metric_val->second;
-		}
-	}
-
-	auto quantization = VSSWrapper::DEFAULT_QUANTIZATION;
-	const auto quantization_opt = options.find("quantization");
-	if (quantization_opt != options.end()) {
-		const auto quantization_val = VSSIndex::QUANTIZATION_MAP.find(quantization_opt->second.GetValue<string>());
-		if (quantization_val != VSSIndex::QUANTIZATION_MAP.end()) {
-			quantization = quantization_val->second;
-		}
-	}
-
-	auto n_probe = VSSWrapper::DEFAULT_N_PROBE;
-	const auto n_probe_opt = options.find("n_probe");
-	if (n_probe_opt != options.end()) {
-		n_probe = n_probe_opt->second.GetValue<int32_t>();
-	}
-
-	// A persisted index always has its seed: only a new one draws (std::random_device may throw).
-	int32_t seed;
-	const auto seed_opt = options.find("seed");
-	if (seed_opt != options.end()) {
-		seed = seed_opt->second.GetValue<int32_t>();
-	} else {
-		std::random_device random_device;
-		seed = std::uniform_int_distribution<int32_t>(VSSWrapper::MIN_SEED, VSSWrapper::MAX_SEED)(random_device);
-	}
-
-	auto build_cluster_sketches = VSSWrapper::DEFAULT_CLUSTER_SKETCHES;
-	const auto cluster_sketches_opt = options.find("cluster_sketches");
-	if (cluster_sketches_opt != options.end()) {
-		build_cluster_sketches = cluster_sketches_opt->second.GetValue<bool>();
-	}
+	// The VSSIndex constructor is called in two scenarios: 1) on CREATE INDEX and 2) when loading a persisted index. In
+	// scenario 1, we only have index_creation_options, so we use it. In scenario 2, although the index_creation_options
+	// is valid, it only contains what the user explicitly wrote in WITH (...). We prefer to parse the persisted options
+	// (persistence_info) since it also holds the drawn seed when omitted from WITH (...).
+	const auto index_options =
+	    VSSIndexOptions::Parse(persistence_info.IsValid() ? persistence_info.options : index_creation_options);
 
 	Value max_cluster_size_setting;
 	db.GetDatabase().TryGetCurrentSetting("duckir_vss_experimental_max_cluster_size", max_cluster_size_setting);
@@ -126,22 +86,20 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	}
 
 	const idx_t row_group_size = table_io_manager.GetRowGroupSize();
-	if (quantization == PDX::Quantization::F32) {
+	if (index_options.quantization == PDX::Quantization::F32) {
 		D_ASSERT(ArrayType::GetChildType(embedding_type).id() == LogicalTypeId::FLOAT);
 
-		vss_wrapper = make_uniq<VSSWrapperF32>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
-		                                       build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                       std::move(pruner), std::nullopt, memory_allocator);
-	} else if (quantization == PDX::Quantization::U8) {
-		vss_wrapper = make_uniq<VSSWrapperU8>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
-		                                      build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                      std::move(pruner), std::nullopt, memory_allocator);
-	} else if (quantization == PDX::Quantization::SAQ) {
-		vss_wrapper = make_uniq<VSSWrapperSAQ>(dist_metric, num_dimensions, n_probe, seed, max_cluster_size,
-		                                       build_cluster_sketches, cluster_sketch_check, row_group_size,
-		                                       std::move(pruner), std::move(saq_model), memory_allocator);
+		vss_wrapper = make_uniq<VSSWrapperF32>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
+		                                       row_group_size, std::move(pruner), std::nullopt, memory_allocator);
+	} else if (index_options.quantization == PDX::Quantization::U8) {
+		vss_wrapper = make_uniq<VSSWrapperU8>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
+		                                      row_group_size, std::move(pruner), std::nullopt, memory_allocator);
+	} else if (index_options.quantization == PDX::Quantization::SAQ) {
+		vss_wrapper =
+		    make_uniq<VSSWrapperSAQ>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
+		                             row_group_size, std::move(pruner), std::move(saq_model), memory_allocator);
 	} else {
-		throw InternalException("Unsupported quantization: %s", quantization);
+		throw InternalException("Unsupported quantization: %s", index_options.quantization);
 	}
 	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
 	if (!persistence_info.IsValid()) {
@@ -1321,11 +1279,7 @@ IndexStorageInfo VSSIndex::MakeStorageInfo() const {
 	info.root = directory_chain.head.Get();
 	info.options.emplace("storage_version", Value::UINTEGER(VSS_STORAGE_VERSION));
 	info.options.emplace("directory_bytes", Value::UBIGINT(directory_chain.num_bytes));
-	info.options.emplace("metric", Value(GetDistanceMetric()));
-	info.options.emplace("quantization", Value(GetQuantization()));
-	info.options.emplace("n_probe", Value::INTEGER(static_cast<int32_t>(vss_wrapper->GetNProbe())));
-	info.options.emplace("seed", Value::INTEGER(vss_wrapper->GetSeed()));
-	info.options.emplace("cluster_sketches", Value::BOOLEAN(vss_wrapper->BuildsClusterSketches()));
+	vss_wrapper->GetOptions().AddIndexOptionsToStorageInfo(info);
 	info.allocator_infos.push_back(allocator->GetInfo());
 	return info;
 }
@@ -1489,23 +1443,8 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 }
 
 string VSSIndex::GetQuantization() const {
-	switch (vss_wrapper->GetQuantization()) {
-	case PDX::Quantization::F32:
-		return "f32";
-	case PDX::Quantization::U8:
-		return "u8";
-	case PDX::Quantization::SAQ:
-		return "u4";
-	default:
-		throw InternalException("Unknown quantization");
-	}
+	return VSSIndexOptions::QuantizationToString(vss_wrapper->GetQuantization());
 }
-
-const case_insensitive_map_t<PDX::Quantization> VSSIndex::QUANTIZATION_MAP = {
-    {"f32", PDX::Quantization::F32},
-    {"u8", PDX::Quantization::U8},
-    {"u4", PDX::Quantization::SAQ},
-};
 
 const case_insensitive_map_t<PDX::ClusterSketchCheck> VSSIndex::CLUSTER_SKETCH_CHECK_MAP = {
     {"never", PDX::ClusterSketchCheck::NEVER},
@@ -1513,22 +1452,8 @@ const case_insensitive_map_t<PDX::ClusterSketchCheck> VSSIndex::CLUSTER_SKETCH_C
 };
 
 string VSSIndex::GetDistanceMetric() const {
-	switch (vss_wrapper->GetDistanceMetric()) {
-	case PDX::DistanceMetric::L2SQ:
-		return "l2sq";
-	case PDX::DistanceMetric::COSINE:
-		return "cosine";
-	// case PDX::DistanceMetric::IP:
-	// 	return "ip";
-	default:
-		throw InternalException("Unknown distance metric");
-	}
+	return VSSIndexOptions::DistanceMetricToString(vss_wrapper->GetDistanceMetric());
 }
-
-const case_insensitive_map_t<PDX::DistanceMetric> VSSIndex::DISTANCE_METRIC_MAP = {
-    {"l2sq", PDX::DistanceMetric::L2SQ}, {"cosine", PDX::DistanceMetric::COSINE},
-    // {"ip", PDX::DistanceMetric::IP},
-};
 
 unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vss_wrapper) {
 	identifier_set_t distance_functions;
@@ -1593,7 +1518,7 @@ void VSSModule::RegisterIndex(DatabaseInstance &db) {
 
 	db.config.AddExtensionOption("duckir_vss_n_probe",
 	                             "override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
-	                                 to_string(VSSWrapper::DEFAULT_N_PROBE) + ", must be >= 0)",
+	                                 to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
 	                             LogicalType::INTEGER, Value());
 	db.config.AddExtensionOption("duckir_vss_rank_clusters_across_row_groups",
 	                             "LATERAL index joins probe clusters nearest to the "

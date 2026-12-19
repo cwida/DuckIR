@@ -1,0 +1,165 @@
+#include "index/vss/vss_index_options.hpp"
+
+#include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/string_util.hpp"
+
+#include <algorithm>
+#include <random>
+
+namespace duckdb {
+
+const case_insensitive_map_t<PDX::DistanceMetric> VSSIndexOptions::DISTANCE_METRIC_MAP = {
+    {"l2sq", PDX::DistanceMetric::L2SQ}, {"cosine", PDX::DistanceMetric::COSINE},
+    // {"ip", PDX::DistanceMetric::IP},
+};
+
+const case_insensitive_map_t<PDX::Quantization> VSSIndexOptions::QUANTIZATION_MAP = {
+    {"f32", PDX::Quantization::F32},
+    {"u8", PDX::Quantization::U8},
+    {"u4", PDX::Quantization::SAQ},
+};
+
+string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric) {
+	switch (metric) {
+	case PDX::DistanceMetric::L2SQ:
+		return "l2sq";
+	case PDX::DistanceMetric::COSINE:
+		return "cosine";
+	// case PDX::DistanceMetric::IP:
+	// 	return "ip";
+	default:
+		throw InternalException("Unknown distance metric");
+	}
+}
+
+string VSSIndexOptions::QuantizationToString(const PDX::Quantization quantization) {
+	switch (quantization) {
+	case PDX::Quantization::F32:
+		return "f32";
+	case PDX::Quantization::U8:
+		return "u8";
+	case PDX::Quantization::SAQ:
+		return "u4";
+	default:
+		throw InternalException("Unknown quantization");
+	}
+}
+
+void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, const idx_t num_dimensions) {
+	auto quantization = DEFAULT_QUANTIZATION;
+
+	// Example: `CREATE INDEX idx ON t USING DUCKIR_VSS (vec) WITH (n_probe = 10, seed = 42)`.
+	for (const auto &option : options) {
+		const auto &k = option.first;
+		const auto &v = option.second;
+		if (StringUtil::CIEquals(k, METRIC)) {
+			if (v.type() != LogicalType::VARCHAR) {
+				throw BinderException("DuckIR VSS index 'metric' must be a string");
+			}
+			const auto metric = v.GetValue<string>();
+			if (DISTANCE_METRIC_MAP.find(metric) == DISTANCE_METRIC_MAP.end()) {
+				vector<string> allowed_metrics;
+				for (const auto &entry : DISTANCE_METRIC_MAP) {
+					allowed_metrics.push_back(StringUtil::Format("'%s'", entry.first));
+				}
+				std::sort(allowed_metrics.begin(), allowed_metrics.end());
+				throw BinderException("DuckIR VSS index 'metric' must be one of: %s",
+				                      StringUtil::Join(allowed_metrics, ", "));
+			}
+		} else if (StringUtil::CIEquals(k, QUANTIZATION)) {
+			if (v.type() != LogicalType::VARCHAR) {
+				throw BinderException("DuckIR VSS index 'quantization' must be a string");
+			}
+			const auto quantization_str = v.GetValue<string>();
+			const auto quantization_entry = QUANTIZATION_MAP.find(quantization_str);
+			if (quantization_entry == QUANTIZATION_MAP.end()) {
+				vector<string> allowed_quantizations;
+				for (const auto &entry : QUANTIZATION_MAP) {
+					allowed_quantizations.push_back(StringUtil::Format("'%s'", entry.first));
+				}
+				std::sort(allowed_quantizations.begin(), allowed_quantizations.end());
+				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s",
+				                      StringUtil::Join(allowed_quantizations, ", "));
+			}
+			quantization = quantization_entry->second;
+		} else if (StringUtil::CIEquals(k, N_PROBE)) {
+			if (v.type() != LogicalType::INTEGER) {
+				throw BinderException("DuckIR VSS index 'n_probe' must be an integer");
+			}
+			if (v.GetValue<int32_t>() < 0) {
+				throw BinderException("DuckIR VSS index 'n_probe' must be at least 0, default is %d", DEFAULT_N_PROBE);
+			}
+		} else if (StringUtil::CIEquals(k, SEED)) {
+			if (v.type() != LogicalType::INTEGER || v.GetValue<int32_t>() < MIN_SEED ||
+			    v.GetValue<int32_t>() > MAX_SEED) {
+				throw BinderException("DuckIR VSS index 'seed' must be between %d and %d, inclusive", MIN_SEED,
+				                      MAX_SEED);
+			}
+		} else if (StringUtil::CIEquals(k, CLUSTER_SKETCHES)) {
+			if (v.type() != LogicalType::BOOLEAN) {
+				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean");
+			}
+		} else {
+			throw BinderException("Unknown option for DuckIR VSS index: '%s'", k);
+		}
+	}
+
+	if (quantization == PDX::Quantization::SAQ && num_dimensions < PDX::SAQ_MIN_DIMENSIONS) {
+		throw BinderException("DuckIR VSS index quantization 'u4' needs at least %d dimensions, got %d",
+		                      PDX::SAQ_MIN_DIMENSIONS, num_dimensions);
+	}
+}
+
+VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &options) {
+	auto metric = DEFAULT_DISTANCE_METRIC;
+	const auto dist_metric_opt = options.find(METRIC);
+	if (dist_metric_opt != options.end()) {
+		const auto dist_metric_val = DISTANCE_METRIC_MAP.find(dist_metric_opt->second.GetValue<string>());
+		if (dist_metric_val != DISTANCE_METRIC_MAP.end()) {
+			metric = dist_metric_val->second;
+		}
+	}
+
+	auto quantization = DEFAULT_QUANTIZATION;
+	const auto quantization_opt = options.find(QUANTIZATION);
+	if (quantization_opt != options.end()) {
+		const auto quantization_val = QUANTIZATION_MAP.find(quantization_opt->second.GetValue<string>());
+		if (quantization_val != QUANTIZATION_MAP.end()) {
+			quantization = quantization_val->second;
+		}
+	}
+
+	auto n_probe = DEFAULT_N_PROBE;
+	const auto n_probe_opt = options.find(N_PROBE);
+	if (n_probe_opt != options.end()) {
+		n_probe = n_probe_opt->second.GetValue<int32_t>();
+	}
+
+	// A persisted index always has its seed: only a new one draws (std::random_device may throw).
+	int32_t seed;
+	const auto seed_opt = options.find(SEED);
+	if (seed_opt != options.end()) {
+		seed = seed_opt->second.GetValue<int32_t>();
+	} else {
+		std::random_device random_device;
+		seed = std::uniform_int_distribution<int32_t>(MIN_SEED, MAX_SEED)(random_device);
+	}
+
+	auto cluster_sketches = DEFAULT_CLUSTER_SKETCHES;
+	const auto cluster_sketches_opt = options.find(CLUSTER_SKETCHES);
+	if (cluster_sketches_opt != options.end()) {
+		cluster_sketches = cluster_sketches_opt->second.GetValue<bool>();
+	}
+
+	return VSSIndexOptions(metric, quantization, n_probe, seed, cluster_sketches);
+}
+
+void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {
+	info.options.emplace(METRIC, Value(DistanceMetricToString(metric)));
+	info.options.emplace(QUANTIZATION, Value(QuantizationToString(quantization)));
+	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
+	info.options.emplace(SEED, Value::INTEGER(seed));
+	info.options.emplace(CLUSTER_SKETCHES, Value::BOOLEAN(cluster_sketches));
+}
+
+} // namespace duckdb
