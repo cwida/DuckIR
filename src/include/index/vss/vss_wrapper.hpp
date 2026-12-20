@@ -46,11 +46,11 @@ private:
 	const bool is_normalized;
 
 	// The clusters of a row group that still receives rows split at this size: the
-	// duckir_vss_experimental_max_cluster_size setting when the index was created or loaded.
+	// duckir_vss_max_cluster_size setting when the index was created or loaded.
 	const uint32_t max_cluster_size;
-	// The duckir_vss_cluster_sketch_check setting when the index was created or loaded: when searches check cluster
-	// sketches.
-	const PDX::ClusterSketchCheck cluster_sketch_check;
+	// The duckir_vss_cluster_sketch_check_mode setting when the index was created or loaded: when searches check
+	// cluster sketches.
+	const PDX::ClusterSketchCheck cluster_sketch_check_mode;
 
 protected:
 	PDX::MemoryAllocator &memory_allocator;
@@ -59,12 +59,12 @@ protected:
 
 public:
 	VSSWrapper(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
-	           PDX::ClusterSketchCheck cluster_sketch_check, unique_ptr<PDX::ADSamplingPruner> pruner_p,
+	           PDX::ClusterSketchCheck cluster_sketch_check_mode, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
 	    : options(options), num_dimensions(num_dimensions),
 	      is_normalized(PDX::DistanceMetricRequiresNormalization(options.metric)), max_cluster_size(max_cluster_size),
-	      cluster_sketch_check(cluster_sketch_check), memory_allocator(memory_allocator), pruner(std::move(pruner_p)),
-	      saq_model(std::move(saq_model_p)) {
+	      cluster_sketch_check_mode(cluster_sketch_check_mode), memory_allocator(memory_allocator),
+	      pruner(std::move(pruner_p)), saq_model(std::move(saq_model_p)) {
 	}
 	virtual ~VSSWrapper() = default;
 
@@ -107,8 +107,8 @@ public:
 	uint32_t GetMaxClusterSize() const {
 		return max_cluster_size;
 	}
-	PDX::ClusterSketchCheck GetClusterSketchCheck() const {
-		return cluster_sketch_check;
+	PDX::ClusterSketchCheck GetClusterSketchCheckMode() const {
+		return cluster_sketch_check_mode;
 	}
 	PDX::ADSamplingPruner &GetPruner() {
 		return *pruner;
@@ -235,10 +235,10 @@ public:
 	}
 
 	VSSWrapperParallel(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
-	                   PDX::ClusterSketchCheck cluster_sketch_check, idx_t row_group_size,
+	                   PDX::ClusterSketchCheck cluster_sketch_check_mode, idx_t row_group_size,
 	                   unique_ptr<PDX::ADSamplingPruner> pruner, std::optional<PDX::SAQModel> saq_model,
 	                   PDX::MemoryAllocator &memory_allocator)
-	    : VSSWrapper(options, num_dimensions, max_cluster_size, cluster_sketch_check, std::move(pruner),
+	    : VSSWrapper(options, num_dimensions, max_cluster_size, cluster_sketch_check_mode, std::move(pruner),
 	                 std::move(saq_model), memory_allocator),
 	      row_group_size(row_group_size) {
 		D_ASSERT(options.quantization == Q);
@@ -302,7 +302,8 @@ public:
 
 	// Builds the index of the row group [row_start, row_start + count) from its (non-NULL) rows. Rows of this row
 	// group that arrive in a later batch are appended to the index that was already built. The build runs on executor
-	// (null: serial). With a reader (duckir_vss_cluster_paging), the index then moves to a temporary chain. Returns how
+	// (null: serial). With a reader (duckir_vss_enable_cluster_paging), the index then moves to a temporary chain.
+	// Returns how
 	// many bytes the row group's self-managed memory grew by.
 	int64_t SetUpIndexForRowGroup(const row_t *const row_ids, float *const embeddings, const idx_t num_embeddings,
 	                              const row_t row_start, const idx_t count, const bool is_closed,
@@ -882,7 +883,7 @@ private:
 		}
 		auto ivf_index = MakeIVFIndex(config);
 		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings);
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheck());
+		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
 		return std::move(ivf_index);
 	}
 
@@ -892,7 +893,7 @@ private:
 		auto ivf_index =
 		    MakeIVFIndex(MakeRowGroupIndexConfig(row_group.row_start, row_ids.size(), row_group.is_closed, executor));
 		ivf_index->BuildIndex(row_ids.data(), embeddings.get(), row_ids.size());
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheck());
+		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
 		// The executor ends with the build: later appends and deletes run serially.
 		ivf_index->SetExecutor(nullptr);
 		row_group.index = std::move(ivf_index);
@@ -940,7 +941,7 @@ private:
 				row_group.persisted_resident_bytes = row_group.persisted_chain.num_bytes;
 			}
 		}
-		index->SetClusterSketchCheck(GetClusterSketchCheck());
+		index->SetClusterSketchCheck(GetClusterSketchCheckMode());
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
 		row_group.cluster_cache = std::move(cluster_cache);
@@ -977,7 +978,7 @@ private:
 			if (row_group.is_closed) {
 				row_group.index->ShrinkToFit();
 			}
-			row_group.index->SetClusterSketchCheck(GetClusterSketchCheck());
+			row_group.index->SetClusterSketchCheck(GetClusterSketchCheckMode());
 		} catch (...) {
 			// A failed load leaves the row group as it was: paged from its home.
 			reader.Close();

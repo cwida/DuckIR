@@ -168,9 +168,9 @@ public:
 private:
 	// Null only when the index was not loaded from storage and paging is off.
 	unique_ptr<VSSBlockChainReader> storage_reader;
-	bool cluster_paging = true;
-	bool record_paging_counters = false;
-	bool cache_tiers = false;
+	bool enable_cluster_paging = true;
+	bool enable_cluster_paging_counters = false;
+	bool enable_cluster_cache_tiers = false;
 	// How the index's memory counts toward memory_limit (the tags of duckdb_memory()):
 	// - ALLOCATOR: every buffer PDX and SuperKMeans allocate, through this allocator on DuckDB's buffer allocator,
 	//   which counts it as it is allocated: cluster data, the pruner's dense rotation, build and maintenance scratch,
@@ -553,7 +553,7 @@ public:
 		return vss_wrapper->IsNormalized();
 	}
 
-	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
+	// N_probe precedence: runtime setting (duckir_vss_n_probe_override) > index setting (n_probe) > default.
 	idx_t GetEffectiveNProbe(const ClientContext &context) const;
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {

@@ -72,6 +72,6 @@ In fact, our clustering is so fast that it prompted an experimental feature for 
 
 ## On-the-fly Index Creation
 
-*[EXPERIMENTAL]* Mid-range selectivities are known to be hard for vector search. To tackle this on LATERAL JOINs, we build a temporary index at query time with only the passing tuples. You can enable this feature with `SET duckir_vss_experimental_on_the_fly_indexing = 'auto';`. It is not available for `u4` indexes.
+*[EXPERIMENTAL]* Mid-range selectivities are known to be hard for vector search. To tackle this on LATERAL JOINs, we build a temporary index at query time with only the passing tuples. You can enable this feature with `SET duckir_vss_join_on_the_fly_indexing_mode = 'auto';`. It is not available for `u4` indexes.
 
 In the future, we would like this feature to be enabled by default, driven by a cost model.

@@ -24,11 +24,11 @@ test-env DIMS 128
 
 # The join ranks clusters across row groups and single-query searches do not: they match when both probe all clusters.
 statement ok
-SET duckir_vss_n_probe = 0;
+SET duckir_vss_n_probe_override = 0;
 
 # Sketch checks are lossy and depend on which clusters are cached, which differs between the join and the single searches.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 CREATE TABLE t AS SELECT id, (id % 10)::INTEGER AS cat, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 32768;
@@ -110,7 +110,7 @@ SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL
 
 # Also exercise independent per-row-group probing.
 statement ok
-SET duckir_vss_rank_clusters_across_row_groups = false;
+SET duckir_vss_join_enable_global_cluster_ranking = false;
 
 # A filter DuckDB folds to true from statistics (v2.0.1): no filter is left (neither a FILTER nor one pushed into a
 # scan). The unfiltered index join must still return ten visible neighbors for each query.

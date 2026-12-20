@@ -37,10 +37,10 @@ statement ok
 CHECKPOINT p;
 
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 restart
 
@@ -58,7 +58,7 @@ statement ok
 CREATE TABLE never_acquires AS SELECT index_name, cluster_acquires FROM duckir_vss_index_info();
 
 statement ok
-SET duckir_vss_cluster_sketch_check = 'when_cluster_not_cached';
+SET duckir_vss_cluster_sketch_check_mode = 'when_cluster_not_cached';
 
 restart
 

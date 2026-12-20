@@ -129,7 +129,7 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 
 ### Row groups and clusters
 
-- Open row groups split clusters above `duckir_vss_experimental_max_cluster_size`. Closed ones are built with no limit,
+- Open row groups split clusters above `duckir_vss_max_cluster_size`. Closed ones are built with no limit,
   where PDX splits every full cluster, so `AppendRows` calls `SetMaxClusterSize` before every append.
 - Closed is not final: DuckDB appends to it again after a checkpoint drops later row groups, or after a re-ATTACH with
   a larger `ROW_GROUP_SIZE`.
@@ -197,7 +197,7 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 - Paging tests compare paged with fully loaded results on the same index state, never across a checkpoint.
 - Memory tests: a realistic `memory_limit` (index_build_memory.test: 2 × 122,880 SIFT rows at 256 MB); measure in a
   separate `SET VARIABLE` (DuckDB charges ALLOCATOR for its own operators mid-query).
-- Tests that count `cluster_acquires` set `duckir_vss_cluster_sketch_check = 'never'` (skipped clusters aren't
+- Tests that count `cluster_acquires` set `duckir_vss_cluster_sketch_check_mode = 'never'` (skipped clusters aren't
   acquired).
 - `.test_slow`: what debug can't afford (tables over 1M rows, dimensions in the thousands).
 - Benchmarks (benchmark/vss/, `benchmark_runner` format) need `require core_functions` before `require duckir`.

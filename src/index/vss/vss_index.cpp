@@ -52,9 +52,9 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 
 	auto &db_instance = db.GetDatabase();
 	const auto max_cluster_size = VSSSettings::GetMaxClusterSize(db_instance);
-	const auto cluster_sketch_check = VSSSettings::GetClusterSketchCheck(db_instance);
-	cluster_paging = VSSSettings::GetClusterPaging(db_instance);
-	record_paging_counters = VSSSettings::GetPagingCounters(db_instance);
+	const auto cluster_sketch_check_mode = VSSSettings::GetClusterSketchCheckMode(db_instance);
+	enable_cluster_paging = VSSSettings::IsClusterPagingEnabled(db_instance);
+	enable_cluster_paging_counters = VSSSettings::AreClusterPagingCountersEnabled(db_instance);
 
 	auto &block_manager = table_io_manager.GetIndexBlockManager();
 	allocator = make_uniq<FixedSizeAllocator>(VSSBlockChain::GetSegmentSize(block_manager), block_manager);
@@ -79,14 +79,16 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	if (index_options.quantization == PDX::Quantization::F32) {
 		D_ASSERT(ArrayType::GetChildType(embedding_type).id() == LogicalTypeId::FLOAT);
 
-		vss_wrapper = make_uniq<VSSWrapperF32>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
-		                                       row_group_size, std::move(pruner), std::nullopt, memory_allocator);
+		vss_wrapper =
+		    make_uniq<VSSWrapperF32>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check_mode,
+		                             row_group_size, std::move(pruner), std::nullopt, memory_allocator);
 	} else if (index_options.quantization == PDX::Quantization::U8) {
-		vss_wrapper = make_uniq<VSSWrapperU8>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
-		                                      row_group_size, std::move(pruner), std::nullopt, memory_allocator);
+		vss_wrapper =
+		    make_uniq<VSSWrapperU8>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check_mode,
+		                            row_group_size, std::move(pruner), std::nullopt, memory_allocator);
 	} else if (index_options.quantization == PDX::Quantization::SAQ) {
 		vss_wrapper =
-		    make_uniq<VSSWrapperSAQ>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check,
+		    make_uniq<VSSWrapperSAQ>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check_mode,
 		                             row_group_size, std::move(pruner), std::move(saq_model), memory_allocator);
 	} else {
 		throw InternalException("Unsupported quantization: %s", index_options.quantization);
@@ -96,20 +98,20 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		vss_wrapper->CreatePruner();
 		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
 	}
-	cache_tiers = VSSSettings::GetCacheTiers(db_instance);
+	enable_cluster_cache_tiers = VSSSettings::AreClusterCacheTiersEnabled(db_instance);
 	// An index created in this session pages its row groups from their temporary chains.
-	if (cluster_paging && !storage_reader) {
+	if (enable_cluster_paging && !storage_reader) {
 		storage_reader = make_uniq<VSSBlockChainReader>(table_io_manager.GetIndexBlockManager(), allocator->GetInfo());
 	}
 	if (storage_reader) {
-		storage_reader->counters.enabled = record_paging_counters;
-		storage_reader->cache_tiers = cache_tiers;
+		storage_reader->counters.enabled = enable_cluster_paging_counters;
+		storage_reader->enable_cluster_cache_tiers = enable_cluster_cache_tiers;
 	}
 	if (persistence_info.IsValid() && !bind_error.HasError()) {
 		try {
 			vss_wrapper->CreatePruner();
 			UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
-			LoadRowGroups(*storage_reader, directory, cluster_paging);
+			LoadRowGroups(*storage_reader, directory, enable_cluster_paging);
 			persisted_row_end = directory.row_groups.empty() ? 0 : directory.row_groups.back().row_end;
 			// If first_reused_row_id is among the persisted options, a row id was reused. The reconcile must rebuild
 			// the affected row groups from the table. See SerializeToDisk for more details.
@@ -732,7 +734,7 @@ void VSSIndex::FinishSync(DataTable &table) {
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
 	// Page closed mirrors without append headroom. The open one stays on the heap.
-	if (cluster_paging) {
+	if (enable_cluster_paging) {
 		WriteTemporaryChains();
 	}
 }
@@ -812,7 +814,7 @@ void VSSIndex::SetUpIndexForRowGroup(const row_t *const row_ids, float *const ve
                                      const row_t row_start, const idx_t count, const bool is_closed,
                                      PDX::ParallelExecutor *const executor) {
 	// Without paging, the row groups stay in memory.
-	const auto reader = cluster_paging ? storage_reader.get() : nullptr;
+	const auto reader = enable_cluster_paging ? storage_reader.get() : nullptr;
 	const int64_t self_managed_growth_bytes = DispatchWrapper([&](auto &wrapper) {
 		return wrapper.SetUpIndexForRowGroup(row_ids, vectors, num_vectors, row_start, count, is_closed, executor,
 		                                     reader, buffer_manager);
@@ -826,10 +828,10 @@ uint64_t VSSIndex::EstimateBuildPeakBytes(const idx_t num_embeddings) const {
 
 unique_ptr<PDX::ClusterSketchQueryTable>
 VSSIndex::CreateSketchQueryTable(const float *const preprocessed_query_embedding) const {
-	const auto check = vss_wrapper->GetClusterSketchCheck();
+	const auto check_mode = vss_wrapper->GetClusterSketchCheckMode();
 	// Without paging every cluster is in memory, so WHEN_CLUSTER_NOT_CACHED never checks
-	if (!vss_wrapper->options.cluster_sketches || check == PDX::ClusterSketchCheck::NEVER ||
-	    (check == PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED && !cluster_paging)) {
+	if (!vss_wrapper->options.cluster_sketches || check_mode == PDX::ClusterSketchCheck::NEVER ||
+	    (check_mode == PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED && !enable_cluster_paging)) {
 		return nullptr;
 	}
 	return DispatchWrapper([&](auto &wrapper) { return wrapper.CreateSketchQueryTable(preprocessed_query_embedding); });
@@ -1147,7 +1149,7 @@ unique_ptr<VSSBlockChainReader> VSSIndex::OpenStorage(const IndexStorageInfo &in
 		    "The DuckIR VSS index \"%s\" has row groups but no rotation. DROP INDEX and create it again.", name);
 	}
 	PrefetchResidentData(*reader, directory);
-	reader->counters.enabled = record_paging_counters;
+	reader->counters.enabled = enable_cluster_paging_counters;
 	// A directory written to the WAL has no rotation.
 	if (directory.rotation.num_bytes > 0) {
 		reader->Open(directory.rotation);
@@ -1186,7 +1188,7 @@ private:
 
 // DuckDB reads each run of adjacent blocks at once and skips what does not fit in memory, which the load then reads.
 void VSSIndex::PrefetchResidentData(VSSBlockChainReader &reader, const VSSDirectory &directory) {
-	if (!cluster_paging || !table_io_manager.GetIndexBlockManager().Prefetch()) {
+	if (!enable_cluster_paging || !table_io_manager.GetIndexBlockManager().Prefetch()) {
 		return;
 	}
 	vector<shared_ptr<BlockHandle>> handles;
@@ -1226,7 +1228,7 @@ IndexStorageInfo VSSIndex::CopyStorageInfo(const IndexStorageInfo &info) {
 void VSSIndex::PersistDirtyRowGroups(const std::function<void(idx_t persisted_bytes)> &write_partial_blocks) {
 	const bool merge_ran_out_of_memory = DispatchWrapper([&](auto &wrapper) {
 		return wrapper.PersistDirtyRowGroups(*allocator, write_partial_blocks, storage_reader.get(), buffer_manager,
-		                                     cluster_paging);
+		                                     enable_cluster_paging);
 	});
 	if (merge_ran_out_of_memory) {
 		needs_reconciliation = true;
@@ -1432,7 +1434,7 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 }
 
 idx_t VSSIndex::GetEffectiveNProbe(const ClientContext &context) const {
-	const auto n_probe_override = VSSSettings::TryGetNProbe(context);
+	const auto n_probe_override = VSSSettings::TryGetNProbeOverride(context);
 	return n_probe_override.IsValid() ? n_probe_override.GetIndex() : static_cast<idx_t>(vss_wrapper->options.n_probe);
 }
 

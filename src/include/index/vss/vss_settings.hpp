@@ -17,22 +17,22 @@ struct VSSSettings {
 	VSSSettings() = delete;
 
 	// Out-of-core / storage and maintenance settings (database-global)
-	static bool GetClusterPaging(const DatabaseInstance &db);
-	static bool GetPagingCounters(const DatabaseInstance &db);
-	static bool GetCacheTiers(const DatabaseInstance &db);
-	static PDX::ClusterSketchCheck GetClusterSketchCheck(const DatabaseInstance &db);
+	static bool IsClusterPagingEnabled(const DatabaseInstance &db);
+	static bool AreClusterPagingCountersEnabled(const DatabaseInstance &db);
+	static bool AreClusterCacheTiersEnabled(const DatabaseInstance &db);
+	static PDX::ClusterSketchCheck GetClusterSketchCheckMode(const DatabaseInstance &db);
 	static uint32_t GetMaxClusterSize(const DatabaseInstance &db);
 
 	// Search settings
-	static optional_idx TryGetNProbe(const ClientContext &context);
+	static optional_idx TryGetNProbeOverride(const ClientContext &context);
 
 	// LATERAL join settings
-	static bool GetRankClustersAcrossRowGroups(const ClientContext &context);
-	static double GetBruteforceRowsPerCluster(const ClientContext &context);
-	static idx_t GetBruteforceMaxRows(const ClientContext &context);
-	static OnTheFlyIndexingMode GetOnTheFlyIndexingMode(const ClientContext &context);
-	static idx_t GetOnTheFlyIndexingThreshold(const ClientContext &context);
-	static idx_t GetOnTheFlyIndexingMaxRowGroups(const ClientContext &context);
+	static bool IsJoinGlobalClusterRankingEnabled(const ClientContext &context);
+	static double GetJoinFlatSearchMaxPassingRowsPerCluster(const ClientContext &context);
+	static idx_t GetJoinFlatSearchMaxPassingRows(const ClientContext &context);
+	static OnTheFlyIndexingMode GetJoinOnTheFlyIndexingMode(const ClientContext &context);
+	static idx_t GetJoinOnTheFlyIndexingMaxPassingRowsPerQuery(const ClientContext &context);
+	static idx_t GetJoinOnTheFlyIndexingMaxRowGroupsPerIndex(const ClientContext &context);
 };
 
 } // namespace duckdb

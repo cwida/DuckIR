@@ -162,7 +162,7 @@ Available index options:
   - `f32`: full precision, no compression.
   - `u8`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `f32`.
   - `u4`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `u8` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
-- `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe` (see below).
+- `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe_override` (see below).
   - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to run a brute force search.
 - `seed`
   - `[-2147483648, 2147483647]`. *Default* is random.
@@ -185,7 +185,7 @@ LIMIT k [OFFSET o]
 
 - `OFFSET o`: The index searches the `k + o` nearest neighbors and skips the first `o` results.
 
-You can set the number of clusters to probe per search using `SET duckir_vss_n_probe = 48`. Note that this will overwrite the value for subsequent searches. You can reset it by running: `RESET duckir_vss_n_probe;`.
+You can set the number of clusters to probe per search using `SET duckir_vss_n_probe_override = 48`. Note that this will overwrite the value for subsequent searches. You can reset it by running: `RESET duckir_vss_n_probe_override;`.
 
 **Threading**: We use all the threads available in DuckDB. To set the number of threads, use `SET threads = 1;`.
 

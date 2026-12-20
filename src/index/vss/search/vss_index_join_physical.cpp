@@ -42,15 +42,17 @@ class VSSIndexJoinSearch {
 public:
 	VSSIndexJoinSearch(ClientContext &context, const PhysicalVSSIndexJoin &op)
 	    : guard(AcquireSearchGuard(context, op.table, op.index_info.oid)), index(guard->index), limit(op.limit),
-	      rank_clusters_across_row_groups(VSSSettings::GetRankClustersAcrossRowGroups(context)),
-	      max_passing_rows_per_cluster_for_flat_search(VSSSettings::GetBruteforceRowsPerCluster(context)),
-	      max_passing_rows_for_flat_search(VSSSettings::GetBruteforceMaxRows(context)),
+	      enable_global_cluster_ranking(VSSSettings::IsJoinGlobalClusterRankingEnabled(context)),
+	      flat_search_max_passing_rows_per_cluster(VSSSettings::GetJoinFlatSearchMaxPassingRowsPerCluster(context)),
+	      flat_search_max_passing_rows(VSSSettings::GetJoinFlatSearchMaxPassingRows(context)),
 	      // The on-the-fly indexes prune with ADSampling, which needs a random rotation: u4's is its SAQ fit's.
-	      on_the_fly_indexing(index.GetOptions().quantization == PDX::Quantization::SAQ
-	                              ? OnTheFlyIndexingMode::NEVER
-	                              : VSSSettings::GetOnTheFlyIndexingMode(context)),
-	      on_the_fly_indexing_threshold(VSSSettings::GetOnTheFlyIndexingThreshold(context)),
-	      max_row_groups_per_on_the_fly_index(VSSSettings::GetOnTheFlyIndexingMaxRowGroups(context)),
+	      on_the_fly_indexing_mode(index.GetOptions().quantization == PDX::Quantization::SAQ
+	                                   ? OnTheFlyIndexingMode::NEVER
+	                                   : VSSSettings::GetJoinOnTheFlyIndexingMode(context)),
+	      on_the_fly_indexing_max_passing_rows_per_query(
+	          VSSSettings::GetJoinOnTheFlyIndexingMaxPassingRowsPerQuery(context)),
+	      on_the_fly_indexing_max_row_groups_per_index(
+	          VSSSettings::GetJoinOnTheFlyIndexingMaxRowGroupsPerIndex(context)),
 	      is_filtered(op.IsSink()), shared_predicate_evaluators(index.GetNumRowGroups()),
 	      buffer_manager(BufferManager::GetBufferManager(context)) {
 		// A filtered join gets visible row ids from its child. Otherwise share each mirror's filter across queries.
@@ -85,12 +87,12 @@ public:
 
 	idx_t clusters_to_probe_on_first_iteration {0};
 	static constexpr idx_t CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION = 5;
-	const bool rank_clusters_across_row_groups;
-	const double max_passing_rows_per_cluster_for_flat_search;
-	const idx_t max_passing_rows_for_flat_search;
-	const OnTheFlyIndexingMode on_the_fly_indexing;
-	const idx_t on_the_fly_indexing_threshold;
-	const idx_t max_row_groups_per_on_the_fly_index;
+	const bool enable_global_cluster_ranking;
+	const double flat_search_max_passing_rows_per_cluster;
+	const idx_t flat_search_max_passing_rows;
+	const OnTheFlyIndexingMode on_the_fly_indexing_mode;
+	const idx_t on_the_fly_indexing_max_passing_rows_per_query;
+	const idx_t on_the_fly_indexing_max_row_groups_per_index;
 	// The build's peak memory beyond the indexes, in embeddings of the largest window: its gathered embeddings (1) and
 	// the k-means scratch (0.1).
 	static constexpr double ON_THE_FLY_INDEX_BUILD_PEAK_MEMORY_FACTOR = 1.1;
@@ -98,7 +100,7 @@ public:
 	const bool is_filtered;
 	vector<std::vector<size_t>> passing_row_ids_per_row_group;
 	vector<std::unique_ptr<PDX::PredicateEvaluator>> shared_predicate_evaluators;
-	// Built at Finalize over the passing rows: one Flat index (brute force) or IVF indexes.
+	// Built at Finalize over the passing rows: one Flat index (flat search) or IVF indexes.
 	vector<std::unique_ptr<PDX::IPDXIndex>> on_the_fly_indexes;
 	vector<row_t> on_the_fly_indexes_row_ids;
 	idx_t on_the_fly_indexes_clusters_to_probe {0};
@@ -347,9 +349,10 @@ static bool BuildOnTheFlyIndexes(VSSIndexJoinSearch &search, const idx_t row_gro
 	return true;
 }
 
-// The most consecutive row groups per on-the-fly index (at most duckir_vss_on_the_fly_indexing_max_row_groups) whose
-// build fits in the memory DuckDB has left: the indexes of all windows stay, and the window being built also holds its
-// gathered embeddings and the k-means scratch. 0 when not even one row group per index fits.
+// The most consecutive row groups per on-the-fly index (at most
+// duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index) whose build fits in the memory DuckDB has left: the
+// indexes of all windows stay, and the window being built also holds its gathered embeddings and the k-means scratch. 0
+// when not even one row group per index fits.
 static idx_t GetOnTheFlyIndexWindowSizeWithinMemoryBudget(ClientContext &context, const VSSIndexJoinSearch &search,
                                                           const idx_t num_passing_rows) {
 	auto &buffer_manager = BufferManager::GetBufferManager(context);
@@ -363,8 +366,9 @@ static idx_t GetOnTheFlyIndexWindowSizeWithinMemoryBudget(ClientContext &context
 	auto row_groups_per_window =
 	    static_cast<idx_t>(std::count_if(passing_row_ids_per_row_group.begin(), passing_row_ids_per_row_group.end(),
 	                                     [](const std::vector<size_t> &row_ids) { return !row_ids.empty(); }));
-	if (search.max_row_groups_per_on_the_fly_index > 0) {
-		row_groups_per_window = MinValue<idx_t>(row_groups_per_window, search.max_row_groups_per_on_the_fly_index);
+	if (search.on_the_fly_indexing_max_row_groups_per_index > 0) {
+		row_groups_per_window =
+		    MinValue<idx_t>(row_groups_per_window, search.on_the_fly_indexing_max_row_groups_per_index);
 	}
 	// Halving: each check reads every row group.
 	while (row_groups_per_window > 0) {
@@ -405,10 +409,10 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 			    search.index.GetRowGroupIndex(row_group_idx).GetNumClusters();
 		}
 	}
-	// When there are too little passing rows, we build a Flat index to bruteforce search them.
-	if (num_passing_rows <= search.max_passing_rows_for_flat_search &&
+	// When there are few passing rows, we build a Flat index for a flat search.
+	if (num_passing_rows <= search.flat_search_max_passing_rows &&
 	    static_cast<double>(num_passing_rows) <=
-	        search.max_passing_rows_per_cluster_for_flat_search *
+	        search.flat_search_max_passing_rows_per_cluster *
 	            static_cast<double>(num_clusters_of_row_groups_with_passing_rows)) {
 		if (BuildOnTheFlyIndexes(search, passing_row_ids_per_row_group.size(), /*build_flat=*/true,
 		                         /*executor=*/nullptr)) {
@@ -417,13 +421,14 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 		}
 	}
 	// On-the-fly indexes when their build fits in memory.
-	// 'auto' builds them only for enough queries (as estimated) to pay for the build: at most the threshold's passing
-	// rows per query.
+	// 'auto' builds them only for enough queries (as estimated) to pay for the build: at most
+	// on_the_fly_indexing_max_passing_rows_per_query passing rows per query.
 	const bool build_on_the_fly_indexes =
-	    search.on_the_fly_indexing == OnTheFlyIndexingMode::ALWAYS ||
-	    (search.on_the_fly_indexing == OnTheFlyIndexingMode::AUTO &&
-	     static_cast<double>(num_passing_rows) <= static_cast<double>(search.on_the_fly_indexing_threshold) *
-	                                                  static_cast<double>(children[0].get().estimated_cardinality));
+	    search.on_the_fly_indexing_mode == OnTheFlyIndexingMode::ALWAYS ||
+	    (search.on_the_fly_indexing_mode == OnTheFlyIndexingMode::AUTO &&
+	     static_cast<double>(num_passing_rows) <=
+	         static_cast<double>(search.on_the_fly_indexing_max_passing_rows_per_query) *
+	             static_cast<double>(children[0].get().estimated_cardinality));
 	if (build_on_the_fly_indexes) {
 		const idx_t row_groups_per_on_the_fly_index =
 		    GetOnTheFlyIndexWindowSizeWithinMemoryBudget(context, search, num_passing_rows);
@@ -593,7 +598,7 @@ static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperato
 			continue;
 		}
 		const auto &index = search.index.GetRowGroupIndex(i);
-		if (search.rank_clusters_across_row_groups) {
+		if (search.enable_global_cluster_ranking) {
 			BeginSearchAndRankClusters(search, state, index, evaluator);
 		} else {
 			auto cursor = state.BeginSearch(index, search.limit, evaluator);
@@ -601,7 +606,7 @@ static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperato
 			state.search_cursors.push_back(std::move(cursor));
 		}
 	}
-	if (search.rank_clusters_across_row_groups) {
+	if (search.enable_global_cluster_ranking) {
 		// One cursor per searched row group contributes its probe budget to the global ranking.
 		ProbeNearestRankedClusters(state, search.clusters_to_probe_on_first_iteration * state.search_cursors.size());
 	}
@@ -664,7 +669,7 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	return nearest.size();
 }
 
-// Searches all queries of the input chunk in the brute-force Flat with one BulkSearch, serially: DuckDB already runs
+// Searches all queries of the input chunk in the Flat index with one BulkSearch, serially: DuckDB already runs
 // the chunks on all threads. Keeps each input row's nearest rows in chunk_nearest.
 static void SearchChunkInBulk(const PhysicalVSSIndexJoin &op, const VSSIndexJoinSearch &search, DataChunk &input,
                               VSSIndexJoinOperatorState &state) {

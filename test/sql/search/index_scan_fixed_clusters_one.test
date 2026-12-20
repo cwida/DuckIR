@@ -48,7 +48,7 @@ CREATE OR REPLACE TABLE results (n_probe INTEGER, recall FLOAT);
 foreach n_probe 1
 
 statement ok
-SET duckir_vss_n_probe = {n_probe};
+SET duckir_vss_n_probe_override = {n_probe};
 
 query II
 EXPLAIN SELECT * FROM t1 ORDER BY {distance_func}(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT {LIMIT};

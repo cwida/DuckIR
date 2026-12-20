@@ -47,7 +47,7 @@ The metric must match the distance function in your queries: `l2sq` serves `arra
 ### When Your Data Fits in Memory
 
 If your data fits in memory, you can deactivate our optimizations for out-of-core execution:
-- Deactivate paging before issuing queries: `SET duckir_vss_cluster_paging=false`
+- Deactivate paging before issuing queries: `SET duckir_vss_enable_cluster_paging=false`
 - Create your vector index without 1-bit sketches: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (cluster_sketches = false);`
 
 > [!NOTE]
@@ -57,7 +57,7 @@ If your data fits in memory, you can deactivate our optimizations for out-of-cor
 
 ### Tuning `n_probe`
 
-`n_probe` determines how many clusters are probed **per row group**. The default value is 24. The index's `n_probe` option can be overridden per session with `SET duckir_vss_n_probe`. A value of `n_probe=0` probes all the data.
+`n_probe` determines how many clusters are probed **per row group**. The default value is 24. The index's `n_probe` option can be overridden per session with `SET duckir_vss_n_probe_override`. A value of `n_probe=0` probes all the data.
 
 What to expect from `n_probe` 24 → 96 with `u8`, with the index in memory:
 
