@@ -46,7 +46,7 @@ struct VSSIndexStats {
 	int64_t n_probe;
 	int64_t seed;
 	bool is_normalized;
-	bool cluster_sketches;
+	bool enable_cluster_sketches;
 	int64_t approximate_lower_bound_memory_usage_bytes;
 	int64_t table_scan_reserved_bytes;
 	int64_t cluster_acquires;

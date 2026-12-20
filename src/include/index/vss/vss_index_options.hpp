@@ -15,14 +15,14 @@ struct VSSIndexOptions {
 	static constexpr const char *QUANTIZATION = "quantization";
 	static constexpr const char *N_PROBE = "n_probe";
 	static constexpr const char *SEED = "seed";
-	static constexpr const char *CLUSTER_SKETCHES = "cluster_sketches";
+	static constexpr const char *ENABLE_CLUSTER_SKETCHES = "enable_cluster_sketches";
 
 	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;
 	static constexpr PDX::Quantization DEFAULT_QUANTIZATION = PDX::Quantization::U8;
 	static constexpr int32_t DEFAULT_N_PROBE = 24; // 5% of the data in a full search
 	static constexpr int32_t MIN_N_PROBE = 0;      // 0 means all clusters will be probed.
 	static constexpr int32_t MAX_N_PROBE = NumericLimits<int32_t>::Maximum();
-	static constexpr bool DEFAULT_CLUSTER_SKETCHES = true;
+	static constexpr bool DEFAULT_ENABLE_CLUSTER_SKETCHES = true;
 	// Symmetric, so every valid seed literal is an INTEGER: DuckDB types -2147483648 as a BIGINT.
 	static constexpr int32_t MIN_SEED = -NumericLimits<int32_t>::Maximum();
 	static constexpr int32_t MAX_SEED = NumericLimits<int32_t>::Maximum();
@@ -40,7 +40,7 @@ struct VSSIndexOptions {
 	// Seed of a new index's rotation, its k-means and its u4 fit.
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
-	const bool cluster_sketches;
+	const bool enable_cluster_sketches;
 
 	static string DistanceMetricToString(PDX::DistanceMetric metric);
 	static string QuantizationToString(PDX::Quantization quantization);
@@ -56,8 +56,9 @@ struct VSSIndexOptions {
 
 private:
 	VSSIndexOptions(PDX::DistanceMetric metric, PDX::Quantization quantization, int32_t n_probe, int32_t seed,
-	                bool cluster_sketches)
-	    : metric(metric), quantization(quantization), n_probe(n_probe), seed(seed), cluster_sketches(cluster_sketches) {
+	                bool enable_cluster_sketches)
+	    : metric(metric), quantization(quantization), n_probe(n_probe), seed(seed),
+	      enable_cluster_sketches(enable_cluster_sketches) {
 	}
 };
 

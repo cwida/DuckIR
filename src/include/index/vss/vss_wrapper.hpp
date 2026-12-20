@@ -228,7 +228,7 @@ public:
 
 	uint64_t EstimateBuildPeakBytes(const idx_t num_embeddings) const {
 		idx_t bytes_per_embedding = GetNumDimensions() * sizeof(PDX::pdx_data_t<Q>) + sizeof(uint32_t);
-		if (options.cluster_sketches) {
+		if (options.enable_cluster_sketches) {
 			bytes_per_embedding += PDX::ClusterSketchQuantizer(GetNumDimensions()).row_size_in_bytes;
 		}
 		return static_cast<uint64_t>(BUILD_PEAK_FACTOR * static_cast<double>(num_embeddings * bytes_per_embedding));
@@ -854,7 +854,7 @@ private:
 	}
 
 	unique_ptr<PDX::PDXIndex<Q>> MakeIVFIndex(PDX::PDXIndexConfig config) const {
-		config.build_cluster_sketches = options.cluster_sketches;
+		config.build_cluster_sketches = options.enable_cluster_sketches;
 		if constexpr (Q == PDX::SAQ) {
 			if (!saq_model) {
 				throw InternalException(

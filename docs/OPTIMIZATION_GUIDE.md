@@ -48,7 +48,7 @@ The metric must match the distance function in your queries: `l2sq` serves `arra
 
 If your data fits in memory, you can deactivate our optimizations for out-of-core execution:
 - Deactivate paging before issuing queries: `SET duckir_vss_enable_cluster_paging=false`
-- Create your vector index without 1-bit sketches: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (cluster_sketches = false);`
+- Create your vector index without 1-bit sketches: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = false);`
 
 > [!NOTE]
 > All queries issued to DuckDB will contend for memory with DuckIR. Therefore, if your workload runs more than vector search, we recommend keeping our defaults.

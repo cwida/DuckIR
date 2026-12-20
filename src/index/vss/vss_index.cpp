@@ -830,7 +830,7 @@ unique_ptr<PDX::ClusterSketchQueryTable>
 VSSIndex::CreateSketchQueryTable(const float *const preprocessed_query_embedding) const {
 	const auto check_mode = vss_wrapper->GetClusterSketchCheckMode();
 	// Without paging every cluster is in memory, so WHEN_CLUSTER_NOT_CACHED never checks
-	if (!vss_wrapper->options.cluster_sketches || check_mode == PDX::ClusterSketchCheck::NEVER ||
+	if (!vss_wrapper->options.enable_cluster_sketches || check_mode == PDX::ClusterSketchCheck::NEVER ||
 	    (check_mode == PDX::ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED && !enable_cluster_paging)) {
 		return nullptr;
 	}
@@ -1070,7 +1070,7 @@ unique_ptr<VSSIndexStats> VSSIndex::GetStats(const ClientContext &context) const
 	result->n_probe = options.n_probe;
 	result->seed = options.seed;
 	result->is_normalized = IsNormalized();
-	result->cluster_sketches = options.cluster_sketches;
+	result->enable_cluster_sketches = options.enable_cluster_sketches;
 	result->approximate_lower_bound_memory_usage_bytes = static_cast<int64_t>(vss_wrapper->GetInMemorySizeInBytes());
 	result->table_scan_reserved_bytes = static_cast<int64_t>(table_scan_reserved_bytes.load());
 	if (storage_reader) {

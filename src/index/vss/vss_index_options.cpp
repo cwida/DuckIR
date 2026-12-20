@@ -110,13 +110,14 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				    "DuckIR VSS index 'seed' must be an integer between %d and %d (inclusive; default: random), not %s",
 				    MIN_SEED, MAX_SEED, v.ToSQLString());
 			}
-		} else if (StringUtil::CIEquals(k, CLUSTER_SKETCHES)) {
+		} else if (StringUtil::CIEquals(k, ENABLE_CLUSTER_SKETCHES)) {
 			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
-				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean (default: %s), not %s",
-				                      DEFAULT_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
+				throw BinderException(
+				    "DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: %s), not %s",
+				    DEFAULT_ENABLE_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
 			}
 		} else {
-			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, CLUSTER_SKETCHES};
+			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES};
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'%s", k,
 			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
@@ -163,13 +164,13 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		seed = std::uniform_int_distribution<int32_t>(MIN_SEED, MAX_SEED)(random_device);
 	}
 
-	auto cluster_sketches = DEFAULT_CLUSTER_SKETCHES;
-	const auto cluster_sketches_opt = options.find(CLUSTER_SKETCHES);
-	if (cluster_sketches_opt != options.end()) {
-		cluster_sketches = cluster_sketches_opt->second.GetValue<bool>();
+	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES;
+	const auto enable_cluster_sketches_opt = options.find(ENABLE_CLUSTER_SKETCHES);
+	if (enable_cluster_sketches_opt != options.end()) {
+		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
 	}
 
-	return VSSIndexOptions(metric, quantization, n_probe, seed, cluster_sketches);
+	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches);
 }
 
 void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {
@@ -177,7 +178,7 @@ void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const
 	info.options.emplace(QUANTIZATION, Value(QuantizationToString()));
 	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
 	info.options.emplace(SEED, Value::INTEGER(seed));
-	info.options.emplace(CLUSTER_SKETCHES, Value::BOOLEAN(cluster_sketches));
+	info.options.emplace(ENABLE_CLUSTER_SKETCHES, Value::BOOLEAN(enable_cluster_sketches));
 }
 
 } // namespace duckdb

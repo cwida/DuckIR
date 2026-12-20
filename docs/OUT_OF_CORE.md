@@ -36,7 +36,7 @@ These 1-bit sketches also live out-of-core and use a tiered cache (hot vs. cold)
 
 Sketches result in 2-24× faster queries under memory pressure, while recall remains unchanged. However, note that sketches are not beneficial when a cluster's data is in memory, because PDX distance kernels are usually as fast as the 1-bit sketch check. Therefore, our default policy for checking sketches is `when_cluster_not_cached`. To turn sketch checks off, run `SET duckir_vss_cluster_sketch_check_mode = 'never';` before issuing queries.
 
-By default, sketches are built and maintained alongside the index, adding some overhead to index creation (+4% for `f32`, +10% for `u8`, +20% for `u4`) and memory usage. If you know your embeddings will fit in memory, you can opt out of building sketches when you create the index: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (cluster_sketches = false);`.
+By default, sketches are built and maintained alongside the index, adding some overhead to index creation (+4% for `f32`, +10% for `u8`, +20% for `u4`) and memory usage. If you know your embeddings will fit in memory, you can opt out of building sketches when you create the index: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = false);`.
 
 Finally, note that sketches need additional space on disk (4% with `f32`, 14% with `u8`, and 28% with `u4`).
 

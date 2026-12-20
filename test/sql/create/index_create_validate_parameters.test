@@ -213,23 +213,23 @@ DROP INDEX IF EXISTS idx;
 endloop
 
 # ============================================
-# Parameter: cluster_sketches
+# Parameter: enable_cluster_sketches
 # ============================================
 
 statement error
-CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (cluster_sketches = 1);
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = 1);
 ----
-Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean (default: true), not 1
+Binder Error: DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: true), not 1
 
 statement error
-CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (cluster_sketches = 'test');
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = 'test');
 ----
-Binder Error: DuckIR VSS index 'cluster_sketches' must be a boolean (default: true), not 'test'
+Binder Error: DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: true), not 'test'
 
-foreach valid_cluster_sketches true false
+foreach valid_enable_cluster_sketches true false
 
 statement ok
-CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (cluster_sketches = {valid_cluster_sketches});
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = {valid_enable_cluster_sketches});
 
 statement ok
 DROP INDEX IF EXISTS idx;
