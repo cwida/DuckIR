@@ -92,21 +92,21 @@ endloop
 # NULL and RESET handling
 # ============================================
 
-# Non-nullable settings reject NULL and restore non-NULL defaults on RESET
+# Non-nullable settings reject NULL with a clear expected-domain message and restore defaults on RESET
 statement error
 SET duckir_vss_cluster_paging = NULL;
 ----
-Invalid Input Error: duckir_vss_cluster_paging setting cannot be NULL
+Invalid Input Error: duckir_vss_cluster_paging must be a boolean, not NULL
 
 statement error
 SET duckir_vss_paging_counters = NULL;
 ----
-Invalid Input Error: duckir_vss_paging_counters setting cannot be NULL
+Invalid Input Error: duckir_vss_paging_counters must be a boolean, not NULL
 
 statement error
 SET duckir_vss_cache_tiers = NULL;
 ----
-Invalid Input Error: duckir_vss_cache_tiers setting cannot be NULL
+Invalid Input Error: duckir_vss_cache_tiers must be a boolean, not NULL
 
 statement error
 SET duckir_vss_cluster_sketch_check = NULL;
@@ -116,22 +116,22 @@ Invalid Input Error: duckir_vss_cluster_sketch_check must be 'never' or 'when_cl
 statement error
 SET duckir_vss_experimental_max_cluster_size = NULL;
 ----
-Invalid Input Error: duckir_vss_experimental_max_cluster_size must be between 32 and 2048, not NULL
+Invalid Input Error: duckir_vss_experimental_max_cluster_size must be an integer between 32 and 2048 (inclusive), not NULL
 
 statement error
 SET duckir_vss_rank_clusters_across_row_groups = NULL;
 ----
-Invalid Input Error: duckir_vss_rank_clusters_across_row_groups setting cannot be NULL
+Invalid Input Error: duckir_vss_rank_clusters_across_row_groups must be a boolean, not NULL
 
 statement error
 SET duckir_vss_bruteforce_rows_per_cluster = NULL;
 ----
-Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster setting cannot be NULL
+Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster must be a finite number >= 0, not NULL
 
 statement error
 SET duckir_vss_bruteforce_max_rows = NULL;
 ----
-Invalid Input Error: duckir_vss_bruteforce_max_rows setting cannot be NULL
+Invalid Input Error: duckir_vss_bruteforce_max_rows must be an integer >= 0, not NULL
 
 statement error
 SET duckir_vss_experimental_on_the_fly_indexing = NULL;
@@ -141,12 +141,12 @@ Invalid Input Error: duckir_vss_experimental_on_the_fly_indexing must be 'always
 statement error
 SET duckir_vss_on_the_fly_indexing_threshold = NULL;
 ----
-Invalid Input Error: duckir_vss_on_the_fly_indexing_threshold setting cannot be NULL
+Invalid Input Error: duckir_vss_on_the_fly_indexing_threshold must be an integer >= 0, not NULL
 
 statement error
 SET duckir_vss_on_the_fly_indexing_max_row_groups = NULL;
 ----
-Invalid Input Error: duckir_vss_on_the_fly_indexing_max_row_groups setting cannot be NULL
+Invalid Input Error: duckir_vss_on_the_fly_indexing_max_row_groups must be an integer >= 0, not NULL
 
 statement ok
 SET duckir_vss_cluster_sketch_check = 'never';
@@ -243,20 +243,82 @@ statement ok
 RESET duckir_vss_cluster_sketch_check;
 
 # ============================================
+# Range and finiteness validation
+# ============================================
+
+statement error
+SET duckir_vss_n_probe = -1;
+----
+Invalid Input Error: duckir_vss_n_probe must be between 0 and 2147483647 (inclusive) or NULL, not -1
+
+statement ok
+SET duckir_vss_n_probe = 0;
+
+statement ok
+RESET duckir_vss_n_probe;
+
+statement error
+SET duckir_vss_bruteforce_rows_per_cluster = -0.5;
+----
+Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster must be a finite number >= 0, not -0.5
+
+statement error
+SET duckir_vss_bruteforce_rows_per_cluster = 'nan'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster must be a finite number >= 0, not nan
+
+statement error
+SET duckir_vss_bruteforce_rows_per_cluster = 'inf'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster must be a finite number >= 0, not inf
+
+statement error
+SET duckir_vss_bruteforce_rows_per_cluster = '-inf'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_bruteforce_rows_per_cluster must be a finite number >= 0, not -inf
+
+statement ok
+SET duckir_vss_bruteforce_rows_per_cluster = 0;
+
+statement ok
+RESET duckir_vss_bruteforce_rows_per_cluster;
+
+statement error
+SET duckir_vss_bruteforce_max_rows = -1;
+----
+Invalid Input Error: duckir_vss_bruteforce_max_rows must be an integer >= 0, not -1
+
+statement error
+SET duckir_vss_on_the_fly_indexing_threshold = -1;
+----
+Invalid Input Error: duckir_vss_on_the_fly_indexing_threshold must be an integer >= 0, not -1
+
+statement error
+SET duckir_vss_on_the_fly_indexing_max_row_groups = -1;
+----
+Invalid Input Error: duckir_vss_on_the_fly_indexing_max_row_groups must be an integer >= 0, not -1
+
+# ============================================
 # Setting: duckir_vss_experimental_max_cluster_size
 # ============================================
 
 statement ok
 CREATE TABLE t1 (id INTEGER, emb FLOAT[4]);
 
-foreach invalid_max_cluster_size 31 2049
+statement error
+SET duckir_vss_experimental_max_cluster_size = -1;
+----
+Invalid Input Error: duckir_vss_experimental_max_cluster_size must be an integer between 32 and 2048 (inclusive), not -1
 
 statement error
-SET duckir_vss_experimental_max_cluster_size = {invalid_max_cluster_size};
+SET duckir_vss_experimental_max_cluster_size = 31;
 ----
-<REGEX>:Invalid Input Error: duckir_vss_experimental_max_cluster_size must be between 32 and 2048, not .*
+Invalid Input Error: duckir_vss_experimental_max_cluster_size must be an integer between 32 and 2048 (inclusive), not 31
 
-endloop
+statement error
+SET duckir_vss_experimental_max_cluster_size = 2049;
+----
+Invalid Input Error: duckir_vss_experimental_max_cluster_size must be an integer between 32 and 2048 (inclusive), not 2049
 
 foreach valid_max_cluster_size 32 2048
 
