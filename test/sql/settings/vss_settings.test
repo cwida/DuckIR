@@ -33,6 +33,32 @@ SELECT COUNT(*) FROM duckdb_settings(include_all := true) WHERE name LIKE 'ducki
 ----
 12
 
+# Descriptions are full sentences (capitalized start, trailing period) and tag experimental/hidden settings
+query I
+SELECT COUNT(*) FROM duckdb_settings(include_all := true)
+WHERE name LIKE 'duckir_vss_%'
+  AND regexp_matches(description, '^(\[(EXPERIMENTAL|HIDDEN)\] )?[A-Z].*\.$');
+----
+12
+
+query I
+SELECT name FROM duckdb_settings(include_all := true)
+WHERE name LIKE 'duckir_vss_%' AND starts_with(description, '[EXPERIMENTAL] ')
+ORDER BY name;
+----
+duckir_vss_join_on_the_fly_indexing_mode
+
+query I
+SELECT name FROM duckdb_settings(include_all := true)
+WHERE name LIKE 'duckir_vss_%' AND starts_with(description, '[HIDDEN] ')
+ORDER BY name;
+----
+duckir_vss_join_flat_search_max_passing_rows
+duckir_vss_join_flat_search_max_passing_rows_per_cluster
+duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query
+duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index
+duckir_vss_max_cluster_size
+
 # ============================================
 # Scope: database-global settings reject SESSION
 # ============================================

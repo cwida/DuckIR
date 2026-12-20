@@ -50,9 +50,12 @@ static constexpr bool DEFAULT_ENABLE_CLUSTER_PAGING = true;
 static void RegisterEnableClusterPaging(DatabaseInstance &db) {
 	AddGlobalOnlySetting(
 	    db, ENABLE_CLUSTER_PAGING,
-	    "indexes loaded from a database file read their clusters from it as searches need "
-	    "them, so they can be larger than memory_limit; false loads them fully when they "
-	    "load (default: true)",
+	    StringUtil::Format(
+	        "Whether indexes created or loaded with this setting enabled page clusters from storage on "
+	        "demand so indexes can exceed DuckDB's memory_limit; when false, all clusters stay in memory "
+	        "(default: %s; see "
+	        "https://github.com/cwida/DuckIR/blob/main/docs/OUT_OF_CORE.md).",
+	        DEFAULT_ENABLE_CLUSTER_PAGING ? "true" : "false"),
 	    LogicalType::BOOLEAN,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull()) {
@@ -78,9 +81,10 @@ static constexpr bool DEFAULT_ENABLE_CLUSTER_PAGING_COUNTERS = false;
 static void RegisterEnableClusterPagingCounters(DatabaseInstance &db) {
 	AddGlobalOnlySetting(
 	    db, ENABLE_CLUSTER_PAGING_COUNTERS,
-	    "indexes loaded with it on count their cluster cache's acquires, misses and bytes "
-	    "read, of the clusters and of their sketches, and the blocks read, in "
-	    "duckir_vss_index_info (default: false)",
+	    StringUtil::Format("Whether indexes created or loaded with both this setting and %s enabled record "
+	                       "cluster-paging cache and storage I/O counters, readable via CALL duckir_vss_index_info() "
+	                       "(default: %s).",
+	                       ENABLE_CLUSTER_PAGING, DEFAULT_ENABLE_CLUSTER_PAGING_COUNTERS ? "true" : "false"),
 	    LogicalType::BOOLEAN,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull()) {
@@ -106,8 +110,11 @@ static constexpr bool DEFAULT_ENABLE_CLUSTER_CACHE_TIERS = true;
 static void RegisterEnableClusterCacheTiers(DatabaseInstance &db) {
 	AddGlobalOnlySetting(
 	    db, ENABLE_CLUSTER_CACHE_TIERS,
-	    "in indexes loaded with it on, the clusters searches read most often are the last "
-	    "DuckDB evicts from memory (default: true)",
+	    StringUtil::Format("Whether indexes created or loaded with both this setting and %s enabled keep frequently "
+	                       "probed clusters and sketches in higher-priority DuckDB eviction queues so hot clusters and "
+	                       "sketches are evicted after cold ones (default: %s; see "
+	                       "https://github.com/cwida/DuckIR/blob/main/docs/OUT_OF_CORE.md#cluster-cache).",
+	                       ENABLE_CLUSTER_PAGING, DEFAULT_ENABLE_CLUSTER_CACHE_TIERS ? "true" : "false"),
 	    LogicalType::BOOLEAN,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull()) {
@@ -152,8 +159,15 @@ static PDX::ClusterSketchCheck ParseClusterSketchCheckMode(const Value &value, s
 static void RegisterClusterSketchCheckMode(DatabaseInstance &db) {
 	AddGlobalOnlySetting(
 	    db, CLUSTER_SKETCH_CHECK_MODE,
-	    "when searches of indexes loaded with it check a cluster's sketch before probing it: 'never' or "
-	    "'when_cluster_not_cached', when the cluster must be read from disk (default: when_cluster_not_cached)",
+	    StringUtil::Format("A cluster's 1-bit sketch (built when the index's %s option is true) lets searches skip "
+	                       "clusters that cannot enter the top-k before fetching and probing them. This setting, "
+	                       "captured when an index is created or loaded with %s enabled, controls when sketches are "
+	                       "checked: 'never' or 'when_cluster_not_cached' (only when the cluster is not cached in "
+	                       "memory; default: '%s'; see "
+	                       "https://github.com/cwida/DuckIR/blob/main/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-"
+	                       "sketches).",
+	                       VSSIndexOptions::ENABLE_CLUSTER_SKETCHES, ENABLE_CLUSTER_PAGING,
+	                       DEFAULT_CLUSTER_SKETCH_CHECK_MODE_STR),
 	    LogicalType::VARCHAR,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    string normalized;
@@ -181,7 +195,10 @@ static constexpr uint32_t MAX_CLUSTER_SIZE_UPPER_BOUND = 2048;
 static void RegisterMaxClusterSize(DatabaseInstance &db) {
 	AddGlobalOnlySetting(
 	    db, MAX_CLUSTER_SIZE,
-	    "incremental maintenance splits clusters when they reach this size, between 32 and 2048 (default: 384)",
+	    StringUtil::Format("[HIDDEN] Cluster size limit between %d and %d (inclusive) for open row groups (builds and "
+	                       "promotions split clusters above this size; appends split clusters when they reach it), "
+	                       "captured when an index is created or loaded (default: %d).",
+	                       PDX::MAX_CLUSTER_SIZE_LOWER_BOUND, MAX_CLUSTER_SIZE_UPPER_BOUND, DEFAULT_MAX_CLUSTER_SIZE),
 	    LogicalType::BIGINT,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull() || parameter.GetValue<int64_t>() < PDX::MAX_CLUSTER_SIZE_LOWER_BOUND ||
@@ -214,8 +231,11 @@ static constexpr const char *N_PROBE_OVERRIDE = "duckir_vss_n_probe_override";
 static void RegisterNProbeOverride(DatabaseInstance &db) {
 	AddSetting(
 	    db, N_PROBE_OVERRIDE,
-	    "override the n_probe parameter when scanning DuckIR VSS indexes (default: " +
-	        to_string(VSSIndexOptions::DEFAULT_N_PROBE) + ", must be >= 0)",
+	    StringUtil::Format("Query-time override for an index's %s option (>= %d, where %d probes all clusters); NULL "
+	                       "defers to the index's %s option, which defaults to %d (default: NULL; see "
+	                       "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md#tuning-n_probe).",
+	                       VSSIndexOptions::N_PROBE, VSSIndexOptions::MIN_N_PROBE, VSSIndexOptions::MIN_N_PROBE,
+	                       VSSIndexOptions::N_PROBE, VSSIndexOptions::DEFAULT_N_PROBE),
 	    LogicalType::INTEGER,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (!parameter.IsNull() && parameter.GetValue<int32_t>() < VSSIndexOptions::MIN_N_PROBE) {
@@ -249,9 +269,12 @@ static constexpr bool DEFAULT_JOIN_ENABLE_GLOBAL_CLUSTER_RANKING = true;
 static void RegisterJoinEnableGlobalClusterRanking(DatabaseInstance &db) {
 	AddSetting(
 	    db, JOIN_ENABLE_GLOBAL_CLUSTER_RANKING,
-	    "LATERAL index joins probe clusters nearest to the "
-	    "query across all row groups (default: true); false probes the n_probe nearest of "
-	    "each row group",
+	    StringUtil::Format("Whether LATERAL index joins rank and probe the nearest clusters globally across all row "
+	                       "groups using the combined probe budget, instead of probing each row group independently "
+	                       "(default: %s; see "
+	                       "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md#bulk-queries-lateral-"
+	                       "join).",
+	                       DEFAULT_JOIN_ENABLE_GLOBAL_CLUSTER_RANKING ? "true" : "false"),
 	    LogicalType::BOOLEAN,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull()) {
@@ -271,6 +294,40 @@ bool VSSSettings::IsJoinGlobalClusterRankingEnabled(const ClientContext &context
 
 // -------------------------------------------------------------------- //
 
+static constexpr const char *JOIN_FLAT_SEARCH_MAX_PASSING_ROWS = "duckir_vss_join_flat_search_max_passing_rows";
+static constexpr int64_t DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS = 100000;
+
+static void RegisterJoinFlatSearchMaxPassingRows(DatabaseInstance &db) {
+	AddSetting(
+	    db, JOIN_FLAT_SEARCH_MAX_PASSING_ROWS,
+	    StringUtil::Format("[HIDDEN] Maximum total passing rows a filtered LATERAL index join scans "
+	                       "directly with a temporary flat index instead of probing row-group clusters, subject to "
+	                       "duckir_vss_join_flat_search_max_passing_rows_per_cluster (0 disables flat search; "
+	                       "default: %lld).",
+	                       DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS),
+	    LogicalType::BIGINT,
+	    [](ClientContext &, SetScope, Value &parameter) {
+		    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 0) {
+			    throw InvalidInputException("%s must be an integer >= 0, not %s", JOIN_FLAT_SEARCH_MAX_PASSING_ROWS,
+			                                parameter.ToString());
+		    }
+	    },
+	    Value::BIGINT(DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS), IS_HIDDEN);
+}
+
+idx_t VSSSettings::GetJoinFlatSearchMaxPassingRows(const ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting(JOIN_FLAT_SEARCH_MAX_PASSING_ROWS, value) && !value.IsNull()) {
+		const auto max_rows = value.GetValue<int64_t>();
+		if (max_rows >= 0) {
+			return static_cast<idx_t>(max_rows);
+		}
+	}
+	return static_cast<idx_t>(DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS);
+}
+
+// -------------------------------------------------------------------- //
+
 static constexpr const char *JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER =
     "duckir_vss_join_flat_search_max_passing_rows_per_cluster";
 static constexpr double DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER = 2.0;
@@ -278,9 +335,12 @@ static constexpr double DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER = 
 static void RegisterJoinFlatSearchMaxPassingRowsPerCluster(DatabaseInstance &db) {
 	AddSetting(
 	    db, JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER,
-	    "filtered LATERAL index joins search the passing rows with a flat search, without the index, when they number "
-	    "at most this many per cluster of the row groups they are in, and at most "
-	    "duckir_vss_join_flat_search_max_passing_rows (default: 2, 0 disables it)",
+	    StringUtil::Format("[HIDDEN] Maximum average passing rows per cluster (across row groups with passing rows; "
+	                       "can be fractional, e.g., 2.0) for which a filtered LATERAL index join scans passing rows "
+	                       "directly with a temporary flat index instead of probing row-group clusters, subject to %s "
+	                       "(0 disables flat search; default: %s).",
+	                       JOIN_FLAT_SEARCH_MAX_PASSING_ROWS,
+	                       Value::DOUBLE(DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER).ToString()),
 	    LogicalType::DOUBLE,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull() || !Value::DoubleIsFinite(parameter.GetValue<double>()) ||
@@ -301,37 +361,6 @@ double VSSSettings::GetJoinFlatSearchMaxPassingRowsPerCluster(const ClientContex
 		}
 	}
 	return DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS_PER_CLUSTER;
-}
-
-// -------------------------------------------------------------------- //
-
-static constexpr const char *JOIN_FLAT_SEARCH_MAX_PASSING_ROWS = "duckir_vss_join_flat_search_max_passing_rows";
-static constexpr int64_t DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS = 100000;
-
-static void RegisterJoinFlatSearchMaxPassingRows(DatabaseInstance &db) {
-	AddSetting(
-	    db, JOIN_FLAT_SEARCH_MAX_PASSING_ROWS,
-	    "the most passing rows a filtered LATERAL index join searches with a flat search "
-	    "(default: 100000, 0 disables it)",
-	    LogicalType::BIGINT,
-	    [](ClientContext &, SetScope, Value &parameter) {
-		    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 0) {
-			    throw InvalidInputException("%s must be an integer >= 0, not %s", JOIN_FLAT_SEARCH_MAX_PASSING_ROWS,
-			                                parameter.ToString());
-		    }
-	    },
-	    Value::BIGINT(DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS), IS_HIDDEN);
-}
-
-idx_t VSSSettings::GetJoinFlatSearchMaxPassingRows(const ClientContext &context) {
-	Value value;
-	if (context.TryGetCurrentSetting(JOIN_FLAT_SEARCH_MAX_PASSING_ROWS, value) && !value.IsNull()) {
-		const auto max_rows = value.GetValue<int64_t>();
-		if (max_rows >= 0) {
-			return static_cast<idx_t>(max_rows);
-		}
-	}
-	return static_cast<idx_t>(DEFAULT_JOIN_FLAT_SEARCH_MAX_PASSING_ROWS);
 }
 
 // -------------------------------------------------------------------- //
@@ -363,10 +392,12 @@ static OnTheFlyIndexingMode ParseJoinOnTheFlyIndexingMode(const Value &value, st
 static void RegisterJoinOnTheFlyIndexingMode(DatabaseInstance &db) {
 	AddSetting(
 	    db, JOIN_ON_THE_FLY_INDEXING_MODE,
-	    "filtered LATERAL index joins whose passing rows are too many for a flat search build indexes over only "
-	    "the passing rows and search them instead of the row groups: 'always', 'never' or 'auto' (when there are at "
-	    "most duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query passing rows per query, queries as "
-	    "estimated; default: never)",
+	    StringUtil::Format("[EXPERIMENTAL] Whether filtered LATERAL index joins with too many passing rows for a flat "
+	                       "search build temporary indexes over only the passing rows instead of probing the row-group "
+	                       "indexes (not supported for 'u4' indexes): 'always', 'never', or 'auto' (enabled when "
+	                       "estimated queries amortize the build; default: '%s'; see "
+	                       "https://github.com/cwida/DuckIR/blob/main/docs/VECTOR_INDEX.md#on-the-fly-index-creation).",
+	                       DEFAULT_JOIN_ON_THE_FLY_INDEXING_MODE_STR),
 	    LogicalType::VARCHAR,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    string normalized;
@@ -393,8 +424,9 @@ static constexpr int64_t DEFAULT_JOIN_ON_THE_FLY_INDEXING_MAX_PASSING_ROWS_PER_Q
 static void RegisterJoinOnTheFlyIndexingMaxPassingRowsPerQuery(DatabaseInstance &db) {
 	AddSetting(
 	    db, JOIN_ON_THE_FLY_INDEXING_MAX_PASSING_ROWS_PER_QUERY,
-	    "with duckir_vss_join_on_the_fly_indexing_mode = 'auto', the indexes over the passing rows are built when "
-	    "there are at most this many passing rows per query, queries as estimated (default: 20)",
+	    StringUtil::Format("[HIDDEN] Maximum passing rows per estimated query for which %s = 'auto' "
+	                       "builds temporary indexes over the passing rows (default: %lld).",
+	                       JOIN_ON_THE_FLY_INDEXING_MODE, DEFAULT_JOIN_ON_THE_FLY_INDEXING_MAX_PASSING_ROWS_PER_QUERY),
 	    LogicalType::BIGINT,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 0) {
@@ -425,8 +457,10 @@ static constexpr int64_t DEFAULT_JOIN_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS_PER_IND
 static void RegisterJoinOnTheFlyIndexingMaxRowGroupsPerIndex(DatabaseInstance &db) {
 	AddSetting(
 	    db, JOIN_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS_PER_INDEX,
-	    "the most consecutive row groups whose passing rows go into one index built on the "
-	    "fly (default: 0, no limit: the memory left decides)",
+	    StringUtil::Format("[HIDDEN] Maximum consecutive row groups whose passing rows are merged into "
+	                       "each temporary index built when %s is active (0 means no limit beyond available memory; "
+	                       "default: %lld).",
+	                       JOIN_ON_THE_FLY_INDEXING_MODE, DEFAULT_JOIN_ON_THE_FLY_INDEXING_MAX_ROW_GROUPS_PER_INDEX),
 	    LogicalType::BIGINT,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 0) {
@@ -465,8 +499,8 @@ void VSSModule::RegisterSettings(DatabaseInstance &db) {
 
 	// LATERAL join settings
 	RegisterJoinEnableGlobalClusterRanking(db);
-	RegisterJoinFlatSearchMaxPassingRowsPerCluster(db);
 	RegisterJoinFlatSearchMaxPassingRows(db);
+	RegisterJoinFlatSearchMaxPassingRowsPerCluster(db);
 	RegisterJoinOnTheFlyIndexingMode(db);
 	RegisterJoinOnTheFlyIndexingMaxPassingRowsPerQuery(db);
 	RegisterJoinOnTheFlyIndexingMaxRowGroupsPerIndex(db);

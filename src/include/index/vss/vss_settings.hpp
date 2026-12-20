@@ -28,8 +28,8 @@ struct VSSSettings {
 
 	// LATERAL join settings
 	static bool IsJoinGlobalClusterRankingEnabled(const ClientContext &context);
-	static double GetJoinFlatSearchMaxPassingRowsPerCluster(const ClientContext &context);
 	static idx_t GetJoinFlatSearchMaxPassingRows(const ClientContext &context);
+	static double GetJoinFlatSearchMaxPassingRowsPerCluster(const ClientContext &context);
 	static OnTheFlyIndexingMode GetJoinOnTheFlyIndexingMode(const ClientContext &context);
 	static idx_t GetJoinOnTheFlyIndexingMaxPassingRowsPerQuery(const ClientContext &context);
 	static idx_t GetJoinOnTheFlyIndexingMaxRowGroupsPerIndex(const ClientContext &context);
