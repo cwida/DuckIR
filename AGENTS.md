@@ -126,6 +126,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
   time, never inside CREATE INDEX's concurrent builds.
 - `SAQ_PRUNING_SIGNIFICANCE` is 0.01 (PDX's default): the mirrors share one heap; 0.1 lost up to 0.08 recall@10.
 - A search encodes its SAQ query once for every mirror.
+- Closed u4 mirrors code rows around their leaf centroids: one that takes rows needs_rebuild, one that closes with
+  global codes needs_reencoding.
 - PDX's parallel loops run on `DuckDBParallelExecutor` (DuckDB's scheduler); SuperKMeans is serial. Start no threads.
 
 ### Row groups and clusters

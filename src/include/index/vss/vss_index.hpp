@@ -56,6 +56,7 @@ struct VSSIndexStats {
 	int64_t cluster_sketch_cache_misses;
 	int64_t cluster_sketch_bytes_fetched;
 	int64_t blocks_read;
+	int64_t leaf_coded_row_groups;
 };
 
 // DuckDB keeps a metadata object of about 700 bytes on its heap for each 256 KiB block a scan loads
@@ -298,7 +299,9 @@ private:
 	// Find row groups whose mirrors are stale:
 	// - DuckDB merged two or more row groups into one
 	// - DuckDB dropped a rowgroup (e.g., VACUUM, CHECKPOINT merging)
+	// - The mirror needs_rebuild
 	vector<VSSRowGroupBounds> FindStaleRowGroups(DataTable &table) const;
+	void RebuildStaleRowGroups(ClientContext &context, DataTable &table);
 
 	void RemoveRowGroupsOverlapping(row_t start, row_t end);
 
@@ -323,7 +326,8 @@ private:
 	bool IsInSyncWithTable(DataTable &table) const;
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// Record insert bounds and close row groups before writing their temporary chains.
-	void FinishSync(DataTable &table);
+	void FinishSync(ClientContext &context, DataTable &table);
+	void ReencodeClosedRowGroups(ClientContext &context, DataTable &table);
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// The memory the index holds outside DuckDB's buffers, which the index reserves itself (UpdateReservedMemory).
 	uint64_t GetSelfManagedMemorySizeInBytes() const;
