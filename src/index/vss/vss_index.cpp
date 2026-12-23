@@ -617,22 +617,8 @@ void VSSIndex::ReconcileRowGroup(const row_t start, const row_t end, const row_t
 	DispatchWrapper([&](auto &wrapper) { wrapper.ReconcileRowGroup(start, end, row_ids, count, stage); });
 }
 
-void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
-	auto _lock = rwlock.GetExclusiveLock();
-
-	// The index failed to load when DuckDB bound it: the queries that use it raise the error. Rethrowing an INTERNAL
-	// (or FATAL) error as it is would make DuckDB invalidate the whole database: every later query, on any table, would
-	// fail until a restart. It is rethrown as an IO error instead, so that only the queries on this index fail.
-	if (bind_error.HasError()) {
-		if (bind_error.Type() == ExceptionType::INTERNAL || bind_error.Type() == ExceptionType::FATAL) {
-			throw IOException("%s index %s could not be loaded: %s", GetIndexType(), name, bind_error.RawMessage());
-		}
-		bind_error.Throw();
-	}
-
+void VSSIndex::RebuildStaleRowGroups(ClientContext &context, DataTable &table) {
 	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-
-	// Row groups a checkpoint merged or dropped: their mirrors go, and the ones still in the table are rebuilt.
 	std::vector<idx_t> rows_returned;
 	for (const auto &stale : FindStaleRowGroups(table)) {
 		RemoveRowGroupsOverlapping(stale.row_start, stale.row_start + static_cast<row_t>(stale.count));
@@ -657,6 +643,26 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 			throw;
 		}
 	}
+}
+
+void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
+	auto _lock = rwlock.GetExclusiveLock();
+
+	// The index failed to load when DuckDB bound it: the queries that use it raise the error. Rethrowing an INTERNAL
+	// (or FATAL) error as it is would make DuckDB invalidate the whole database: every later query, on any table, would
+	// fail until a restart. It is rethrown as an IO error instead, so that only the queries on this index fail.
+	if (bind_error.HasError()) {
+		if (bind_error.Type() == ExceptionType::INTERNAL || bind_error.Type() == ExceptionType::FATAL) {
+			throw IOException("%s index %s could not be loaded: %s", GetIndexType(), name, bind_error.RawMessage());
+		}
+		bind_error.Throw();
+	}
+
+	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+
+	// Row groups a checkpoint merged or dropped: their mirrors go, and the ones still in the table are rebuilt.
+	RebuildStaleRowGroups(context, table);
+	std::vector<idx_t> rows_returned;
 
 	// The first query after the first index bind or CREATE INDEX, or after a change the index could not take (a merge
 	// that ran out of memory, a failed Insert or Delete). Taken before the reconcile: a request meanwhile stays set.
@@ -769,7 +775,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
 	}
 
-	FinishSync(table);
+	FinishSync(context, table);
 
 	// After a sync, the self-managed size of the index can differ from the reserved memory. Reserving the difference
 	// makes the two equal again. A negative difference frees memory that the index no longer uses.
@@ -777,7 +783,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	UpdateReservedMemory(self_managed_bytes - static_cast<int64_t>(reserved_memory_bytes.load()));
 }
 
-void VSSIndex::FinishSync(DataTable &table) {
+void VSSIndex::FinishSync(ClientContext &context, DataTable &table) {
 	const auto is_closed = [&](const row_t row_start) {
 		VSSRowGroupBounds row_group;
 		return TryGetPhysicalRowGroup(table, row_start, row_group) && IsClosedRowGroup(table, row_group);
@@ -785,9 +791,37 @@ void VSSIndex::FinishSync(DataTable &table) {
 	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
+	if (vss_wrapper->GetQuantization() == PDX::Quantization::SAQ) {
+		ReencodeClosedRowGroups(context, table);
+	}
 	// Page closed mirrors without append headroom. The open one stays on the heap.
 	if (cluster_paging) {
 		WriteTemporaryChains();
+	}
+}
+
+void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table) {
+	auto &wrapper = *static_cast<VSSWrapperSAQ *>(vss_wrapper.get());
+	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	std::vector<idx_t> rows_returned;
+	for (idx_t row_group_idx = 0; row_group_idx < wrapper.GetNumRowGroups(); row_group_idx++) {
+		const auto &row_group = wrapper.GetRowGroup(row_group_idx);
+		VSSRowGroupBounds bounds;
+		if (!row_group.needs_reencoding || !TryGetPhysicalRowGroup(table, row_group.row_start, bounds)) {
+			continue;
+		}
+		try {
+			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
+			auto sink_state = InitializeIndexSinkState(context, sink_input);
+			ScanAndSinkRows(table, {{bounds.row_start, bounds.row_start + static_cast<row_t>(bounds.count)}},
+			                *sink_state, rows_returned, /*all_committed=*/true);
+			const auto &state = sink_state->Cast<VSSIndexSinkState>();
+			wrapper.ReencodeRowGroupAroundLeafCentroids(row_group_idx, state.row_ids.get(), state.embeddings,
+			                                            state.count, storage_reader.get(), buffer_manager,
+			                                            state.executor.get());
+		} catch (std::exception &) {
+			// The index stays correct, and the next sync tries again (e.g., a commit since this sync changed its rows)
+		}
 	}
 }
 
@@ -1132,6 +1166,12 @@ unique_ptr<VSSIndexStats> VSSIndex::GetStats(const ClientContext &context) const
 		result->cluster_sketch_cache_misses = static_cast<int64_t>(counters.cluster_sketch_cache_misses.load());
 		result->cluster_sketch_bytes_fetched = static_cast<int64_t>(counters.cluster_sketch_bytes_fetched.load());
 		result->blocks_read = static_cast<int64_t>(counters.blocks_read.load());
+	}
+	result->leaf_coded_row_groups = 0;
+	for (idx_t row_group_idx = 0; row_group_idx < GetNumRowGroups(); row_group_idx++) {
+		if (GetRowGroupIndex(row_group_idx).HasCodesAroundLeafCentroids()) {
+			result->leaf_coded_row_groups++;
+		}
 	}
 
 	return result;

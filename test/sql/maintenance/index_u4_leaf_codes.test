@@ -1,0 +1,119 @@
+# name: test/sql/maintenance/index_u4_leaf_codes.test
+# description: u4 mirrors of closed row groups code rows around their leaf centroids. CREATE INDEX builds them so, filtered searches rank their centroids, a closing row group is re-encoded, a reopened one is rebuilt with global codes, and the mode survives a restart.
+# group: [maintenance]
+
+require parquet
+
+require duckir
+
+load {TEST_DIR}/index_u4_leaf_codes_main.db
+
+statement ok
+ATTACH '{TEST_DIR}/index_u4_leaf_codes.db' AS p (ROW_GROUP_SIZE 8192);
+
+statement ok
+SET checkpoint_threshold = '10GB';
+
+statement ok
+SET duckir_vss_n_probe = 0;
+
+# Variables
+test-env DIMS 128
+
+test-env QUERY_EMB [0,16,35,5,32,31,14,10,11,78,55,10,45,83,11,6,14,57,102,75,20,8,3,5,67,17,19,26,5,0,1,22,60,26,7,1,18,22,84,53,85,119,119,4,24,18,7,7,1,81,106,102,72,30,6,0,9,1,9,119,72,1,4,33,119,29,6,1,0,1,14,52,119,30,3,0,0,55,92,111,2,5,4,9,22,89,96,14,1,0,1,82,59,16,20,5,25,14,11,4,0,0,1,26,47,23,4,0,0,4,38,83,30,14,9,4,9,17,23,41,0,0,2,8,19,25,23,1]
+
+statement ok
+CREATE TABLE p.sift AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 40000;
+
+statement ok
+CREATE TABLE p.q AS SELECT id AS qid, emb::FLOAT[{DIMS}] AS vec FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id >= 200000 AND id < 200020;
+
+# CREATE INDEX builds the two closed row groups (8192/8192/3616) around their leaf centroids.
+statement ok
+CREATE TABLE p.t AS SELECT * FROM p.sift WHERE id < 20000;
+
+statement ok
+CREATE INDEX t_idx ON p.t USING DUCKIR_VSS (emb) WITH (quantization = 'u4', seed = 1);
+
+query I
+SELECT leaf_coded_row_groups FROM duckir_vss_index_info() WHERE index_name = 't_idx';
+----
+2
+
+# With few passing rows per row group, the filtered scan lets per-leaf mirrors rank their own centroids.
+statement ok
+CREATE OR REPLACE TABLE p.t_bf AS FROM p.t;
+
+query I
+SELECT count(*) >= 8 FROM (SELECT id FROM p.t WHERE id % 100 = 0 ORDER BY array_distance(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT 10) JOIN (SELECT id FROM p.t_bf WHERE id % 100 = 0 ORDER BY array_distance(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT 10) USING (id);
+----
+true
+
+# INSERTs fill the open row group, and the sync that closes it re-encodes it.
+statement ok
+INSERT INTO p.t SELECT * FROM p.sift WHERE id >= 20000 AND id < 26000;
+
+statement ok
+CALL duckir_vss_sync_index('t_idx');
+
+query I
+SELECT leaf_coded_row_groups FROM duckir_vss_index_info() WHERE index_name = 't_idx';
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE p.t_bf AS FROM p.t;
+
+query I
+SELECT count(*) >= 160 FROM (SELECT q.qid, s.id FROM p.q q, LATERAL (SELECT id FROM p.t ORDER BY array_distance(emb, q.vec) LIMIT 10) s) JOIN (SELECT q.qid, s.id FROM p.q q, LATERAL (SELECT id FROM p.t_bf ORDER BY array_distance(emb, q.vec) LIMIT 10) s) USING (qid, id);
+----
+true
+
+# A half-full closed row group (4096/8192) reopens once a checkpoint drops the row group after it, and its mirror is
+# rebuilt with global codes.
+statement ok
+CREATE TABLE p.t2 AS SELECT * FROM p.sift WHERE id < 4096;
+
+statement ok
+INSERT INTO p.t2 SELECT * FROM p.sift WHERE id >= 4096 AND id < 12288;
+
+statement ok
+CREATE INDEX t2_idx ON p.t2 USING DUCKIR_VSS (emb) WITH (quantization = 'u4', seed = 1);
+
+statement ok
+DELETE FROM p.t2 WHERE id >= 4096;
+
+statement ok
+CHECKPOINT p;
+
+statement ok
+INSERT INTO p.t2 SELECT * FROM p.sift WHERE id >= 30000 AND id < 31000;
+
+statement ok
+CALL duckir_vss_sync_index('t2_idx');
+
+statement ok
+CALL duckir_vss_sync_index('t2_idx');
+
+query I
+SELECT leaf_coded_row_groups FROM duckir_vss_index_info() WHERE index_name = 't2_idx';
+----
+0
+
+# The code mode survives deletes and a restart.
+statement ok
+DELETE FROM p.t WHERE id < 8192 AND id % 10 < 3;
+
+statement ok
+CHECKPOINT p;
+
+restart
+
+statement ok
+ATTACH '{TEST_DIR}/index_u4_leaf_codes.db' AS p (ROW_GROUP_SIZE 8192);
+
+query II
+SELECT index_name, leaf_coded_row_groups FROM duckir_vss_index_info() ORDER BY index_name;
+----
+t2_idx	0
+t_idx	3

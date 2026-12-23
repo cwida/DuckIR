@@ -109,6 +109,10 @@ static const IndexInfoColumn INDEX_INFO_COLUMNS[] = {
      [](const IndexInfoColumnInput &input) {
 	     return Value::BIGINT(input.stats.blocks_read);
      }},
+    {"leaf_coded_row_groups", LogicalType::BIGINT,
+     [](const IndexInfoColumnInput &input) {
+	     return Value::BIGINT(input.stats.leaf_coded_row_groups);
+     }},
 };
 
 static unique_ptr<FunctionData> VSSIndexInfoBind(ClientContext &context, TableFunctionBindInput &input,
