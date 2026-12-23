@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# dependencies = ["duckdb==2.0.1"]
+# dependencies = ["duckdb==2.0.1", "pyarrow==27.0.0"]
 # ///
 """Downloads the regression datasets from Hugging Face and writes each one into a DuckDB database for the benchmarks.
 
@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import duckdb
+import pyarrow
 
 DATA_DIRECTORY = Path('duckdb_benchmark_data')
 
@@ -48,7 +49,30 @@ def prepare_sift(db, directory):
     db.execute(f"CREATE TABLE queries AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '{test}' WHERE idx < 1000")
 
 
-PREPARE = {'sift': prepare_sift}
+def load_vectors(db, path, dimensions):
+    """Loads a file of float32 vectors without a header: its last 1,000 rows are the queries."""
+    values = pyarrow.Array.from_buffers(
+        pyarrow.float32(), path.stat().st_size // 4, [None, pyarrow.py_buffer(path.read_bytes())]
+    )
+    embedding = pyarrow.FixedSizeListArray.from_arrays(values, dimensions)
+    db.register('vectors', pyarrow.table({'id': pyarrow.array(range(len(embedding))), 'embedding': embedding}))
+    n_base = len(embedding) - 1000
+    db.execute(f'CREATE TABLE base AS FROM vectors WHERE id < {n_base}')
+    db.execute(f'CREATE TABLE queries AS SELECT id - {n_base} AS id, embedding FROM vectors WHERE id >= {n_base}')
+
+
+def prepare_mxbai(db, directory):
+    path = download(
+        directory,
+        'lkuffo/mxbai-1024-100k',
+        '26d27c951218fd767f98806c8798c773bc28a9bf',
+        'mxbai-1024-100k.bin',
+        'd5553c4a04d769fe423739c63fd8e89f041c02f71c0e1665f5f00bb58b1ac274',
+    )
+    load_vectors(db, path, 1024)
+
+
+PREPARE = {'sift': prepare_sift, 'mxbai': prepare_mxbai}
 
 
 def main():

@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/search/batch/u4.benchmark
+# description: batch search (one LATERAL join) with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/batch_search.benchmark.in
+DATASET=mxbai
+QUANTIZATION=u4
