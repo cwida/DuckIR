@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "duckdb/storage/storage_info.hpp"
+#include "pdx/indexes/ivf_vanilla.hpp"
 
 namespace duckdb {
 
@@ -29,6 +30,25 @@ static constexpr idx_t MAX_SELECTIVITY_N_PROBE_SCALE = 4;
                                                     const idx_t num_passing_rows) {
 	const idx_t scale = num_passing_rows == 0 ? 1 : num_rows / num_passing_rows;
 	return n_probe * MinValue<idx_t>(MAX_SELECTIVITY_N_PROBE_SCALE, MaxValue<idx_t>(1, scale));
+}
+
+static constexpr double MAX_SCANNED_SLOTS_GROWTH = 2.0;
+
+// Clusters coded around their leaf centroids never merge: after deletes, more of them hold the same number of live
+// rows. Tombstones are scanned until a compaction, so the slots scanned grow at most MAX_SCANNED_SLOTS_GROWTH times.
+[[nodiscard]] inline idx_t ScaleNProbeByLiveRows(const idx_t n_probe, const PDX::IPDXIndex &index) {
+	const auto num_live_rows = static_cast<double>(index.GetNumEmbeddings());
+	if (!index.HasCodesAroundLeafCentroids() || num_live_rows == 0) {
+		return n_probe;
+	}
+	const auto num_rows_at_calibration = static_cast<double>(index.GetNumEmbeddingsAtCalibration());
+	double scale = num_rows_at_calibration / num_live_rows;
+	if (scale > MAX_SCANNED_SLOTS_GROWTH) {
+		const auto num_used_slots = static_cast<double>(index.GetNumUsedSlots());
+		scale = MinValue(scale, MAX_SCANNED_SLOTS_GROWTH * num_rows_at_calibration / num_used_slots);
+		scale = MinValue(scale, static_cast<double>(MAX_SELECTIVITY_N_PROBE_SCALE));
+	}
+	return static_cast<idx_t>(std::round(static_cast<double>(n_probe) * MaxValue(1.0, scale)));
 }
 
 } // namespace duckdb
