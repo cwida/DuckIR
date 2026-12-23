@@ -22,8 +22,8 @@ SET checkpoint_threshold = '10GB';
 # Variables
 test-env DIMS 128
 
-# The join ranks clusters across row groups and single-query searches do not. When both probe all clusters they match but
-# for the few neighbors that probabilistic pruning can lose, so the comparisons allow 2 of 100 (4 differing rows).
+# The join ranks clusters across row groups and single-query searches do not.
+# The comparison allows 4 differing rows (probabilistic pruning).
 statement ok
 SET duckir_vss_n_probe = 0;
 
