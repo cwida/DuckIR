@@ -1,0 +1,8 @@
+# name: benchmark/vss/sift/search/sequential/unfiltered/u4.benchmark
+# description: unfiltered search, one statement per query, with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=sift
+QUANTIZATION=u4
+FILTER=true

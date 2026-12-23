@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/update/u8.benchmark
+# description: update with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/update.benchmark.in
+DATASET=sift
+QUANTIZATION=u8

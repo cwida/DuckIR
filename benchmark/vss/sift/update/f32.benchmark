@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/update/f32.benchmark
+# description: update with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/update.benchmark.in
+DATASET=sift
+QUANTIZATION=f32

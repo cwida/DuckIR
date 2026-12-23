@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/insert/u8.benchmark
+# description: insert with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/insert.benchmark.in
+DATASET=sift
+QUANTIZATION=u8

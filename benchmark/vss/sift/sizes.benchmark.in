@@ -1,0 +1,8 @@
+# name: benchmark/vss/sift/sizes.benchmark.in
+# description: The table sizes of the SIFT1M benchmarks, whose vectors are in sift.duckdb (.github/regression/prepare_datasets.py)
+# group: [vss]
+
+# The templates add half a row group to the table sizes, so no table ends on a row group boundary. rows is a multiple
+# of 5 row groups, so the 40% of the insert template also ends half a row group past a boundary.
+argument rows 491520
+argument row_group_size 16384

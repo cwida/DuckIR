@@ -7,15 +7,14 @@ name: Regression Test
 on:
   workflow_call:
     inputs:
-      folders:
-        description: JSON list of the benchmark folders, one regression job each
+      jobs:
+        description: JSON list of the regression jobs, each with a name and its benchmark folders
         type: string
         required: true
 
 jobs:
-  # One job per benchmark folder, which runs every .benchmark file in it.
   regression:
-    name: ${{ matrix.folder }}
+    name: ${{ matrix.job.name }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -23,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        folder: ${{ fromJSON(inputs.folders) }}
+        job: ${{ fromJSON(inputs.jobs) }}
+    env:
+      FOLDERS: ${{ matrix.job.folders }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,36 +99,27 @@ jobs:
               "build/$side/release/repository/duckdb/linux_amd64/"
           done
 
-      # The suite's arguments, e.g. REGRESSION_MICRO_VSS_SIFT1M_ROWS=245760 as sift1m_rows=245760 for benchmark/vss.
-      - name: Collect the benchmark arguments
-        run: |
-          source .github/settings.env
-          prefix="REGRESSION_MICRO_$(echo "${{ matrix.folder }}" | cut -d/ -f2 | tr a-z A-Z)_"
-          for variable in $(compgen -v "$prefix"); do
-            arguments="$arguments $(echo "${variable#"$prefix"}" | tr A-Z a-z)=${!variable}"
-          done
-          echo "BENCHMARK_ARGUMENTS=$arguments" >> "$GITHUB_ENV"
+      - name: Restore the datasets
+        id: datasets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: duckdb_benchmark_data
+          key: regression-datasets-${{ hashFiles('.github/regression/prepare_datasets.py') }}
 
-      # test_runner.py gives the base and the PR fresh copies of duckdb_benchmark_data for each call. One benchmark of
-      # the folder downloads its dataset database (*.duckdb) there once, so the test_runner.py calls link it instead of
-      # downloading the dataset again. When the base cannot run that benchmark, each call downloads the dataset.
-      - name: Load the benchmark data
-        run: |
-          ls ${{ matrix.folder }}/*.benchmark > benchmarks.csv
-          for argument in $BENCHMARK_ARGUMENTS; do
-            runner_arguments="$runner_arguments --${argument%%=*} ${argument#*=}"
-          done
-          DUCKDB_BENCHMARK_EXTENSION_DIRECTORY="$PWD/build/base/release/repository/duckdb/linux_amd64" \
-            build/base/release/benchmark/benchmark_runner "$(head -1 benchmarks.csv)" --root-dir . $runner_arguments \
-            --timed-runs 1 || true
-          # Keeps only the dataset databases: the other files hold an index written by the base's extension.
-          find duckdb_benchmark_data -mindepth 1 -maxdepth 1 ! -name '*.duckdb' -exec rm -r {} + 2>/dev/null || true
+      # RegressionPrepare.yml has filled the cache, but GitHub may evict it.
+      - name: Download the datasets
+        if: steps.datasets.outputs.cache-hit != 'true'
+        run: pipx run .github/regression/prepare_datasets.py
 
+      # test_runner.py gives the base and the PR a data folder each, which links the datasets of duckdb_benchmark_data.
       - name: Run regression benchmarks
         run: |
           source .github/settings.env
-          for argument in $BENCHMARK_ARGUMENTS; do
-            arguments="$arguments --benchmark-argument $argument"
+          find $FOLDERS -name '*.benchmark' | sort > benchmarks.csv
+          # The arguments of the job's dataset, e.g. REGRESSION_MICRO_VSS_SIFT_ROWS=245760 as rows=245760.
+          prefix="REGRESSION_MICRO_$(echo "$FOLDERS" | cut -d/ -f2,3 | tr a-z/ A-Z_)_"
+          for variable in $(compgen -v "$prefix"); do
+            arguments="$arguments --benchmark-argument $(echo "${variable#"$prefix"}" | tr A-Z a-z)=${!variable}"
           done
           # test_runner.py's exit code is ignored: its gate uses the noisy initial runs. The Regression Report check judges
           # the logs instead, on the confirmation runs.

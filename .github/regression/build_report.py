@@ -52,8 +52,8 @@ open(report_path, 'w').write(template
 medians = {key: {side: median(map(float, values)) for side, values in sides.items()}
            for key, sides in runs.items() if key not in failed}
 changes = [m['pr'] / m['base'] - 1 for m in medians.values()]
-# A folder at one thread count, i.e. one test_runner.py call, fails the gate when the geomean of its medians rises by
-# 10%: test_runner.py's own gate, but on all runs instead of the initial ones, and without its 50 ms limit.
+# A folder at one thread count fails the gate when the geomean of its medians rises by 10%: test_runner.py's own gate,
+# but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
 groups = {}
 for (benchmark, threads), m in medians.items():
     group = groups.setdefault((os.path.dirname(benchmark), threads), {'base': [], 'pr': []})

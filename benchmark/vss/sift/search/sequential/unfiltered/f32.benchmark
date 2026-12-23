@@ -1,0 +1,8 @@
+# name: benchmark/vss/sift/search/sequential/unfiltered/f32.benchmark
+# description: unfiltered search, one statement per query, with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=sift
+QUANTIZATION=f32
+FILTER=true

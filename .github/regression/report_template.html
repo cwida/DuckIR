@@ -73,7 +73,7 @@ svg text.faster { fill: var(--faster); }
 <script>
 const NOISE = 0.03, LIMIT = 0.10;
 // A folder at one thread count fails the gate when the geomean of its medians rises by LIMIT: test_runner.py's own gate,
-// but on all runs instead of the initial ones, and without its 50 ms limit.
+// but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
 // The five ranges of the relative change, which together hold every benchmark.
 // color: of its bars and dots; alert: its count is coloured too.
 const RANGES = [
