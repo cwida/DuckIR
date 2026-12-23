@@ -62,6 +62,13 @@ public:
 		const idx_t max_num_clusters = index.GetMaxNumClusters();
 		clusters_to_probe_on_first_iteration =
 		    (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
+		if (!is_filtered) {
+			n_probe_per_row_group.reserve(shared_predicate_evaluators.size());
+			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
+				n_probe_per_row_group.push_back(
+				    ScaleNProbeByLiveRows(clusters_to_probe_on_first_iteration, index.GetRowGroupIndex(i)));
+			}
+		}
 		Value rank_clusters_across_row_groups_setting;
 		if (context.TryGetCurrentSetting("duckir_vss_rank_clusters_across_row_groups",
 		                                 rank_clusters_across_row_groups_setting) &&
@@ -119,6 +126,8 @@ public:
 	const idx_t limit;
 
 	idx_t clusters_to_probe_on_first_iteration {0};
+	// Scaled by the live rows. Empty when filtered: the selectivity already counts deleted rows as not passing.
+	std::vector<idx_t> n_probe_per_row_group;
 	static constexpr idx_t CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION = 5;
 	bool rank_clusters_across_row_groups {true};
 	double max_passing_rows_per_cluster_for_flat_search {2.0};
@@ -526,6 +535,8 @@ public:
 
 	PDX::ClustersAccessOrder clusters_access_order;
 	std::vector<std::pair<float, idx_t>> clusters_ranked_across_row_groups;
+	// Per search cursor, what probing one of its clusters takes from the budget shared across row groups.
+	std::vector<float> probe_costs;
 
 	// The input chunk being processed: its query column, and the next row to search.
 	bool input_started {false};
@@ -583,7 +594,9 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 // Starts a cursor on index (on the shared evaluator when there is one) that queues its clusters nearest to the query
 // first, and adds the clusters it queues to the ranking across indexes. The cursor stays in state.search_cursors.
 static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state,
-                                       const PDX::IPDXIndex &index, const PDX::PredicateEvaluator *evaluator) {
+                                       const PDX::IPDXIndex &index, const PDX::PredicateEvaluator *evaluator,
+                                       const float probe_cost) {
+	state.probe_costs.push_back(probe_cost);
 	const uint32_t num_clusters = index.GetNumClusters();
 	auto &clusters_access_order = state.clusters_access_order;
 	auto &distances = clusters_access_order.distances_to_centroids;
@@ -606,22 +619,33 @@ static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSInde
 	}
 }
 
-// Probes the ranked clusters nearest to the query first, at most total_n_probe_budget of them, so that the shared heap
-// tightens early.
+// Probes the ranked clusters nearest to the query first, until their probe costs use up total_n_probe_budget, so that
+// the shared heap tightens early.
 static void ProbeNearestRankedClusters(VSSIndexJoinOperatorState &state, const idx_t total_n_probe_budget) {
 	auto &clusters_ranked = state.clusters_ranked_across_row_groups;
-	const idx_t num_clusters_to_probe = MinValue<idx_t>(total_n_probe_budget, clusters_ranked.size());
+	if (clusters_ranked.empty()) {
+		return;
+	}
+	const auto budget = static_cast<float>(total_n_probe_budget);
+	const float min_probe_cost = *std::min_element(state.probe_costs.begin(), state.probe_costs.end());
+	const idx_t max_clusters_to_probe =
+	    MinValue<idx_t>(static_cast<idx_t>(std::ceil(budget / min_probe_cost)), clusters_ranked.size());
 	std::partial_sort(clusters_ranked.begin(),
-	                  clusters_ranked.begin() + static_cast<std::ptrdiff_t>(num_clusters_to_probe),
+	                  clusters_ranked.begin() + static_cast<std::ptrdiff_t>(max_clusters_to_probe),
 	                  clusters_ranked.end());
 	// Each cursor queues its clusters nearest first, so its next cluster is the one listed here.
-	for (idx_t i = 0; i < num_clusters_to_probe; i++) {
-		state.search_cursors[clusters_ranked[i].second]->Next(1);
+	float spent = 0;
+	for (idx_t i = 0; i < max_clusters_to_probe && spent < budget; i++) {
+		const idx_t cursor_idx = clusters_ranked[i].second;
+		state.search_cursors[cursor_idx]->Next(1);
+		spent += state.probe_costs[cursor_idx];
 	}
 }
 
 static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
 	state.clusters_ranked_across_row_groups.clear();
+	state.probe_costs.clear();
+	const idx_t base_n_probe = search.clusters_to_probe_on_first_iteration;
 	for (idx_t i = 0; i < search.shared_predicate_evaluators.size(); i++) {
 		const auto *evaluator = search.shared_predicate_evaluators[i].get();
 		// With a SQL filter, no evaluator means no rows passed. Otherwise the entire mirror is visible.
@@ -629,17 +653,20 @@ static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperato
 			continue;
 		}
 		const auto &index = search.index.GetRowGroupIndex(i);
+		const idx_t n_probe = search.is_filtered ? base_n_probe : search.n_probe_per_row_group[i];
 		if (search.rank_clusters_across_row_groups) {
-			BeginSearchAndRankClusters(search, state, index, evaluator);
+			// The extra probes of a row group that lost many rows never go to the others
+			const float probe_cost = static_cast<float>(base_n_probe) / static_cast<float>(n_probe);
+			BeginSearchAndRankClusters(search, state, index, evaluator, probe_cost);
 		} else {
 			auto cursor = state.BeginSearch(index, search.limit, evaluator);
-			cursor->Next(search.clusters_to_probe_on_first_iteration);
+			cursor->Next(n_probe);
 			state.search_cursors.push_back(std::move(cursor));
 		}
 	}
 	if (search.rank_clusters_across_row_groups) {
 		// One cursor per searched row group contributes its probe budget to the global ranking.
-		ProbeNearestRankedClusters(state, search.clusters_to_probe_on_first_iteration * state.search_cursors.size());
+		ProbeNearestRankedClusters(state, base_n_probe * state.search_cursors.size());
 	}
 }
 
@@ -648,8 +675,9 @@ static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperato
 static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &search,
                                                       VSSIndexJoinOperatorState &state) {
 	state.clusters_ranked_across_row_groups.clear();
+	state.probe_costs.clear();
 	for (const auto &on_the_fly_index : search.on_the_fly_indexes) {
-		BeginSearchAndRankClusters(search, state, *on_the_fly_index, nullptr);
+		BeginSearchAndRankClusters(search, state, *on_the_fly_index, nullptr, /*probe_cost=*/1);
 	}
 	ProbeNearestRankedClusters(state, search.on_the_fly_indexes_clusters_to_probe);
 }

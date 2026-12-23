@@ -121,7 +121,8 @@ public:
 			    row_group_id, g_state.preprocessed_query_embedding.get(), g_state.limit, g_state.top_k_heap,
 			    rows ? &*rows : nullptr, nullptr, g_state.ranking_query.get(), g_state.sketch_query_table.get(),
 			    g_state.saq_query.get());
-			search_cursor->Next(g_state.num_clusters_to_probe_per_row_group);
+			search_cursor->Next(ScaleNProbeByLiveRows(g_state.num_clusters_to_probe_per_row_group,
+			                                          index.GetRowGroupIndex(row_group_id)));
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
