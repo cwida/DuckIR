@@ -1,0 +1,137 @@
+# name: test/sql/maintenance/index_u4_n_probe_after_deletes.test
+# description: Unfiltered searches of a u4 row group coded around its leaf centroids probe more clusters after deletes, at most twice as many until a checkpoint compacts it and four times as many afterwards, without probing more of the other row groups.
+# group: [maintenance]
+
+require parquet
+
+require duckir
+
+# Read when the index loads. cluster_acquires counts every probed cluster, as no sketch skips one.
+statement ok
+SET duckir_vss_paging_counters = true;
+
+statement ok
+SET duckir_vss_cluster_sketch_check = 'never';
+
+statement ok
+SET checkpoint_threshold = '10GB';
+
+statement ok
+SET duckir_vss_n_probe = 4;
+
+statement ok
+ATTACH '{TEST_DIR}/index_u4_n_probe_after_deletes.db' AS p (ROW_GROUP_SIZE 8192);
+
+statement ok
+USE p;
+
+# Variables
+test-env DIMS 128
+
+# One closed row group.
+statement ok
+CREATE TABLE t AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 8192;
+
+statement ok
+CREATE TABLE q AS SELECT emb::FLOAT[{DIMS}] AS vec FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id = 200000;
+
+statement ok
+CREATE INDEX t_idx ON t USING DUCKIR_VSS (emb) WITH (quantization = 'u4', seed = 1);
+
+statement ok
+CHECKPOINT p;
+
+statement ok
+SET VARIABLE query_vector = (SELECT vec FROM q);
+
+# A scan and a join after a single delete, which changes nothing.
+statement ok
+DELETE FROM t WHERE id = 1;
+
+statement ok
+CALL duckir_vss_sync_index('t_idx');
+
+statement ok
+CREATE TABLE acquires AS SELECT 0 AS step, cluster_acquires FROM duckir_vss_index_info();
+
+statement ok
+SELECT id FROM t ORDER BY array_distance(emb, getvariable('query_vector')) LIMIT 10;
+
+statement ok
+INSERT INTO acquires SELECT 1, cluster_acquires FROM duckir_vss_index_info();
+
+statement ok
+SELECT s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+
+statement ok
+INSERT INTO acquires SELECT 2, cluster_acquires FROM duckir_vss_index_info();
+
+# After deleting 90% of the rows, whose slots are still scanned.
+statement ok
+DELETE FROM t WHERE id % 10 <> 0;
+
+statement ok
+SELECT id FROM t ORDER BY array_distance(emb, getvariable('query_vector')) LIMIT 10;
+
+statement ok
+INSERT INTO acquires SELECT 3, cluster_acquires FROM duckir_vss_index_info();
+
+statement ok
+SELECT s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+
+statement ok
+INSERT INTO acquires SELECT 4, cluster_acquires FROM duckir_vss_index_info();
+
+# After the checkpoint, which compacts the clusters.
+statement ok
+CHECKPOINT p;
+
+statement ok
+SELECT id FROM t ORDER BY array_distance(emb, getvariable('query_vector')) LIMIT 10;
+
+statement ok
+INSERT INTO acquires SELECT 5, cluster_acquires FROM duckir_vss_index_info();
+
+statement ok
+SELECT s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+
+statement ok
+INSERT INTO acquires SELECT 6, cluster_acquires FROM duckir_vss_index_info();
+
+query II
+SELECT step, cluster_acquires - lag(cluster_acquires) OVER (ORDER BY step) AS probed FROM acquires QUALIFY probed IS NOT NULL ORDER BY step;
+----
+1	4
+2	4
+3	8
+4	8
+5	16
+6	16
+
+# Two closed row groups, the first left with one row. The join ranks their clusters together: it probes that row's
+# cluster at most, and 8 clusters (4 per row group) of the other one.
+statement ok
+CREATE TABLE t2 AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 16384;
+
+statement ok
+CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (emb) WITH (quantization = 'u4', seed = 1);
+
+statement ok
+CALL duckir_vss_sync_index('t2_idx');
+
+statement ok
+DELETE FROM t2 WHERE id < 8192 AND id <> 5;
+
+statement ok
+CHECKPOINT p;
+
+statement ok
+CREATE TABLE acquires_before AS SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 't2_idx';
+
+statement ok
+SELECT s.id FROM q, LATERAL (SELECT t2.id FROM t2 ORDER BY array_distance(t2.emb, q.vec) LIMIT 10) s;
+
+query I
+SELECT cluster_acquires - (FROM acquires_before) IN (8, 9) FROM duckir_vss_index_info() WHERE index_name = 't2_idx';
+----
+true
