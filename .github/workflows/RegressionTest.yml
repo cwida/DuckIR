@@ -129,8 +129,25 @@ jobs:
               $arguments --disable-timeout --verbose | tee "runner-$threads.log" || true
           done
 
+      # The job that runs a dataset's searches also measures its recall. Each side needs the duckdb package of the DuckDB
+      # version in its extension's footer. A failure ends up in the report, like a failed benchmark.
+      - name: Measure the recall
+        run: |
+          grep -q '^benchmark/vss/.*/search/' benchmarks.csv || exit 0
+          dataset="$(echo "$FOLDERS" | cut -d/ -f3)"
+          for side in base pr; do
+            extension="build/$side/release/repository/duckdb/linux_amd64/duckir.duckdb_extension"
+            version="$(tail -c 352 "$extension" | head -c 32 | tr -d 'v\0')"
+            python3 -m venv "venv-$side" && "venv-$side/bin/pip" install --quiet "duckdb==$version" &&
+              "venv-$side/bin/python" .github/regression/measure_recall.py "$dataset" "$side" "$extension" >> recall.csv ||
+              echo "benchmark/vss/$dataset/recall,$side,failed" >> recall.csv
+          done
+          cat recall.csv
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: regression-logs-${{ strategy.job-index }}
-          path: runner-*.log
+          path: |
+            runner-*.log
+            recall.csv

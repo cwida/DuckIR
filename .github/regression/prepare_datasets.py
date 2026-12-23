@@ -6,9 +6,12 @@
 
     uv run .github/regression/prepare_datasets.py [<dataset> ...]
 
-Writes duckdb_benchmark_data/<dataset>.duckdb, for all datasets by default, with the tables base(id, embedding), the
-vectors to index, and queries(id, embedding), 1,000 query vectors. The files come from pinned revisions, so this
-script's hash identifies the databases: it is the key of the CI's cache.
+Writes duckdb_benchmark_data/<dataset>.duckdb, for all datasets by default, with the tables:
+- base(id, embedding): the vectors to index.
+- queries(id, embedding): 1,000 query vectors for the benchmarks.
+- ground_truth: the output of make_ground_truth.py on the first 100,000 rows of base, for measure_recall.py.
+
+The files come from pinned revisions, so this script's hash identifies the databases: it is the key of the CI's cache.
 """
 
 import hashlib
@@ -47,29 +50,41 @@ def prepare_sift(db, directory):
     )
     db.execute(f"CREATE TABLE base AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '{train}'")
     db.execute(f"CREATE TABLE queries AS SELECT idx AS id, emb::FLOAT[128] AS embedding FROM '{test}' WHERE idx < 1000")
+    # sift-128-100k holds the first 100,000 rows of base.
+    ground_truth = download(
+        directory,
+        'lkuffo/sift-128-100k',
+        '9f85338e306a8fe9a71f16a81410751547f11b74',
+        'ground-truth.parquet',
+        '88cab560873ff711905f2a68cb9fbe40fd8d0f359c4f55e6fbaa2001cfc27cff',
+    )
+    db.execute(f"CREATE TABLE ground_truth AS FROM '{ground_truth}'")
 
 
 def load_vectors(db, path, dimensions):
-    """Loads a file of float32 vectors without a header: its last 1,000 rows are the queries."""
+    """Loads a file of float32 vectors without a header. Its last 1,000 rows are the queries; base has them too."""
     values = pyarrow.Array.from_buffers(
         pyarrow.float32(), path.stat().st_size // 4, [None, pyarrow.py_buffer(path.read_bytes())]
     )
     embedding = pyarrow.FixedSizeListArray.from_arrays(values, dimensions)
     db.register('vectors', pyarrow.table({'id': pyarrow.array(range(len(embedding))), 'embedding': embedding}))
-    n_base = len(embedding) - 1000
-    db.execute(f'CREATE TABLE base AS FROM vectors WHERE id < {n_base}')
-    db.execute(f'CREATE TABLE queries AS SELECT id - {n_base} AS id, embedding FROM vectors WHERE id >= {n_base}')
+    first_query = len(embedding) - 1000
+    db.execute('CREATE TABLE base AS FROM vectors')
+    db.execute(
+        f'CREATE TABLE queries AS SELECT id - {first_query} AS id, embedding FROM base WHERE id >= {first_query}'
+    )
 
 
 def prepare_mxbai(db, directory):
-    path = download(
-        directory,
-        'lkuffo/mxbai-1024-100k',
-        '26d27c951218fd767f98806c8798c773bc28a9bf',
-        'mxbai-1024-100k.bin',
-        'd5553c4a04d769fe423739c63fd8e89f041c02f71c0e1665f5f00bb58b1ac274',
+    source = (directory, 'lkuffo/mxbai-1024-100k', '1bb428281be29dc10670de7845a950f4f7bdd13d')
+    vectors = download(
+        *source, 'mxbai-1024-100k.bin', 'd5553c4a04d769fe423739c63fd8e89f041c02f71c0e1665f5f00bb58b1ac274'
     )
-    load_vectors(db, path, 1024)
+    load_vectors(db, vectors, 1024)
+    ground_truth = download(
+        *source, 'ground-truth.parquet', '1d7fdd69bcd780590d7b983180ea2f29927f0b4e1de00c475e3da91542952406'
+    )
+    db.execute(f"CREATE TABLE ground_truth AS FROM '{ground_truth}'")
 
 
 PREPARE = {'sift': prepare_sift, 'mxbai': prepare_mxbai}

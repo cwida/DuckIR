@@ -45,7 +45,7 @@ jobs:
           done < newest.txt
           pr_url="$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --search "$SHA" --json url --jq '.[0].url')"
           python3 .github/regression/build_report.py regression-samples.csv regression-report.html "$pr_url" \
-            logs/*/runner-*.log > result.txt
+            $(ls logs/*/runner-*.log logs/*/recall.csv 2>/dev/null) > result.txt
           echo "conclusion=$(head -1 result.txt)" >> "$GITHUB_OUTPUT"
           tail -n +2 result.txt > description.txt
           echo "built=true" >> "$GITHUB_OUTPUT"
