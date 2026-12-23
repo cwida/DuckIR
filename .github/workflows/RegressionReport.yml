@@ -12,7 +12,8 @@ on:
 jobs:
   report:
     name: Report
-    if: github.event.workflow_run.event == 'pull_request'
+    # The logs of a cancelled run are incomplete, or an earlier attempt's.
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -25,13 +26,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # A pipeline run without a regression test has no logs.
+      # A re-run uploads its logs under the same names and keeps the old ones, so this takes the newest log of each name.
+      # gh run download and actions/download-artifact go by artifact id, which does not follow the creation time.
       - name: Build the report
         id: build
         env:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'regression-logs-*' --dir logs || exit 0
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[]
+            | select((.name | test("^regression-logs-[\\w-]+$")) and (.expired | not))
+            | "\(.created_at) \(.name) \(.id)"' > artifacts.txt
+          # A pipeline run without a regression test has no logs.
+          [ -s artifacts.txt ] || exit 0
+          sort -r artifacts.txt | awk '!seen[$2]++ { print $2, $3 }' > newest.txt
+          while read -r name id; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > log.zip
+            python3 -m zipfile -e log.zip "logs/$name"
+          done < newest.txt
           pr_url="$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --search "$SHA" --json url --jq '.[0].url')"
           python3 .github/regression/build_report.py regression-samples.csv regression-report.html "$pr_url" \
             logs/*/runner-*.log > result.txt
