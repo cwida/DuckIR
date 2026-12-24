@@ -34,7 +34,7 @@ statement ok
 CREATE INDEX t1_idx ON t1 USING DUCKIR_VSS (emb) WITH (metric = 'l2sq', quantization = 'f32', seed = {INDEX_SEED});
 
 statement ok
-SET duckir_vss_n_probe_override = 16;
+SET duckir_vss_n_probe = 16;
 
 # ============================================
 # Unfiltered: two index scans in one statement.

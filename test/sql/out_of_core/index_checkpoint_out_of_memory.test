@@ -95,7 +95,7 @@ statement ok
 ATTACH '{TEST_DIR}/index_checkpoint_out_of_memory.db' AS p;
 
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 statement ok
 CREATE TABLE p.u_bf AS FROM p.u;

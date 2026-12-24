@@ -1434,7 +1434,7 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 }
 
 idx_t VSSIndex::GetEffectiveNProbe(const ClientContext &context) const {
-	const auto n_probe_override = VSSSettings::TryGetNProbeOverride(context);
+	const auto n_probe_override = VSSSettings::TryGetNProbe(context);
 	return n_probe_override.IsValid() ? n_probe_override.GetIndex() : static_cast<idx_t>(vss_wrapper->options.n_probe);
 }
 

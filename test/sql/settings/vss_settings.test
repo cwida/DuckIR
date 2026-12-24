@@ -17,7 +17,7 @@ duckir_vss_enable_cluster_paging
 duckir_vss_enable_cluster_paging_counters
 duckir_vss_join_enable_global_cluster_ranking
 duckir_vss_join_on_the_fly_indexing_mode
-duckir_vss_n_probe_override
+duckir_vss_n_probe
 
 query I
 SELECT name FROM duckdb_settings(debug := true) WHERE name LIKE 'duckir_vss_%' ORDER BY name;
@@ -130,10 +130,10 @@ RESET GLOBAL duckir_vss_enable_cluster_paging;
 foreach scope SESSION GLOBAL
 
 statement ok
-SET {scope} duckir_vss_n_probe_override = 16;
+SET {scope} duckir_vss_n_probe = 16;
 
 statement ok
-RESET {scope} duckir_vss_n_probe_override;
+RESET {scope} duckir_vss_n_probe;
 
 statement ok
 SET {scope} duckir_vss_join_enable_global_cluster_ranking = false;
@@ -214,9 +214,9 @@ SELECT value FROM duckdb_settings() WHERE name = 'duckir_vss_cluster_sketch_chec
 ----
 when_cluster_not_cached
 
-# duckir_vss_n_probe_override is optional: NULL (default, SET = NULL, or RESET) defers to the index's WITH (n_probe = ...) option
+# duckir_vss_n_probe is optional: NULL (default, SET = NULL, or RESET) defers to the index's WITH (n_probe = ...) option
 query II
-SELECT value, input_type FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe_override';
+SELECT value, input_type FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe';
 ----
 NULL	INTEGER
 
@@ -246,7 +246,7 @@ SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf
 
 # Setting override (1) overrides index n_probe
 statement ok
-SET duckir_vss_n_probe_override = 1;
+SET duckir_vss_n_probe = 1;
 
 statement ok
 SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
@@ -256,9 +256,9 @@ SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf
 ----
 4
 
-# SET duckir_vss_n_probe_override = NULL clears the override and defers back to index WITH (n_probe = 3)
+# SET duckir_vss_n_probe = NULL clears the override and defers back to index WITH (n_probe = 3)
 statement ok
-SET duckir_vss_n_probe_override = NULL;
+SET duckir_vss_n_probe = NULL;
 
 statement ok
 SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
@@ -268,15 +268,15 @@ SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf
 ----
 7
 
-# RESET duckir_vss_n_probe_override also restores NULL and defers back to index WITH (n_probe = 3)
+# RESET duckir_vss_n_probe also restores NULL and defers back to index WITH (n_probe = 3)
 statement ok
-SET duckir_vss_n_probe_override = 2;
+SET duckir_vss_n_probe = 2;
 
 statement ok
-RESET duckir_vss_n_probe_override;
+RESET duckir_vss_n_probe;
 
 query I
-SELECT value FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe_override';
+SELECT value FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe';
 ----
 NULL
 
@@ -302,15 +302,15 @@ RESET duckir_vss_cluster_sketch_check_mode;
 # ============================================
 
 statement error
-SET duckir_vss_n_probe_override = -1;
+SET duckir_vss_n_probe = -1;
 ----
-Invalid Input Error: duckir_vss_n_probe_override must be between 0 and 2147483647 (inclusive) or NULL, not -1
+Invalid Input Error: duckir_vss_n_probe must be between 0 and 2147483647 (inclusive) or NULL, not -1
 
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 statement ok
-RESET duckir_vss_n_probe_override;
+RESET duckir_vss_n_probe;
 
 statement error
 SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = -0.5;

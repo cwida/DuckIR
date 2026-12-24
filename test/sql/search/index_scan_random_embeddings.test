@@ -56,7 +56,7 @@ CREATE INDEX t1_idx ON t1 USING DUCKIR_VSS (emb) WITH (metric = '{metric_name}',
 
 # Probe all clusters for maximum recall.
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 # Verify the optimizer uses the index scan.
 query II

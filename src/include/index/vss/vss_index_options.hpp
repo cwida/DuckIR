@@ -34,7 +34,7 @@ struct VSSIndexOptions {
 	const PDX::Quantization quantization;
 	// Between 16 and 128 is common. Setting this to 0 will probe all clusters.
 	// Can be set at index build time using the 'n_probe' index option, else
-	// uses `DEFAULT_N_PROBE`. At query time the 'duckir_vss_n_probe_override'
+	// uses `DEFAULT_N_PROBE`. At query time the 'duckir_vss_n_probe'
 	// runtime setting will take precedence over the n_probe saved here.
 	const int32_t n_probe;
 	// Seed of a new index's rotation, its k-means and its u4 fit.

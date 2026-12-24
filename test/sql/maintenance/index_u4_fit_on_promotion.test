@@ -15,7 +15,7 @@ statement ok
 SET checkpoint_threshold = '10GB';
 
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 # Variables
 test-env DIMS 128
@@ -67,7 +67,7 @@ statement ok
 SET checkpoint_threshold = '10GB';
 
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 # The index reloads with its fit and answers as before the restart.
 query I

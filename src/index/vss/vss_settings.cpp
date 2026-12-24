@@ -226,11 +226,11 @@ uint32_t VSSSettings::GetMaxClusterSize(const DatabaseInstance &db) {
 // Search settings
 //===--------------------------------------------------------------------===//
 
-static constexpr const char *N_PROBE_OVERRIDE = "duckir_vss_n_probe_override";
+static constexpr const char *N_PROBE = "duckir_vss_n_probe";
 
-static void RegisterNProbeOverride(DatabaseInstance &db) {
+static void RegisterNProbe(DatabaseInstance &db) {
 	AddSetting(
-	    db, N_PROBE_OVERRIDE,
+	    db, N_PROBE,
 	    StringUtil::Format("Query-time override for an index's %s option (>= %d, where %d probes all clusters); NULL "
 	                       "defers to the index's %s option, which defaults to %d (default: NULL; see "
 	                       "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md#tuning-n_probe).",
@@ -239,18 +239,17 @@ static void RegisterNProbeOverride(DatabaseInstance &db) {
 	    LogicalType::INTEGER,
 	    [](ClientContext &, SetScope, Value &parameter) {
 		    if (!parameter.IsNull() && parameter.GetValue<int32_t>() < VSSIndexOptions::MIN_N_PROBE) {
-			    throw InvalidInputException("%s must be between %d and %d (inclusive) or NULL, not %d",
-			                                N_PROBE_OVERRIDE, VSSIndexOptions::MIN_N_PROBE,
-			                                VSSIndexOptions::MAX_N_PROBE, parameter.GetValue<int32_t>());
+			    throw InvalidInputException("%s must be between %d and %d (inclusive) or NULL, not %d", N_PROBE,
+			                                VSSIndexOptions::MIN_N_PROBE, VSSIndexOptions::MAX_N_PROBE,
+			                                parameter.GetValue<int32_t>());
 		    }
 	    },
 	    Value(LogicalType::INTEGER));
 }
 
-optional_idx VSSSettings::TryGetNProbeOverride(const ClientContext &context) {
+optional_idx VSSSettings::TryGetNProbe(const ClientContext &context) {
 	Value value;
-	if (context.TryGetCurrentSetting(N_PROBE_OVERRIDE, value) && !value.IsNull() &&
-	    value.type() == LogicalType::INTEGER) {
+	if (context.TryGetCurrentSetting(N_PROBE, value) && !value.IsNull() && value.type() == LogicalType::INTEGER) {
 		const auto n_probe = value.GetValue<int32_t>();
 		if (n_probe >= 0) {
 			return optional_idx(static_cast<idx_t>(n_probe));
@@ -495,7 +494,7 @@ void VSSModule::RegisterSettings(DatabaseInstance &db) {
 	RegisterMaxClusterSize(db);
 
 	// Search settings
-	RegisterNProbeOverride(db);
+	RegisterNProbe(db);
 
 	// LATERAL join settings
 	RegisterJoinEnableGlobalClusterRanking(db);

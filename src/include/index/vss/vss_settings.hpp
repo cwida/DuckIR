@@ -24,7 +24,7 @@ struct VSSSettings {
 	static uint32_t GetMaxClusterSize(const DatabaseInstance &db);
 
 	// Search settings
-	static optional_idx TryGetNProbeOverride(const ClientContext &context);
+	static optional_idx TryGetNProbe(const ClientContext &context);
 
 	// LATERAL join settings
 	static bool IsJoinGlobalClusterRankingEnabled(const ClientContext &context);

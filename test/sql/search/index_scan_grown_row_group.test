@@ -24,7 +24,7 @@ statement ok
 SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 # Variables
 test-env DIMS 128

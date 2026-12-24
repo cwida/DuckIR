@@ -24,7 +24,7 @@ test-env DIMS 128
 
 # The join ranks clusters across row groups and single-query searches do not: they match when both probe all clusters.
 statement ok
-SET duckir_vss_n_probe_override = 0;
+SET duckir_vss_n_probe = 0;
 
 # Sketch checks are lossy and depend on which clusters are cached, which differs between the join and the single searches.
 statement ok
