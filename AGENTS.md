@@ -10,7 +10,8 @@ LIMIT k` with it.
 - Machine setup, first builds (`DUCKDB_VERSION=v2.0.1`), releases: DEVELOPMENT.md.
 - Changing how DuckIR calls PDX: build/release/_deps/pdx-src/AGENTS.md.
 - Code: src/index/vss/. `vss_index.cpp` is the index (commit, sync, checkpoint), `vss_wrapper.hpp` the mirrors,
-  `vss_storage.cpp` chains and the cluster cache; `create/` and `search/` are the entry points.
+  `vss_storage.cpp` chains and the cluster cache, `vss_index_options.cpp` `WITH (...)` options, `vss_settings.cpp`
+  `duckir_vss_*` settings; `create/` and `search/` are the entry points.
 
 ## Commands
 
@@ -32,7 +33,7 @@ build/release/duckdb                                       # shell with DuckIR l
 1. `make format-check` is clean.
 2. The release build has no new warnings.
 3. All tests pass. New behaviour has a sqllogictest. A bug fix has a regression test, run before the fix: it fails on
-   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite. Before creating a new test, ask yourself: does an existing unit test already verify this behavior? 
+   the unfixed code and passes with the fix. Refactors and perf tuning rely on the existing suite. Before creating a new test, ask yourself: does an existing unit test already verify this behavior?
 4. Optimizer, operator, or plan changes: the affected test dirs also pass on debug (debug verifies plans).
 5. `make tidy-check` is clean: once, at the end; skip it when no C++ changed.
 6. This file still matches the code.
@@ -62,6 +63,8 @@ build/release/duckdb                                       # shell with DuckIR l
   move the extension-ci-tools pins and revisit `vcpkg_commit` by hand. Then recheck every line of this file against the
   new version: many rules are facts about DuckDB's internals.
 - When making changes that affect / are visible to users, document this in the CHANGELOG.md file (probably under the "Unreleased" section) as part of the commit and/or PR. Keep it short and focused; refer to the PR. See that file for additional guidance. Releases are handled manually.
+- Keep index options, DuckIR functions, and DuckIR settings up to date (e.g.,
+  name, description, validation) when you change their behavior.
 
 ## Vocabulary (use it in code, comments, and messages)
 
