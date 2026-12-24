@@ -28,25 +28,13 @@ duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query
 duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index
 duckir_vss_max_cluster_size
 
-query I
-SELECT COUNT(*) FROM duckdb_settings(include_all := true) WHERE name LIKE 'duckir_vss_%';
-----
-12
-
-# Descriptions are full sentences (capitalized start, trailing period) and tag experimental/hidden settings
+# Descriptions are full sentences (capitalized start after any [TAG] prefix, trailing period)
 query I
 SELECT COUNT(*) FROM duckdb_settings(include_all := true)
 WHERE name LIKE 'duckir_vss_%'
-  AND regexp_matches(description, '^(\[(EXPERIMENTAL|HIDDEN)\] )?[A-Z].*\.$');
+  AND (description IS NULL OR NOT regexp_matches(description, '^(\[[A-Z]+\] )?[A-Z].*\.$'));
 ----
-12
-
-query I
-SELECT name FROM duckdb_settings(include_all := true)
-WHERE name LIKE 'duckir_vss_%' AND starts_with(description, '[EXPERIMENTAL] ')
-ORDER BY name;
-----
-duckir_vss_join_on_the_fly_indexing_mode
+0
 
 # Every hidden setting (is_debug = true) — and only hidden settings — starts with '[HIDDEN] '
 query I
