@@ -50,7 +50,7 @@ duckdb-vss is the official DuckDB extension for vector search. Here is how DuckI
 | Workers per search                              | 1       | N ⁶         | Scalable                           |
 | Crash recovery                           | Experimental | WAL recovery                 | Robust                             |
 
-> [Tested](/benchmarks/duckir_vs_vss.py) on Zen 4 (12 cores, 3.7 GHz), 64 GB RAM, NVMe, DuckDB v2.0.0. Single-threaded, except index construction (12 threads). DuckIR uses its default `u8` quantization. duckdb-vss runs with `hnsw_enable_experimental_persistence = true`.\
+> [Tested](/benchmarks/duckir_vs_vss.py) on Zen 4 (12 cores, 3.7 GHz), 64 GB RAM, NVMe, DuckDB v2.0.0. Single-threaded, except index construction (12 threads). DuckIR uses its default `'u8'` quantization. duckdb-vss runs with `hnsw_enable_experimental_persistence = true`.\
 > ¹ One `INSERT` of 10K rows. With `INSERT`s of 100 rows: 200 vs 2,130 rows/s.\
 > ² Both cap at ~1,000 QPS due to DuckDB's query planning.\
 > ³ 50%, 10%, 1% and 0.1% of rows passing a filter on an `int` column, scattered at random. duckdb-vss' pre-filtering is on (its default).\
@@ -159,13 +159,13 @@ Available index options:
   - `'l2sq'` (*default*; squared Euclidean distance, optimizes `array_distance`)
   - `'cosine'` (cosine similarity, optimizes `array_cosine_distance`)
 - `quantization`: The precision of the embeddings stored inside the index.
-  - `f32`: full precision, no compression.
-  - `u8`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `f32`.
-  - `u4`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `u8` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
+  - `'f32'`: full precision, no compression.
+  - `'u8'`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `'f32'`.
+  - `'u4'`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `'u8'` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
 - `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe` (see below).
-  - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to run a brute force search.
+  - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to probe all clusters.
 - `seed`
-  - `[-2147483648, 2147483647]`. *Default* is random.
+  - `[-2147483647, 2147483647]`. *Default* is random.
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
   - `true` (*default*) or `false`.
 

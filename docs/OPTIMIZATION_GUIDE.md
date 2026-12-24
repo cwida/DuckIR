@@ -3,8 +3,8 @@
 Follow these guidelines to get the best performance out of DuckIR for your use case.
 
 - [Creating the Index](#creating-the-index)
-  - [Choosing a Quantization (`f32`, `u8`, `u4`)](#choosing-a-quantization-f32-u8-u4)
-  - [Choosing a Distance Metric (`cosine`, `l2sq`)](#choosing-a-distance-metric-cosine-l2sq)
+  - [Choosing a Quantization (`'f32'`, `'u8'`, `'u4'`)](#choosing-a-quantization-f32-u8-u4)
+  - [Choosing a Distance Metric (`'cosine'`, `'l2sq'`)](#choosing-a-distance-metric-cosine-l2sq)
   - [When Your Data Fits in Memory](#when-your-data-fits-in-memory)
 - [Querying](#querying)
   - [Tuning `n_probe`](#tuning-n_probe)
@@ -15,17 +15,17 @@ Follow these guidelines to get the best performance out of DuckIR for your use c
 
 ## Creating the Index
 
-### Choosing a Quantization (`f32`, `u8`, `u4`)
+### Choosing a Quantization (`'f32'`, `'u8'`, `'u4'`)
 
-- **`f32`**: 4 bytes per dimension (no compression).
+- **`'f32'`**: 4 bytes per dimension (no compression).
   - **When to use**: Small datasets where memory or disk space is not a concern.
   - **When to avoid**: Your data is larger than memory, or your disk is slow (e.g., EBS or hard drive).
-- **`u8`**: *Our default*, 1 byte per dimension (×4 compression). Within 1% of `f32`'s recall on most modern embeddings.
-- **`u4`**: Half a byte per dimension (×8 compression). Smallest index; fastest when the index is read from disk.
+- **`'u8'`**: *Our default*, 1 byte per dimension (×4 compression). Within 1% of `'f32'`'s recall on most modern embeddings.
+- **`'u4'`**: Half a byte per dimension (×8 compression). Smallest index; fastest when the index is read from disk.
   - **When to use**: Your disk is slow (e.g., EBS or hard drive).
   - **When to avoid**: Out-of-distribution queries and [data that drifts](/docs/LIMITATIONS.md) (search quality can degrade).
 
-What to expect from `f32` → `u8` → `u4`:
+What to expect from `'f32'` → `'u8'` → `'u4'`:
 
 | Dataset | Recall@10 (`n_probe=24`) |
 |---|---|
@@ -34,20 +34,20 @@ What to expect from `f32` → `u8` → `u4`:
 | openai5m (5M × 1536) | 0.958 → 0.948 → 0.931 |
 | cohere113m (113M × 1024) | 0.954 → 0.946 → 0.937 |
 
-In terms of **p50 latency** (`f32` → `u8` → `u4`):
-- In memory: `u8` is up to 1.5× faster than `f32`, and `u4` matches `u8`.
-- When every query reads from disk: `u8` is 2× faster than `f32`, and `u4` 10-40% faster than `u8`.
+In terms of **p50 latency** (`'f32'` → `'u8'` → `'u4'`):
+- In memory: `'u8'` is up to 1.5× faster than `'f32'`, and `'u4'` matches `'u8'`.
+- When every query reads from disk: `'u8'` is 2× faster than `'f32'`, and `'u4'` 10-40% faster than `'u8'`.
 
-### Choosing a Distance Metric (`cosine`, `l2sq`)
+### Choosing a Distance Metric (`'cosine'`, `'l2sq'`)
 
 This depends on your embedding model and sometimes on your use case. We recommend [Weaviate's guide to distance metrics](https://weaviate.io/blog/distance-metrics-in-vector-search). If your embeddings are normalized (most models' are), both metrics rank the same.
 
-The metric must match the distance function in your queries: `l2sq` serves `array_distance` (`<->`), and `cosine` serves `array_cosine_distance` (`<=>`). Otherwise, the search runs without the index.
+The metric must match the distance function in your queries: `'l2sq'` serves `array_distance` (`<->`), and `'cosine'` serves `array_cosine_distance` (`<=>`). Otherwise, the search runs without the index.
 
 ### When Your Data Fits in Memory
 
 If your data fits in memory, you can deactivate our optimizations for out-of-core execution:
-- Deactivate paging before issuing queries: `SET duckir_vss_enable_cluster_paging=false`
+- Deactivate paging before creating or loading the index: `SET duckir_vss_enable_cluster_paging = false;`
 - Create your vector index without 1-bit sketches: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = false);`
 
 > [!NOTE]
@@ -57,9 +57,9 @@ If your data fits in memory, you can deactivate our optimizations for out-of-cor
 
 ### Tuning `n_probe`
 
-`n_probe` determines how many clusters are probed **per row group**. The default value is 24. The index's `n_probe` option can be overridden per session with `SET duckir_vss_n_probe`. A value of `n_probe=0` probes all the data.
+`n_probe` determines how many clusters are probed **per row group**. The default value is 24. The index's `n_probe` option can be overridden per session with `SET duckir_vss_n_probe` (and restored with `RESET duckir_vss_n_probe;`). A value of `n_probe = 0` probes all clusters.
 
-What to expect from `n_probe` 24 → 96 with `u8`, with the index in memory:
+What to expect from `n_probe` 24 → 96 with `'u8'`, with the index in memory:
 
 | Dataset | Recall@10 | p50 latency |
 |---|---|---|
@@ -143,7 +143,7 @@ ORDER BY qs.qid, d.distance;
 
 ### Slow Queries?
 
-Make sure the index is being used by prepending `EXPLAIN` to your query and checking that a `DUCKIR_VSS` or `Duckir Vss` operator is in the plan. If it's missing for a query you think the index should serve, please [open an issue](https://github.com/Noorts/DuckIR/issues).
+Make sure the index is being used by prepending `EXPLAIN` to your query and checking that a `DUCKIR_VSS` or `Duckir Vss` operator is in the plan. If it's missing for a query you think the index should serve, please [open an issue](https://github.com/cwida/DuckIR/issues).
 
 ## DuckDB Settings
 

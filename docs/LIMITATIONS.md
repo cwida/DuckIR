@@ -2,7 +2,7 @@
 
 - **Maximum Dimensionality**: 16,384.
 
-- **Minimum Dimensionality**: 64 for `u4`; no minimum for `u8` and `f32`.
+- **Minimum Dimensionality**: 64 for `'u4'`; no minimum for `'u8'` and `'f32'`.
 
 - **No inner product**: `array_inner_product` and `array_negative_inner_product` queries run without the index.
 
@@ -18,7 +18,7 @@
 
 - **Only FLOAT[d]**: We don't support `DOUBLE[d]` or other `ARRAY` types. You can cast with `::FLOAT[d]` when you store the column, as we do in our Hugging Face example. The index key must be the column itself (expressions are rejected).
 
-- **`u4` is NOT drift resilient**: The SAQ index (`u4`) is data-aware: it is fitted once and never refitted. The fit happens at `CREATE INDEX` if the table already has at least 2,048 rows; otherwise, on the rows of the first local index promoted to IVF. Later rows are encoded with that fit, so a strong shift in the data might drop recall. This doesn't happen in `u8` or `f32`, where drift is naturally handled by the fact that `INSERT`s always go into the last row group.
+- **`'u4'` is NOT drift resilient**: The SAQ index (`'u4'`) is data-aware: it is fitted once and never refitted. The fit happens at `CREATE INDEX` if the table already has at least 2,048 rows; otherwise, on the rows of the first local index promoted to IVF. Later rows are encoded with that fit, so a strong shift in the data might drop recall. This doesn't happen in `'u8'` or `'f32'`, where drift is naturally handled by the fact that `INSERT`s always go into the last row group.
 
 - **`DUCKIR_VSS` indexes are not backward compatible**: As we develop the extension, the index's on-disk storage format
   will evolve. Loading a persisted index that is no longer compatible with the extension will raise an error message;
