@@ -2,16 +2,18 @@
 
 Follow these guidelines to get the best performance out of DuckIR for your use case.
 
-- [Creating the Index](#creating-the-index)
-  - [Choosing a Quantization (`'f32'`, `'u8'`, `'u4'`)](#choosing-a-quantization-f32-u8-u4)
-  - [Choosing a Distance Metric (`'cosine'`, `'l2sq'`)](#choosing-a-distance-metric-cosine-l2sq)
-  - [When Your Data Fits in Memory](#when-your-data-fits-in-memory)
-- [Querying](#querying)
-  - [Tuning `n_probe`](#tuning-n_probe)
-  - [Highest Query Throughput](#highest-query-throughput)
-  - [Bulk Queries (`LATERAL JOIN`)](#bulk-queries-lateral-join)
-  - [Slow Queries?](#slow-queries)
-- [DuckDB Settings](#duckdb-settings)
+- [Optimization Guide](#optimization-guide)
+  - [Creating the Index](#creating-the-index)
+    - [Choosing a Quantization (`'f32'`, `'u8'`, `'u4'`)](#choosing-a-quantization-f32-u8-u4)
+    - [Choosing a Distance Metric (`'cosine'`, `'l2sq'`)](#choosing-a-distance-metric-cosine-l2sq)
+    - [When Your Data Fits in Memory](#when-your-data-fits-in-memory)
+  - [Querying](#querying)
+    - [Tuning `n_probe`](#tuning-n_probe)
+    - [Highest Query Throughput](#highest-query-throughput)
+    - [Bulk Queries (`LATERAL JOIN`)](#bulk-queries-lateral-join)
+    - [Slow Queries?](#slow-queries)
+  - [DuckIR Functions and Settings](#duckir-functions-and-settings)
+  - [DuckDB Settings](#duckdb-settings)
 
 ## Creating the Index
 
@@ -144,6 +146,32 @@ ORDER BY qs.qid, d.distance;
 ### Slow Queries?
 
 Make sure the index is being used by prepending `EXPLAIN` to your query and checking that a `DUCKIR_VSS` or `Duckir Vss` operator is in the plan. If it's missing for a query you think the index should serve, please [open an issue](https://github.com/cwida/DuckIR/issues).
+
+## DuckIR Functions and Settings
+
+DuckIR introduces functions and settings that give you insight into and control
+over your DuckIR indexes.
+
+Find their documentation on the [community extensions page](https://duckdb.org/community_extensions/extensions/duckir#added-functions), or run the following queries:
+
+- Functions
+
+    ```sql
+    SELECT function_name, description, examples
+    FROM duckdb_functions()
+    WHERE extension_name = 'duckir';
+    ```
+
+    For example, execute `CALL duckir_vss_index_info();` to print metadata about
+    all vector indexes. This includes each index's in-memory size.
+
+- Settings
+
+    ```sql
+    SELECT name, value, description
+    FROM duckdb_settings()
+    WHERE name LIKE 'duckir_%';
+    ```
 
 ## DuckDB Settings
 

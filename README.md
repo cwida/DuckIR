@@ -7,7 +7,7 @@
   A DuckDB extension for Information Retrieval
 </h3>
 <p align="center">
-  Vector Search ✅ | Full Text Search (WIP ⏱️) 
+  Vector Search ✅ | Full Text Search (WIP ⏱️)
 </p>
 
 <div align="center">
@@ -201,10 +201,6 @@ See [our limitations doc](/docs/LIMITATIONS.md) for the query shapes we don't op
 
 You can get better performance by issuing many queries at once as a `LATERAL JOIN`. See our [optimization guide](/docs/OPTIMIZATION_GUIDE.md#bulk-queries-lateral-join) for more information.
 
-### Index Metadata
-
-Execute `CALL duckir_vss_index_info();` to print metadata about all vector indexes. This includes each index's in-memory size.
-
 ### Writing Queries
 
 A list literal is the simplest way to write the query vector:
@@ -220,6 +216,10 @@ LIMIT 10;
 ```
 
 However, by doing so, your query throughput will be capped by DuckDB's query planning. See our [optimization guide](/docs/OPTIMIZATION_GUIDE.md#highest-query-throughput) for more information and alternatives to get the highest query throughput.
+
+### Advanced Usage
+
+For advanced DuckIR usage, see our [optimization guide](/docs/OPTIMIZATION_GUIDE.md).
 
 ## Our Secret Sauce
 
