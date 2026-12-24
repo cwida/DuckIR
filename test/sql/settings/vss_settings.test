@@ -48,16 +48,14 @@ ORDER BY name;
 ----
 duckir_vss_join_on_the_fly_indexing_mode
 
+# Every hidden setting (is_debug = true) — and only hidden settings — starts with '[HIDDEN] '
 query I
-SELECT name FROM duckdb_settings(include_all := true)
-WHERE name LIKE 'duckir_vss_%' AND starts_with(description, '[HIDDEN] ')
-ORDER BY name;
+SELECT COUNT(*)
+FROM duckdb_settings(include_all := true) s
+WHERE s.name LIKE 'duckir_vss_%'
+  AND starts_with(s.description, '[HIDDEN] ') IS DISTINCT FROM (s.name IN (SELECT name FROM duckdb_settings(debug := true)));
 ----
-duckir_vss_join_flat_search_max_passing_rows
-duckir_vss_join_flat_search_max_passing_rows_per_cluster
-duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query
-duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index
-duckir_vss_max_cluster_size
+0
 
 # ============================================
 # Scope: database-global settings reject SESSION
