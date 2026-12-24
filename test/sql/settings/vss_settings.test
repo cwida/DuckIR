@@ -1,0 +1,378 @@
+# name: test/sql/settings/vss_settings.test
+# description: Validate visibility, scope, and values of duckir_vss_* extension settings.
+# group: [settings]
+
+require duckir
+
+# ============================================
+# Visibility: hidden settings (is_debug = true) are excluded from default duckdb_settings()
+# ============================================
+
+query I
+SELECT name FROM duckdb_settings() WHERE name LIKE 'duckir_vss_%' ORDER BY name;
+----
+duckir_vss_cluster_sketch_check_mode
+duckir_vss_enable_cluster_cache_tiers
+duckir_vss_enable_cluster_paging
+duckir_vss_enable_cluster_paging_counters
+duckir_vss_join_enable_global_cluster_ranking
+duckir_vss_join_on_the_fly_indexing_mode
+duckir_vss_n_probe
+
+query I
+SELECT name FROM duckdb_settings(debug := true) WHERE name LIKE 'duckir_vss_%' ORDER BY name;
+----
+duckir_vss_join_flat_search_max_passing_rows
+duckir_vss_join_flat_search_max_passing_rows_per_cluster
+duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query
+duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index
+duckir_vss_max_cluster_size
+
+# Descriptions are full sentences (capitalized start after any [TAG] prefix, trailing period)
+query I
+SELECT COUNT(*) FROM duckdb_settings(include_all := true)
+WHERE name LIKE 'duckir_vss_%'
+  AND (description IS NULL OR NOT regexp_matches(description, '^(\[[A-Z]+\] )?[A-Z].*\.$'));
+----
+0
+
+# Every hidden setting (is_debug = true) — and only hidden settings — starts with '[HIDDEN] '
+query I
+SELECT COUNT(*)
+FROM duckdb_settings(include_all := true) s
+WHERE s.name LIKE 'duckir_vss_%'
+  AND starts_with(s.description, '[HIDDEN] ') IS DISTINCT FROM (s.name IN (SELECT name FROM duckdb_settings(debug := true)));
+----
+0
+
+# ============================================
+# Scope: database-global settings reject SESSION
+# ============================================
+
+statement error
+SET SESSION duckir_vss_enable_cluster_paging = false;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_paging" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_enable_cluster_paging;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_paging" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_enable_cluster_paging_counters = true;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_paging_counters" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_enable_cluster_paging_counters;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_paging_counters" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_enable_cluster_cache_tiers = false;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_cache_tiers" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_enable_cluster_cache_tiers;
+----
+Invalid Input Error: Setting "duckir_vss_enable_cluster_cache_tiers" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_cluster_sketch_check_mode = 'never';
+----
+Invalid Input Error: Setting "duckir_vss_cluster_sketch_check_mode" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_cluster_sketch_check_mode;
+----
+Invalid Input Error: Setting "duckir_vss_cluster_sketch_check_mode" cannot be set as a session variable - it can only be set globally
+
+statement error
+SET SESSION duckir_vss_max_cluster_size = 64;
+----
+Invalid Input Error: Setting "duckir_vss_max_cluster_size" cannot be set as a session variable - it can only be set globally
+
+statement error
+RESET SESSION duckir_vss_max_cluster_size;
+----
+Invalid Input Error: Setting "duckir_vss_max_cluster_size" cannot be set as a session variable - it can only be set globally
+
+# Default (GLOBAL) and explicit GLOBAL scopes succeed on database-global settings
+statement ok
+SET duckir_vss_enable_cluster_paging = false;
+
+statement ok
+RESET duckir_vss_enable_cluster_paging;
+
+statement ok
+SET GLOBAL duckir_vss_enable_cluster_paging = false;
+
+statement ok
+RESET GLOBAL duckir_vss_enable_cluster_paging;
+
+# Query-time settings allow both SESSION and GLOBAL scopes
+foreach scope SESSION GLOBAL
+
+statement ok
+SET {scope} duckir_vss_n_probe = 16;
+
+statement ok
+RESET {scope} duckir_vss_n_probe;
+
+statement ok
+SET {scope} duckir_vss_join_enable_global_cluster_ranking = false;
+
+statement ok
+RESET {scope} duckir_vss_join_enable_global_cluster_ranking;
+
+endloop
+
+# ============================================
+# NULL and RESET handling
+# ============================================
+
+# Non-nullable settings reject NULL with a clear expected-domain message and restore defaults on RESET
+statement error
+SET duckir_vss_enable_cluster_paging = NULL;
+----
+Invalid Input Error: duckir_vss_enable_cluster_paging must be a boolean, not NULL
+
+statement error
+SET duckir_vss_enable_cluster_paging_counters = NULL;
+----
+Invalid Input Error: duckir_vss_enable_cluster_paging_counters must be a boolean, not NULL
+
+statement error
+SET duckir_vss_enable_cluster_cache_tiers = NULL;
+----
+Invalid Input Error: duckir_vss_enable_cluster_cache_tiers must be a boolean, not NULL
+
+statement error
+SET duckir_vss_cluster_sketch_check_mode = NULL;
+----
+Invalid Input Error: duckir_vss_cluster_sketch_check_mode must be 'never' or 'when_cluster_not_cached', not NULL
+
+statement error
+SET duckir_vss_max_cluster_size = NULL;
+----
+Invalid Input Error: duckir_vss_max_cluster_size must be an integer between 32 and 2048 (inclusive), not NULL
+
+statement error
+SET duckir_vss_join_enable_global_cluster_ranking = NULL;
+----
+Invalid Input Error: duckir_vss_join_enable_global_cluster_ranking must be a boolean, not NULL
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = NULL;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows_per_cluster must be a finite number >= 0, not NULL
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows = NULL;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows must be an integer >= 0, not NULL
+
+statement error
+SET duckir_vss_join_on_the_fly_indexing_mode = NULL;
+----
+Invalid Input Error: duckir_vss_join_on_the_fly_indexing_mode must be 'always', 'never' or 'auto', not NULL
+
+statement error
+SET duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query = NULL;
+----
+Invalid Input Error: duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query must be an integer >= 0, not NULL
+
+statement error
+SET duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index = NULL;
+----
+Invalid Input Error: duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index must be an integer >= 0, not NULL
+
+statement ok
+SET duckir_vss_cluster_sketch_check_mode = 'never';
+
+statement ok
+RESET duckir_vss_cluster_sketch_check_mode;
+
+query I
+SELECT value FROM duckdb_settings() WHERE name = 'duckir_vss_cluster_sketch_check_mode';
+----
+when_cluster_not_cached
+
+# duckir_vss_n_probe is optional: NULL (default, SET = NULL, or RESET) defers to the index's WITH (n_probe = ...) option
+query II
+SELECT value, input_type FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe';
+----
+NULL	INTEGER
+
+statement ok
+SET duckir_vss_enable_cluster_paging_counters = true;
+
+statement ok
+SET duckir_vss_cluster_sketch_check_mode = 'never';
+
+statement ok
+ATTACH '{TEST_DIR}/n_probe_null.db' AS np_db (ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE TABLE np_db.t_ivf AS SELECT i AS id, [sin(i)::FLOAT, cos(i)::FLOAT, (i % 17)::FLOAT, (i % 31)::FLOAT]::FLOAT[4] AS emb FROM range(2048) t(i);
+
+statement ok
+CREATE INDEX idx_ivf ON np_db.t_ivf USING DUCKIR_VSS (emb) WITH (n_probe = 3, seed = 42);
+
+# Default (NULL) uses index WITH (n_probe = 3)
+statement ok
+SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
+
+query I
+SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf';
+----
+3
+
+# Setting override (1) overrides index n_probe
+statement ok
+SET duckir_vss_n_probe = 1;
+
+statement ok
+SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
+
+query I
+SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf';
+----
+4
+
+# SET duckir_vss_n_probe = NULL clears the override and defers back to index WITH (n_probe = 3)
+statement ok
+SET duckir_vss_n_probe = NULL;
+
+statement ok
+SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
+
+query I
+SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf';
+----
+7
+
+# RESET duckir_vss_n_probe also restores NULL and defers back to index WITH (n_probe = 3)
+statement ok
+SET duckir_vss_n_probe = 2;
+
+statement ok
+RESET duckir_vss_n_probe;
+
+query I
+SELECT value FROM duckdb_settings() WHERE name = 'duckir_vss_n_probe';
+----
+NULL
+
+statement ok
+SELECT id FROM np_db.t_ivf ORDER BY array_distance(emb, [0.1, 0.2, 0.3, 0.4]::FLOAT[4]) LIMIT 5;
+
+query I
+SELECT cluster_acquires FROM duckir_vss_index_info() WHERE index_name = 'idx_ivf';
+----
+10
+
+statement ok
+DETACH np_db;
+
+statement ok
+RESET duckir_vss_enable_cluster_paging_counters;
+
+statement ok
+RESET duckir_vss_cluster_sketch_check_mode;
+
+# ============================================
+# Range and finiteness validation
+# ============================================
+
+statement error
+SET duckir_vss_n_probe = -1;
+----
+Invalid Input Error: duckir_vss_n_probe must be between 0 and 2147483647 (inclusive) or NULL, not -1
+
+statement ok
+SET duckir_vss_n_probe = 0;
+
+statement ok
+RESET duckir_vss_n_probe;
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = -0.5;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows_per_cluster must be a finite number >= 0, not -0.5
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = 'nan'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows_per_cluster must be a finite number >= 0, not nan
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = 'inf'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows_per_cluster must be a finite number >= 0, not inf
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = '-inf'::DOUBLE;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows_per_cluster must be a finite number >= 0, not -inf
+
+statement ok
+SET duckir_vss_join_flat_search_max_passing_rows_per_cluster = 0;
+
+statement ok
+RESET duckir_vss_join_flat_search_max_passing_rows_per_cluster;
+
+statement error
+SET duckir_vss_join_flat_search_max_passing_rows = -1;
+----
+Invalid Input Error: duckir_vss_join_flat_search_max_passing_rows must be an integer >= 0, not -1
+
+statement error
+SET duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query = -1;
+----
+Invalid Input Error: duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query must be an integer >= 0, not -1
+
+statement error
+SET duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index = -1;
+----
+Invalid Input Error: duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index must be an integer >= 0, not -1
+
+# ============================================
+# Setting: duckir_vss_max_cluster_size
+# ============================================
+
+statement ok
+CREATE TABLE t1 (id INTEGER, emb FLOAT[4]);
+
+statement error
+SET duckir_vss_max_cluster_size = -1;
+----
+Invalid Input Error: duckir_vss_max_cluster_size must be an integer between 32 and 2048 (inclusive), not -1
+
+statement error
+SET duckir_vss_max_cluster_size = 31;
+----
+Invalid Input Error: duckir_vss_max_cluster_size must be an integer between 32 and 2048 (inclusive), not 31
+
+statement error
+SET duckir_vss_max_cluster_size = 2049;
+----
+Invalid Input Error: duckir_vss_max_cluster_size must be an integer between 32 and 2048 (inclusive), not 2049
+
+foreach valid_max_cluster_size 32 2048
+
+statement ok
+SET duckir_vss_max_cluster_size = {valid_max_cluster_size};
+
+statement ok
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb);
+
+statement ok
+DROP INDEX IF EXISTS idx;
+
+endloop
+
+statement ok
+RESET duckir_vss_max_cluster_size;

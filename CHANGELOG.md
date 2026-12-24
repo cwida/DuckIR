@@ -25,7 +25,14 @@ Types of changes:
 - Improved clarity of the incompatible index storage version error [(#117)](https://github.com/cwida/DuckIR/pull/117).
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
 - Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
-- Improved function documentation and made it accessible via `FROM duckdb_functions()` [(#119)](https://github.com/cwida/DuckIR/pull/119).
+- Improved function documentation and made it accessible via `FROM
+  duckdb_functions()` [(#119)](https://github.com/cwida/DuckIR/pull/119).
+- [BREAKING CHANGE] Renamed DuckIR settings and hid internal-only settings (see available settings with: `SELECT name,
+  value, description FROM duckdb_settings() WHERE name LIKE 'duckir_%';`).
+  [(#124)](https://github.com/cwida/DuckIR/pull/124).
+- [BREAKING CHANGE] Renamed (`WITH ...`) index option `cluster_sketches` to `enable_cluster_sketches` [(#124)](https://github.com/cwida/DuckIR/pull/124).
+- Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
+  setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

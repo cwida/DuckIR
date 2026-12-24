@@ -115,6 +115,18 @@ On Linux, pass the binary instead: `make tidy-check TIDY_BINARY=clang-tidy-18`.
 
 `make clean` removes all builds.
 
+## Hidden Settings
+
+Internal DuckIR settings used for experimentation, benchmarking, and debugging
+are hidden. They are registered in `vss_settings.cpp` (see that file for more
+details). To print all DuckIR settings, including hidden ones, run:
+
+```sql
+SELECT name, value, description
+FROM duckdb_settings(include_all := true)
+WHERE name LIKE 'duckir_%';
+```
+
 ## FAQ
 
 - **I pulled the latest commits, and now the build fails.** Were any of the

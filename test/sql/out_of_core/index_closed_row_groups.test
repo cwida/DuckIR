@@ -15,7 +15,7 @@ statement ok
 SET checkpoint_threshold = '10GB';
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 # Variables
 test-env DIMS 128

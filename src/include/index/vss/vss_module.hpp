@@ -10,6 +10,7 @@ public:
 	static void Register(ExtensionLoader &loader) {
 		auto &db = loader.GetDatabaseInstance();
 
+		RegisterSettings(db);
 		RegisterIndex(db);
 
 		RegisterScanOptimizer(db);
@@ -20,6 +21,7 @@ public:
 	}
 
 private:
+	static void RegisterSettings(DatabaseInstance &db);
 	static void RegisterIndex(DatabaseInstance &ldb);
 
 	static void RegisterScanOptimizer(DatabaseInstance &db);
