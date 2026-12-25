@@ -84,6 +84,11 @@ SELECT count(*) FROM q WHERE list_min(qv.codes) != 0 OR list_max(qv.codes) != 25
 0
 
 query I
+SELECT count(*) FROM q WHERE qv.code_sum != list_sum(qv.codes);
+----
+0
+
+query I
 SELECT count(*) FROM q
 WHERE abs(qv.squared_norm - array_inner_product(qv::FLOAT[8], qv::FLOAT[8])) > 1e-5 * qv.squared_norm;
 ----
@@ -137,7 +142,7 @@ true
 query II
 SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3);
 ----
-[2.5, 2.5, 2.5]	{'base': 2.5, 'step': 1.0, 'squared_norm': 18.75, 'codes': [0, 0, 0]}
+[2.5, 2.5, 2.5]	{'base': 2.5, 'step': 1.0, 'squared_norm': 18.75, 'code_sum': 0, 'codes': [0, 0, 0]}
 
 # ============================================
 # 4. duckir_quantize: the given parameters, codes clamped to [0, 255]
@@ -146,7 +151,7 @@ SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], [2.5, 2.5, 2.5]::FLOAT[3]:
 query I
 SELECT duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1);
 ----
-{'base': 0.0, 'step': 1.0, 'squared_norm': 65039.0, 'codes': [0, 1, 2, 3, 0, 255]}
+{'base': 0.0, 'step': 1.0, 'squared_norm': 65039.0, 'code_sum': 261, 'codes': [0, 1, 2, 3, 0, 255]}
 
 query I
 SELECT typeof(duckir_quantize([0, 1]::FLOAT[2], 0, 1));

@@ -28,6 +28,7 @@ LogicalType QVec8Type::Get(const idx_t num_dimensions) {
 	children.emplace_back("base", LogicalType::FLOAT);
 	children.emplace_back("step", LogicalType::FLOAT);
 	children.emplace_back("squared_norm", LogicalType::FLOAT);
+	children.emplace_back("code_sum", LogicalType::INTEGER);
 	children.emplace_back("codes", LogicalType::ARRAY(LogicalType::UTINYINT, num_dimensions));
 	auto extension_info = make_uniq<ExtensionTypeInfo>();
 	extension_info->modifiers.emplace_back(Value::BIGINT(NumericCast<int64_t>(num_dimensions)));
@@ -62,10 +63,12 @@ QVec8VectorReader::QVec8VectorReader(Vector &vector)
 	entries[QVec8Type::BASE_INDEX].ToUnifiedFormat(base_format);
 	entries[QVec8Type::STEP_INDEX].ToUnifiedFormat(step_format);
 	entries[QVec8Type::SQUARED_NORM_INDEX].ToUnifiedFormat(squared_norm_format);
+	entries[QVec8Type::CODE_SUM_INDEX].ToUnifiedFormat(code_sum_format);
 	entries[QVec8Type::CODES_INDEX].ToUnifiedFormat(codes_format);
 	bases = UnifiedVectorFormat::GetData<float>(base_format);
 	steps = UnifiedVectorFormat::GetData<float>(step_format);
 	squared_norms = UnifiedVectorFormat::GetData<float>(squared_norm_format);
+	code_sums = UnifiedVectorFormat::GetData<int32_t>(code_sum_format);
 	codes = FlatVector::GetData<uint8_t>(ArrayVector::GetChild(entries[QVec8Type::CODES_INDEX]));
 }
 
@@ -83,10 +86,11 @@ bool QVec8VectorReader::GetRow(const idx_t input_row, QVec8Row &output) const {
 	const auto base_idx = base_format.sel->get_index(row);
 	const auto step_idx = step_format.sel->get_index(row);
 	const auto squared_norm_idx = squared_norm_format.sel->get_index(row);
+	const auto code_sum_idx = code_sum_format.sel->get_index(row);
 	const auto codes_idx = codes_format.sel->get_index(row);
 	if (!validity.RowIsValid(row) || !base_format.validity.RowIsValid(base_idx) ||
 	    !step_format.validity.RowIsValid(step_idx) || !squared_norm_format.validity.RowIsValid(squared_norm_idx) ||
-	    !codes_format.validity.RowIsValid(codes_idx)) {
+	    !code_sum_format.validity.RowIsValid(code_sum_idx) || !codes_format.validity.RowIsValid(codes_idx)) {
 		return false;
 	}
 	const auto first_code = codes_idx * num_dimensions;
@@ -100,6 +104,7 @@ bool QVec8VectorReader::GetRow(const idx_t input_row, QVec8Row &output) const {
 	output.base = bases[base_idx];
 	output.step = steps[step_idx];
 	output.squared_norm = squared_norms[squared_norm_idx];
+	output.code_sum = code_sums[code_sum_idx];
 	output.codes = codes + first_code;
 	return true;
 }
@@ -134,6 +139,15 @@ static bool CheckRow(const float *values, const ValidityMask &child_validity, co
 		}
 	}
 	return true;
+}
+
+// The sum of a row's codes. At most 255 * ArrayType::MAX_ARRAY_SIZE, so it fits an INTEGER.
+static int32_t CodeSum(const uint8_t *codes, const idx_t num_dimensions) {
+	int32_t sum = 0;
+	for (idx_t i = 0; i < num_dimensions; i++) {
+		sum += codes[i];
+	}
+	return sum;
 }
 
 // The squared norm of the values a row's codes decode to
@@ -196,6 +210,7 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 	auto bases = FlatVector::GetDataMutable<float>(entries[QVec8Type::BASE_INDEX]);
 	auto steps = FlatVector::GetDataMutable<float>(entries[QVec8Type::STEP_INDEX]);
 	auto squared_norms = FlatVector::GetDataMutable<float>(entries[QVec8Type::SQUARED_NORM_INDEX]);
+	auto code_sums = FlatVector::GetDataMutable<int32_t>(entries[QVec8Type::CODE_SUM_INDEX]);
 	auto codes = FlatVector::GetDataMutable<uint8_t>(ArrayVector::GetChildMutable(entries[QVec8Type::CODES_INDEX]));
 
 	// Every row gets its own parameters, as in PDX's LVQ8: base the minimum, step the range / 255
@@ -227,6 +242,7 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 		bases[i] = params.quantization_base;
 		steps[i] = params.quantization_step;
 		squared_norms[i] = params.dequantized_squared_norm;
+		code_sums[i] = CodeSum(codes + i * num_dimensions, num_dimensions);
 	}
 	return all_ok;
 }
@@ -320,6 +336,7 @@ static void QuantizeFunction(DataChunk &args, ExpressionState &state, Vector &re
 	auto bases = FlatVector::GetDataMutable<float>(entries[QVec8Type::BASE_INDEX]);
 	auto steps = FlatVector::GetDataMutable<float>(entries[QVec8Type::STEP_INDEX]);
 	auto squared_norms = FlatVector::GetDataMutable<float>(entries[QVec8Type::SQUARED_NORM_INDEX]);
+	auto code_sums = FlatVector::GetDataMutable<int32_t>(entries[QVec8Type::CODE_SUM_INDEX]);
 	auto codes = FlatVector::GetDataMutable<uint8_t>(ArrayVector::GetChildMutable(entries[QVec8Type::CODES_INDEX]));
 
 	for (idx_t i = 0; i < count; i++) {
@@ -349,6 +366,7 @@ static void QuantizeFunction(DataChunk &args, ExpressionState &state, Vector &re
 		bases[i] = base;
 		steps[i] = step;
 		squared_norms[i] = DequantizedSquaredNorm(base, step, row_codes, num_dimensions);
+		code_sums[i] = CodeSum(row_codes, num_dimensions);
 	}
 }
 
@@ -364,7 +382,7 @@ static void QuantizeResolveTypes(ResolveScalarFunctionTypesInput &input) {
 }
 
 //------------------------------------------------------------------------------
-// struct_extract(QVEC8(N), 'base' | 'step' | 'squared_norm' | 'codes'), so that qv.base works
+// struct_extract(QVEC8(N), 'base' | 'step' | 'squared_norm' | 'code_sum' | 'codes'), so that qv.base works
 //------------------------------------------------------------------------------
 
 // DuckDB's struct_extract takes a STRUCT, and a QVEC8 (an aliased STRUCT) does not cast to one implicitly
@@ -387,8 +405,8 @@ static idx_t ResolveQVec8Field(const LogicalType &type, const string &name) {
 			return i;
 		}
 	}
-	throw BinderException("%s has no field \"%s\": its fields are base, step, squared_norm and codes", type.ToString(),
-	                      name);
+	throw BinderException("%s has no field \"%s\": its fields are base, step, squared_norm, code_sum and codes",
+	                      type.ToString(), name);
 }
 
 static void QVec8ExtractResolveTypes(ResolveScalarFunctionTypesInput &input) {
@@ -453,7 +471,8 @@ void QVec8Type::Register(ExtensionLoader &loader) {
 	quantize_desc.parameter_types = {array_type, LogicalType::FLOAT, LogicalType::FLOAT};
 	quantize_desc.description =
 	    "Quantizes a FLOAT[d] vector to a QVEC8(d) with the given base and step: each code is round((value - base) / "
-	    "step), clamped to [0, 255], and squared_norm the squared norm of the values they decode to. A cast to "
+	    "step), clamped to [0, 255], squared_norm the squared norm of the values they decode to, and code_sum the sum "
+	    "of the codes. A cast to "
 	    "QVEC8(d) picks base and step for each row: its minimum, and its range / 255.";
 	quantize_desc.examples = {"SELECT duckir_quantize([0.0, 1.0, 2.5]::FLOAT[3], 0.0, 0.01);"};
 	quantize_desc.categories = {"array"};

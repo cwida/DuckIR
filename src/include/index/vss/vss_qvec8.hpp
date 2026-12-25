@@ -10,16 +10,18 @@
 namespace duckdb {
 
 // QVEC8(N): an embedding of N dimensions, linearly quantized to one byte per dimension, in PDX's LVQ8 encoding. Its
-// storage type is STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, codes UTINYINT[N]); dimension i holds
-// base + step * codes[i], and squared_norm is the squared norm of those values. A cast gives every row its own base and
-// step (the minimum and the range / 255 of its values), so a vector always gets the same codes. Distances take the
-// norm from squared_norm and compute only a dot product with the codes.
+// storage type is STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, code_sum INTEGER, codes UTINYINT[N]); dimension i
+// holds base + step * codes[i], squared_norm is the squared norm of those values, and code_sum the sum of the codes. A
+// cast gives every row its own base and step (the minimum and the range / 255 of its values), so a vector always gets
+// the same codes. Distances take the norms from squared_norm and compute only a dot product with the codes; code_sum
+// makes the dot product of two QVEC8 vectors an integer dot product of their codes.
 struct QVec8Type {
 	static constexpr const char *NAME = "QVEC8";
 	static constexpr idx_t BASE_INDEX = 0;
 	static constexpr idx_t STEP_INDEX = 1;
 	static constexpr idx_t SQUARED_NORM_INDEX = 2;
-	static constexpr idx_t CODES_INDEX = 3;
+	static constexpr idx_t CODE_SUM_INDEX = 3;
+	static constexpr idx_t CODES_INDEX = 4;
 	static constexpr uint8_t MAX_CODE = 255;
 
 	static LogicalType Get(idx_t num_dimensions);
@@ -55,11 +57,13 @@ inline idx_t GetEmbeddingDimensions(const LogicalType &type) {
 	return QVec8Type::Is(type) ? QVec8Type::GetNumDimensions(type) : ArrayType::GetSize(type);
 }
 
-// One QVEC8 row: dimension i is base + step * codes[i], and squared_norm the squared norm of those values
+// One QVEC8 row: dimension i is base + step * codes[i], squared_norm the squared norm of those values, and code_sum the
+// sum of the codes
 struct QVec8Row {
 	float base;
 	float step;
 	float squared_norm;
+	int32_t code_sum;
 	const uint8_t *codes;
 };
 
@@ -82,10 +86,12 @@ private:
 	UnifiedVectorFormat base_format;
 	UnifiedVectorFormat step_format;
 	UnifiedVectorFormat squared_norm_format;
+	UnifiedVectorFormat code_sum_format;
 	UnifiedVectorFormat codes_format;
 	const float *bases;
 	const float *steps;
 	const float *squared_norms;
+	const int32_t *code_sums;
 	const uint8_t *codes;
 	const ValidityMask &code_validity;
 };

@@ -173,8 +173,9 @@ Available index options:
 
 A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
 brute-force scans and index builds read ~4x less. It is PDX's LVQ8 encoding, stored as a
-`STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, codes UTINYINT[N])`: dimension `i` is `base + step * codes[i]`, and
-`squared_norm` is the squared norm of those values. The three FLOATs add 12 bytes per row (1.6% at 768 dimensions).
+`STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, code_sum INTEGER, codes UTINYINT[N])`: dimension `i` is
+`base + step * codes[i]`, `squared_norm` is the squared norm of those values and `code_sum` the sum of the codes. These
+fields add 16 bytes per row (2% at 768 dimensions).
 
 ```sql
 CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
@@ -189,9 +190,10 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 - `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
 - `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]`, BLOB or `QVEC8(N)`
   query. They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels, from the codes and `squared_norm`, without
-  dequantizing, so they match the distance on the dequantized embedding up to float rounding. A `QVEC8(N)` query, such
-  as `q::QVEC8(N)`, is quantized again to int8 for PDX's int8 kernel: about four times faster, but approximate (about
-  0.1% on average). `embedding.base`, `.step`, `.squared_norm` and `.codes` read its fields.
+  dequantizing, so they match the distance on the dequantized embeddings up to float rounding. With a `QVEC8(N)` query,
+  such as `q::QVEC8(N)`, the dot product is an integer dot product of the two rows' codes, about four times faster
+  than with a `FLOAT[N]` query, at the cost of quantizing the query. `embedding.base`, `.step`, `.squared_norm`,
+  `.code_sum` and `.codes` read its fields.
 - An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
 
 ### Vector Search

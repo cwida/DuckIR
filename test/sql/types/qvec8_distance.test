@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_distance.test
-# description: Distance functions on QVEC8(N), with FLOAT[N], BLOB and QVEC8(N) queries, against the functions on the dequantized FLOAT[N], at dimensions that do and do not fill whole SIMD blocks. They compute ‖q‖² + ‖x‖² - 2·q·x from the stored squared norm, so they match up to float cancellation; a QVEC8 query is quantized again to int8, so it matches approximately.
+# description: Distance functions on QVEC8(N), with FLOAT[N], BLOB and QVEC8(N) queries, against the functions on the dequantized FLOAT[N], at dimensions that do and do not fill whole SIMD blocks. They compute ‖q‖² + ‖x‖² - 2·q·x from the stored squared norm, so they match up to float cancellation, also with a QVEC8 query, whose dot product is an integer dot product of the codes.
 # group: [types]
 
 require duckir
@@ -50,30 +50,39 @@ WHERE NOT (abs(array_cosine_distance(qv, v) - expected) <= 1e-5
 ----
 0
 
-# QVEC8 queries, quantized again to int8: approximate
+# QVEC8 queries
 query I
 SELECT count(*) FROM (SELECT qv, qv::FLOAT[{dims}] AS x, getvariable('query_dequantized') AS v,
         array_distance(qv::FLOAT[{dims}], getvariable('query_dequantized')) AS expected,
         array_cosine_distance(qv::FLOAT[{dims}], getvariable('query_dequantized')) AS expected_cosine FROM q)
-WHERE NOT (l2_close(array_distance(qv, getvariable('query_qvec8')), expected, x, v, 0.01)
-    AND l2_close(array_distance(getvariable('query_qvec8'), qv), expected, x, v, 0.01)
-    AND abs(array_cosine_distance(qv, getvariable('query_qvec8')) - expected_cosine) <= 0.01
-    AND abs((getvariable('query_qvec8') <=> qv) - expected_cosine) <= 0.01);
+WHERE NOT (l2_close(array_distance(qv, getvariable('query_qvec8')), expected, x, v, 1e-5)
+    AND l2_close(array_distance(getvariable('query_qvec8'), qv), expected, x, v, 1e-5)
+    AND abs(array_cosine_distance(qv, getvariable('query_qvec8')) - expected_cosine) <= 1e-5
+    AND abs((getvariable('query_qvec8') <=> qv) - expected_cosine) <= 1e-5);
 ----
 0
 
-# ... and close on average
+# A brute-force top-k with a QVEC8 query ranks as on the dequantized vectors
 query I
-SELECT avg(abs(array_distance(qv, getvariable('query_qvec8')) - array_distance(qv::FLOAT[{dims}], getvariable('query_dequantized'))) / array_distance(qv::FLOAT[{dims}], getvariable('query_dequantized'))) < 0.01 FROM q;
+SELECT count(*) FROM (
+    (SELECT id FROM q ORDER BY array_distance(qv, getvariable('query_qvec8')), id LIMIT 20)
+    EXCEPT
+    (SELECT id FROM q ORDER BY array_distance(qv::FLOAT[{dims}], getvariable('query_dequantized')), id LIMIT 20));
 ----
-true
+0
+
+# A row is (almost) at distance 0 from itself: only float cancellation remains
+query I
+SELECT count(*) FROM q WHERE array_distance(qv, qv) > 1e-3 * sqrt(qv.squared_norm);
+----
+0
 
 # Two QVEC8 columns, neither constant
 query I
 SELECT count(*) FROM (SELECT a.qv AS qa, b.qv AS qb, a.qv::FLOAT[{dims}] AS xa, b.qv::FLOAT[{dims}] AS xb,
         array_distance(a.qv::FLOAT[{dims}], b.qv::FLOAT[{dims}]) AS expected
     FROM q a JOIN q b ON b.id = (a.id * 7 + 1) % 5000)
-WHERE NOT l2_close(array_distance(qa, qb), expected, xa, xb, 0.01);
+WHERE NOT l2_close(array_distance(qa, qb), expected, xa, xb, 1e-5);
 ----
 0
 
