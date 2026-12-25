@@ -172,8 +172,9 @@ Available index options:
 ### Quantized Embedding Columns
 
 A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
-brute-force scans and index builds read ~4x less. It is a `STRUCT(base FLOAT, step FLOAT, codes UTINYINT[N])`: dimension
-`i` is `base + step * codes[i]`.
+brute-force scans and index builds read ~4x less. It is PDX's LVQ8 encoding, stored as a
+`STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, codes UTINYINT[N])`: dimension `i` is `base + step * codes[i]`, and
+`squared_norm` is the squared norm of those values. The three FLOATs add 12 bytes per row (1.6% at 768 dimensions).
 
 ```sql
 CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
@@ -182,13 +183,15 @@ CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (embedding);
 SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 ```
 
-- Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. The
-  cast picks one `base` and `step` per chunk of rows, and keeps the previous chunk's while their step is at most 10%
-  coarser than the chunk's own. Every value is within `step / 2` of the original, and `base` and `step` compress to
-  almost nothing. The same `FLOAT[N]` can get different codes in different chunks.
+- Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each
+  row gets its own `base` (its minimum) and `step` (its range / 255), so every value is within `step / 2` of the
+  original, and a vector always gets the same codes.
 - `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
-- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]` or BLOB query, and
-  compute on the dequantized embedding. `embedding.base`, `.step` and `.codes` read its fields.
+- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]`, BLOB or `QVEC8(N)`
+  query. They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels, from the codes and `squared_norm`, without
+  dequantizing, so they match the distance on the dequantized embedding up to float rounding. A `QVEC8(N)` query, such
+  as `q::QVEC8(N)`, is quantized again to int8 for PDX's int8 kernel: about four times faster, but approximate (about
+  0.1% on average). `embedding.base`, `.step`, `.squared_norm` and `.codes` read its fields.
 - An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
 
 ### Vector Search

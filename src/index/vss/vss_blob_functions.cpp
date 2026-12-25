@@ -11,10 +11,12 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "pdx/quantizers/lvq.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace duckdb {
 
@@ -361,54 +363,188 @@ static void QVec8DistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
 	bound_function.GetArguments()[1 - QVEC8_POSITION] = LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions);
 }
 
-// Execute: (QVEC8(N), FLOAT[N] or BLOB) and its mirror -> FLOAT, on the dequantized row
-template <class OP, idx_t QVEC8_POSITION, bool OTHER_IS_BLOB>
+// The QVEC8 x QVEC8 overload: both arguments are QVEC8(N) with the same N
+static void QVec8PairDistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	const auto name = bound_function.GetName().GetIdentifierName();
+	auto &lhs_type = input.GetArgumentType(0);
+	auto &rhs_type = input.GetArgumentType(1);
+	if (!QVec8Type::Is(lhs_type) || !QVec8Type::Is(rhs_type)) {
+		// Being (ANY, ANY), this overload is the last resort for every call no other overload takes
+		throw BinderException("No function matches the given name and argument types '%s(%s, %s)'", name,
+		                      lhs_type.ToString(), rhs_type.ToString());
+	}
+	if (QVec8Type::GetNumDimensions(lhs_type) != QVec8Type::GetNumDimensions(rhs_type)) {
+		throw BinderException("%s: %s and %s have different dimensions", name, lhs_type.ToString(),
+		                      rhs_type.ToString());
+	}
+	bound_function.GetArguments()[0] = lhs_type;
+	bound_function.GetArguments()[1] = rhs_type;
+}
+
+// Distances between a QVEC8 row x (x_i = b + s·c_i, with ‖x‖² stored) and a query q, with PDX's LVQ8 kernels: the row
+// is never dequantized. ‖q - x‖² = ‖q‖² + ‖x‖² - 2·q·x and q·x = b·Σq + s·Σ q_i·c_i, so only Σ q_i·c_i runs over the
+// dimensions. A float query takes PDX's float × u8 dot; a QVEC8 query is quantized again to int8 by PDX, and takes its
+// int8 × u8 dot, about four times faster, but approximate.
+template <class OP>
+struct QVec8DistanceKernel {
+	using COMPUTER = PDX::DistanceComputer<PDX::DistanceMetric::L2SQ, PDX::F32>;
+	static constexpr bool COSINE = std::is_same<OP, BlobCosineDistanceOp>::value;
+
+	// A query: its values (dequantized for a QVEC8 query), Σq and ‖q‖², and for a QVEC8 query its int8 form
+	struct Query {
+		const float *values = nullptr;
+		float sum = 0;
+		float squared_norm = 0;
+		unique_ptr<PDX::LVQInt8Query> int8_query;
+
+		void Prepare(const float *query, const idx_t n) {
+			values = query;
+			sum = squared_norm = 0;
+			for (idx_t i = 0; i < n; i++) {
+				sum += query[i];
+				squared_norm += query[i] * query[i];
+			}
+		}
+
+		void PrepareInt8(const float *dequantized_query, const idx_t n) {
+			int8_query = make_uniq<PDX::LVQInt8Query>(dequantized_query, NumericCast<uint32_t>(n));
+			values = dequantized_query;
+			sum = int8_query->GetSum();
+			squared_norm = int8_query->GetSquaredNorm();
+		}
+	};
+
+	// Scratch space for one chunk: a dequantized row, and the codes of a row padded for the int8 kernel
+	struct Buffers {
+		explicit Buffers(const idx_t n)
+		    : row(make_unsafe_uniq_array<float>(n)),
+		      padded_codes(
+		          make_unsafe_uniq_array<uint8_t>(AlignValue<idx_t, PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES>(n))) {
+			memset(padded_codes.get(), 0, AlignValue<idx_t, PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES>(n));
+		}
+		unsafe_unique_array<float> row;
+		unsafe_unique_array<uint8_t> padded_codes;
+	};
+
+	static float Distance(const QVec8Row &x, const Query &q, const idx_t n, Buffers &buffers) {
+		float dot;
+		if (q.int8_query) {
+			// The int8 kernel reads whole 64-byte chunks of codes
+			const uint8_t *codes = x.codes;
+			if (n % PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES != 0) {
+				memcpy(buffers.padded_codes.get(), x.codes, n);
+				codes = buffers.padded_codes.get();
+			}
+			const auto int8_dot = COMPUTER::HorizontalDotInt8WithU8(
+			    q.int8_query->GetCodesPtr(), codes, q.int8_query->GetPaddedCodesSize(), q.int8_query->GetCodesSum());
+			dot = x.base * q.sum + x.step * q.int8_query->GetScale() * static_cast<float>(int8_dot);
+		} else {
+			dot = x.base * q.sum + x.step * COMPUTER::HorizontalDotWithU8(q.values, x.codes, n);
+		}
+		if (!COSINE) {
+			return std::sqrt(std::max(0.0f, q.squared_norm + x.squared_norm - 2 * dot));
+		}
+		const auto norm_product = x.squared_norm * q.squared_norm;
+		if (!std::isfinite(dot) || !std::isfinite(norm_product) || norm_product < std::numeric_limits<float>::min()) {
+			// Overflow, underflow, zero vectors or NaN: the float function on the dequantized row
+			DequantizeCodes(x.base, x.step, x.codes, n, buffers.row.get());
+			return OP::template Operation<float>(buffers.row.get(), q.values, n);
+		}
+		const auto similarity = dot / std::sqrt(norm_product);
+		return 1.0f - std::max(-1.0f, std::min(similarity, 1.0f));
+	}
+};
+
+enum class QVec8QueryKind : uint8_t { ARRAY, BLOB, QVEC8 };
+
+// Execute: (QVEC8(N), FLOAT[N] | BLOB | QVEC8(N)) and its mirror -> FLOAT, a vector at a time. The query is prepared
+// once per distinct query row (once per chunk for a constant query), the rows are read as codes.
+template <class OP, idx_t QVEC8_POSITION, QVec8QueryKind QUERY_KIND>
 static void QVec8DistanceExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	using KERNEL = QVec8DistanceKernel<OP>;
 	const auto count = args.size();
-	auto &other_vec = args.data[1 - QVEC8_POSITION];
-	const QVec8VectorReader reader(args.data[QVEC8_POSITION]);
+	// With two QVEC8 arguments, a constant one is the query, so it is quantized to int8 once (the distances are
+	// symmetric)
+	idx_t rows_position = QVEC8_POSITION;
+	if (QUERY_KIND == QVec8QueryKind::QVEC8 && args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR &&
+	    args.data[1].GetVectorType() != VectorType::CONSTANT_VECTOR) {
+		rows_position = 1;
+	}
+	auto &query_vec = args.data[1 - rows_position];
+	const QVec8VectorReader reader(args.data[rows_position]);
 	const auto num_dimensions = reader.num_dimensions;
 
-	UnifiedVectorFormat other_format;
-	other_vec.ToUnifiedFormat(other_format);
-	const float *other_array_data = nullptr;
-	if (!OTHER_IS_BLOB) {
-		other_array_data = FlatVector::GetData<float>(ArrayVector::GetChild(other_vec));
-	}
-	const string_t *other_blob_data = nullptr;
-	if (OTHER_IS_BLOB) {
-		other_blob_data = UnifiedVectorFormat::GetData<string_t>(other_format);
+	// QVEC8 queries: read through their own reader; others: through their unified format
+	unique_ptr<QVec8VectorReader> query_reader;
+	UnifiedVectorFormat query_format;
+	const float *query_array_data = nullptr;
+	const string_t *query_blob_data = nullptr;
+	if (QUERY_KIND == QVec8QueryKind::QVEC8) {
+		query_reader = make_uniq<QVec8VectorReader>(query_vec);
+	} else {
+		query_vec.ToUnifiedFormat(query_format);
+		if (QUERY_KIND == QVec8QueryKind::ARRAY) {
+			query_array_data = FlatVector::GetData<float>(ArrayVector::GetChild(query_vec));
+		} else {
+			query_blob_data = UnifiedVectorFormat::GetData<string_t>(query_format);
+		}
 	}
 
 	auto res_data = FlatVector::GetDataMutable<float>(result);
-	auto row = make_unsafe_uniq_array<float>(num_dimensions);
+	typename KERNEL::Buffers buffers(num_dimensions);
 	auto decoded = make_unsafe_uniq_array<float>(num_dimensions);
-	optional_idx decoded_blob_idx;
+	typename KERNEL::Query query;
+	// The query row prepared last: a constant query is prepared once
+	bool has_prepared = false;
+	idx_t prepared_idx = 0;
+	QVec8Row prepared_row {0, 0, 0, nullptr};
 
 	for (idx_t i = 0; i < count; i++) {
-		const auto other_idx = other_format.sel->get_index(i);
-		if (!other_format.validity.RowIsValid(other_idx) || !reader.Dequantize(i, row.get())) {
+		QVec8Row row;
+		if (!reader.GetRow(i, row)) {
 			FlatVector::SetNull(result, i, true);
 			continue;
 		}
-		const float *other = nullptr;
-		if (OTHER_IS_BLOB) {
-			// A constant query vector is copied once per chunk.
-			if (!decoded_blob_idx.IsValid() || decoded_blob_idx.GetIndex() != other_idx) {
-				auto &blob = other_blob_data[other_idx];
+		if (QUERY_KIND == QVec8QueryKind::QVEC8) {
+			QVec8Row query_row;
+			if (!query_reader->GetRow(i, query_row)) {
+				FlatVector::SetNull(result, i, true);
+				continue;
+			}
+			if (!has_prepared || query_row.codes != prepared_row.codes || query_row.base != prepared_row.base ||
+			    query_row.step != prepared_row.step) {
+				DequantizeCodes(query_row.base, query_row.step, query_row.codes, num_dimensions, decoded.get());
+				query.PrepareInt8(decoded.get(), num_dimensions);
+				prepared_row = query_row;
+				has_prepared = true;
+			}
+			res_data[i] = KERNEL::Distance(row, query, num_dimensions, buffers);
+			continue;
+		}
+		const auto query_idx = query_format.sel->get_index(i);
+		if (!query_format.validity.RowIsValid(query_idx)) {
+			FlatVector::SetNull(result, i, true);
+			continue;
+		}
+		if (!has_prepared || prepared_idx != query_idx) {
+			const float *query_values;
+			if (QUERY_KIND == QVec8QueryKind::BLOB) {
+				auto &blob = query_blob_data[query_idx];
 				if (blob.GetSize() != num_dimensions * sizeof(float)) {
 					throw InvalidInputException("BLOB of %llu bytes does not hold the %llu float32 values of the array",
 					                            blob.GetSize(), num_dimensions);
 				}
 				DecodeBlobToFloatArray(const_data_ptr_cast(blob.GetData()), blob.GetSize(), decoded.get());
-				decoded_blob_idx = other_idx;
+				query_values = decoded.get();
+			} else {
+				query_values = query_array_data + query_idx * num_dimensions;
 			}
-			other = decoded.get();
-		} else {
-			other = other_array_data + other_idx * num_dimensions;
+			query.Prepare(query_values, num_dimensions);
+			prepared_idx = query_idx;
+			has_prepared = true;
 		}
-		res_data[i] = QVEC8_POSITION == 0 ? OP::template Operation<float>(row.get(), other, num_dimensions)
-		                                  : OP::template Operation<float>(other, row.get(), num_dimensions);
+		res_data[i] = KERNEL::Distance(row, query, num_dimensions, buffers);
 	}
 
 	if (count == 1) {
@@ -431,9 +567,12 @@ static void RegisterQVec8DistanceOverloads(ExtensionLoader &loader, const char *
 		function.GetSignature().GetParameter(1).SetName(second_name);
 		FunctionDescription description;
 		description.parameter_types = std::move(parameter_types);
-		description.description = "Calculates the " + distance_name +
-		                          " between a QVEC8(d) vector, dequantized to float32, and a FLOAT[d] vector or a "
-		                          "d-dimensional vector encoded as a little-endian float32 BLOB.";
+		description.description =
+		    "Calculates the " + distance_name +
+		    " between a QVEC8(d) vector and a FLOAT[d] vector, a d-dimensional vector encoded as a little-endian "
+		    "float32 BLOB, or another QVEC8(d) vector, from the codes and the stored squared norm, without "
+		    "dequantizing. A QVEC8(d) query is quantized again to int8, which is about four times faster but "
+		    "approximate.";
 		description.examples = {example};
 		description.categories = {"array"};
 		loader.AddFunctionOverload(std::move(function));
@@ -443,30 +582,39 @@ static void RegisterQVec8DistanceOverloads(ExtensionLoader &loader, const char *
 	                             "(quantized_embedding, [0.25, 0.79, -0.50]::FLOAT[3]) LIMIT 10;";
 	const string example_blob = "SELECT id FROM t ORDER BY " + string(func_name) +
 	                            "(quantized_embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) LIMIT 10;";
+	const string example_qvec8 = "SELECT id FROM t ORDER BY " + string(func_name) +
+	                             "(quantized_embedding, [0.25, 0.79, -0.50]::FLOAT[3]::QVEC8(3)) LIMIT 10;";
 
 	ScalarFunction qvec8_array(func_name, {qvec8_first, array_type}, LogicalType::FLOAT,
-	                           QVec8DistanceExecute<OP, 0, false>);
+	                           QVec8DistanceExecute<OP, 0, QVec8QueryKind::ARRAY>);
 	qvec8_array.SetResolveTypesCallback(QVec8DistanceResolveTypes<0, false>);
 	add_overload(std::move(qvec8_array), {qvec8_first, array_type}, "quantized_vector", "vector", example_array);
 
 	ScalarFunction array_qvec8(func_name, {array_type, qvec8_second}, LogicalType::FLOAT,
-	                           QVec8DistanceExecute<OP, 1, false>);
+	                           QVec8DistanceExecute<OP, 1, QVec8QueryKind::ARRAY>);
 	array_qvec8.SetResolveTypesCallback(QVec8DistanceResolveTypes<1, false>);
 	add_overload(std::move(array_qvec8), {array_type, qvec8_second}, "vector", "quantized_vector", example_array);
 
 	ScalarFunction qvec8_blob(func_name, {qvec8_first, LogicalType::BLOB}, LogicalType::FLOAT,
-	                          QVec8DistanceExecute<OP, 0, true>);
+	                          QVec8DistanceExecute<OP, 0, QVec8QueryKind::BLOB>);
 	qvec8_blob.SetResolveTypesCallback(QVec8DistanceResolveTypes<0, true>);
 	qvec8_blob.SetFallible();
 	add_overload(std::move(qvec8_blob), {qvec8_first, LogicalType::BLOB}, "quantized_vector", "encoded_vector",
 	             example_blob);
 
 	ScalarFunction blob_qvec8(func_name, {LogicalType::BLOB, qvec8_second}, LogicalType::FLOAT,
-	                          QVec8DistanceExecute<OP, 1, true>);
+	                          QVec8DistanceExecute<OP, 1, QVec8QueryKind::BLOB>);
 	blob_qvec8.SetResolveTypesCallback(QVec8DistanceResolveTypes<1, true>);
 	blob_qvec8.SetFallible();
 	add_overload(std::move(blob_qvec8), {LogicalType::BLOB, qvec8_second}, "encoded_vector", "quantized_vector",
 	             example_blob);
+
+	// Both QVEC8: the second one is the query, quantized again to int8 for PDX's int8 × u8 dot product
+	ScalarFunction qvec8_qvec8(func_name, {qvec8_first, qvec8_second}, LogicalType::FLOAT,
+	                           QVec8DistanceExecute<OP, 0, QVec8QueryKind::QVEC8>);
+	qvec8_qvec8.SetResolveTypesCallback(QVec8PairDistanceResolveTypes);
+	add_overload(std::move(qvec8_qvec8), {qvec8_first, qvec8_second}, "quantized_vector", "quantized_query",
+	             example_qvec8);
 }
 
 //------------------------------------------------------------------------------

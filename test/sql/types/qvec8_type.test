@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_type.test
-# description: The QVEC8(N) type: its casts from and to FLOAT[N], duckir_quantize, and its storage
+# description: The QVEC8(N) type (PDX's LVQ8 encoding): its casts from and to FLOAT[N], duckir_quantize, and its storage
 # group: [types]
 
 require duckir
@@ -47,7 +47,8 @@ SELECT [1, 2, 3]::QVEC8(4);
 Cannot cast list with length 3 to array with length 4
 
 # ============================================
-# 2. Round trip: each value within step / 2, and the step close to the best one for the values
+# 2. Round trip: each row has its own base (its minimum) and step (its range / 255), each value is within step / 2,
+#    and squared_norm is the squared norm of the decoded values
 # ============================================
 
 statement ok
@@ -70,22 +71,32 @@ WHERE list_max([abs(f.emb[d] - (q.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > q.q
 ----
 0
 
-# All 1000 rows fit one chunk: one set of parameters, with a step at most 10% above the best one
 query I
-SELECT count(DISTINCT (qv.base, qv.step)) FROM q;
+SELECT count(*) FROM f JOIN q USING (id)
+WHERE q.qv.base != list_min(f.emb) OR abs(q.qv.step - (list_max(f.emb) - list_min(f.emb)) / 255) > 1e-6;
 ----
-1
+0
+
+# Every row uses the whole byte
+query I
+SELECT count(*) FROM q WHERE list_min(qv.codes) != 0 OR list_max(qv.codes) != 255;
+----
+0
 
 query I
-SELECT (SELECT any_value(qv.step) FROM q) <= (max(list_max(emb)) - min(list_min(emb))) / 255 * 1.1 FROM f;
+SELECT count(*) FROM q
+WHERE abs(qv.squared_norm - array_inner_product(qv::FLOAT[8], qv::FLOAT[8])) > 1e-5 * qv.squared_norm;
 ----
-true
+0
 
-# The codes use (almost) the whole byte
+# A vector gets the same codes whatever the other rows cast with it, here one with a far larger range
+statement ok
+CREATE TABLE q_outlier AS SELECT id, emb::QVEC8(8) AS qv FROM (SELECT id, emb FROM f UNION ALL SELECT -1, [1000, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]);
+
 query I
-SELECT min(list_min(qv.codes)) <= 13 AND max(list_max(qv.codes)) >= 242 FROM q;
+SELECT count(*) FROM q JOIN q_outlier USING (id) WHERE q.qv IS DISTINCT FROM q_outlier.qv;
 ----
-true
+0
 
 # To other arrays and lists, through FLOAT[N]
 query I
@@ -123,10 +134,10 @@ SELECT TRY_CAST(['inf', '1']::FLOAT[2] AS QVEC8(2)) IS NULL;
 true
 
 # A constant vector decodes to itself
-query I
-SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3];
+query II
+SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3);
 ----
-[2.5, 2.5, 2.5]
+[2.5, 2.5, 2.5]	{'base': 2.5, 'step': 1.0, 'squared_norm': 18.75, 'codes': [0, 0, 0]}
 
 # ============================================
 # 4. duckir_quantize: the given parameters, codes clamped to [0, 255]
@@ -135,7 +146,7 @@ SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3];
 query I
 SELECT duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1);
 ----
-{'base': 0.0, 'step': 1.0, 'codes': [0, 1, 2, 3, 0, 255]}
+{'base': 0.0, 'step': 1.0, 'squared_norm': 65039.0, 'codes': [0, 1, 2, 3, 0, 255]}
 
 query I
 SELECT typeof(duckir_quantize([0, 1]::FLOAT[2], 0, 1));
@@ -153,7 +164,7 @@ SELECT duckir_quantize([0, 1]::FLOAT[2], 0, -1);
 step finite and not negative
 
 # ============================================
-# 5. Columns: INSERT casts FLOAT[N] by itself, the type survives a restart, and the parameters compress
+# 5. Columns: INSERT casts FLOAT[N] by itself, and the type survives a restart
 # ============================================
 
 statement ok
@@ -170,19 +181,8 @@ their dimensions differ
 statement ok
 INSERT INTO c SELECT i, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8] FROM range(1000, 200000) t(i);
 
-query I
-SELECT count(DISTINCT (qv.base, qv.step)) < 50 FROM c;
-----
-true
-
 statement ok
 CHECKPOINT
-
-query I
-SELECT bool_and(compression IN ('RLE', 'Constant')) FROM pragma_storage_info('c')
-WHERE column_path IN ('[1, 1]', '[1, 2]');
-----
-true
 
 restart
 
