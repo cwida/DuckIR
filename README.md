@@ -187,10 +187,8 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
   coarser than the chunk's own. Every value is within `step / 2` of the original, and `base` and `step` compress to
   almost nothing. The same `FLOAT[N]` can get different codes in different chunks.
 - `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
-- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]`, BLOB or `QVEC8(N)`
-  query. They return the distance between the dequantized vectors, but compute it on the codes without dequantizing.
-  A `QVEC8(N)` query, such as `[...]::FLOAT[N]::QVEC8(N)`, makes the distance an 8-bit integer dot product, the
-  fastest form; it is the distance to the quantized query. `embedding.base`, `.step` and `.codes` read its fields.
+- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]` or BLOB query, and
+  compute on the dequantized embedding. `embedding.base`, `.step` and `.codes` read its fields.
 - An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
 
 ### Vector Search

@@ -52,30 +52,19 @@ inline idx_t GetEmbeddingDimensions(const LogicalType &type) {
 	return QVec8Type::Is(type) ? QVec8Type::GetNumDimensions(type) : ArrayType::GetSize(type);
 }
 
-// One QVEC8 row: dimension i is base + step * codes[i]
-struct QVec8Row {
-	float base;
-	float step;
-	const uint8_t *codes;
-};
-
-// Reads the rows of a QVEC8(N) vector as floats. Flattens the vector unless it is constant, but not its children (RLE
-// scans may emit their base and step as CONSTANT vectors).
+// Reads the rows of a QVEC8(N) vector as floats. Flattens the vector, but not its children (RLE scans may emit their
+// base and step as CONSTANT vectors).
 class QVec8VectorReader {
 public:
 	explicit QVec8VectorReader(Vector &vector);
 
 	//! Writes row `row`'s N floats to `output`. False if the row, its base, step or codes, or one of its codes is NULL.
 	bool Dequantize(idx_t row, float *output) const;
-	//! Points `output` at row `row`'s base, step and codes. False if the row, its base, step or codes, or one of its
-	//! codes is NULL.
-	bool GetRow(idx_t row, QVec8Row &output) const;
 
 	const idx_t num_dimensions;
 
 private:
 	const ValidityMask &validity;
-	const bool is_constant;
 	UnifiedVectorFormat base_format;
 	UnifiedVectorFormat step_format;
 	UnifiedVectorFormat codes_format;
