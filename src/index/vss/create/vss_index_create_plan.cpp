@@ -9,72 +9,15 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 
 #include "index/vss/vss_index.hpp"
+#include "index/vss/vss_index_options.hpp"
 #include "index/vss/create/vss_index_create.hpp"
 #include "index/vss/vss_qvec8.hpp"
-
-#include <algorithm>
 
 namespace duckdb {
 
 PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 	auto &create_index = input.op;
 	auto &planner = input.planner;
-
-	// Verify the index creation options.
-	// Example: `CREATE INDEX ON t USING DUCKIR_VSS(vec) WITH (n_probe = 10, seed = 42)`.
-	for (auto &option : create_index.info->options) {
-		auto &k = option.first;
-		auto &v = option.second;
-		if (StringUtil::CIEquals(k, "metric")) {
-			if (v.type() != LogicalType::VARCHAR) {
-				throw BinderException("DuckIR VSS index 'metric' must be a string");
-			}
-			auto metric = v.GetValue<string>();
-			if (VSSIndex::DISTANCE_METRIC_MAP.find(metric) == VSSIndex::DISTANCE_METRIC_MAP.end()) {
-				vector<string> allowed_metrics;
-				for (auto &entry : VSSIndex::DISTANCE_METRIC_MAP) {
-					allowed_metrics.push_back(StringUtil::Format("'%s'", entry.first));
-				}
-				std::sort(allowed_metrics.begin(), allowed_metrics.end());
-				throw BinderException("DuckIR VSS index 'metric' must be one of: %s",
-				                      StringUtil::Join(allowed_metrics, ", "));
-			}
-		} else if (StringUtil::CIEquals(k, "quantization")) {
-			if (v.type() != LogicalType::VARCHAR) {
-				throw BinderException("DuckIR VSS index 'quantization' must be a string");
-			}
-			auto quantization = v.GetValue<string>();
-			if (VSSIndex::QUANTIZATION_MAP.find(quantization) == VSSIndex::QUANTIZATION_MAP.end()) {
-				vector<string> allowed_quantizations;
-				for (auto &entry : VSSIndex::QUANTIZATION_MAP) {
-					allowed_quantizations.push_back(StringUtil::Format("'%s'", entry.first));
-				}
-				std::sort(allowed_quantizations.begin(), allowed_quantizations.end());
-				throw BinderException("DuckIR VSS index 'quantization' must be one of: %s",
-				                      StringUtil::Join(allowed_quantizations, ", "));
-			}
-		} else if (StringUtil::CIEquals(k, "n_probe")) {
-			if (v.type() != LogicalType::INTEGER) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be an integer");
-			}
-			if (v.GetValue<int32_t>() < 0) {
-				throw BinderException("DuckIR VSS index 'n_probe' must be at least 0, default is %d",
-				                      VSSWrapper::DEFAULT_N_PROBE);
-			}
-		} else if (StringUtil::CIEquals(k, "seed")) {
-			if (v.type() != LogicalType::INTEGER || v.GetValue<int32_t>() < VSSWrapper::MIN_SEED ||
-			    v.GetValue<int32_t>() > VSSWrapper::MAX_SEED) {
-				throw BinderException("DuckIR VSS index 'seed' must be between %d and %d, inclusive",
-				                      VSSWrapper::MIN_SEED, VSSWrapper::MAX_SEED);
-			}
-		} else if (StringUtil::CIEquals(k, "cluster_sketches")) {
-			if (v.type() != LogicalType::BOOLEAN) {
-				throw BinderException("DuckIR VSS index 'cluster_sketches' must be a boolean");
-			}
-		} else {
-			throw BinderException("Unknown option for DuckIR VSS index: '%s'", k);
-		}
-	}
 
 	if (create_index.expressions.size() != 1) {
 		throw BinderException("DuckIR VSS indexes can only be created over a single column of keys.");
@@ -101,13 +44,8 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 		    "DuckIR VSS index FLOAT array length (i.e., dimensions) must be less than or equal to %d, got %d",
 		    PDX::PDX_MAX_DIMS, arr_dims);
 	}
-	const auto quantization_option = create_index.info->options.find("quantization");
-	if (quantization_option != create_index.info->options.end() &&
-	    VSSIndex::QUANTIZATION_MAP.at(quantization_option->second.GetValue<string>()) == PDX::Quantization::SAQ &&
-	    arr_dims < PDX::SAQ_MIN_DIMENSIONS) {
-		throw BinderException("DuckIR VSS index quantization 'u4' needs at least %d dimensions, got %d",
-		                      PDX::SAQ_MIN_DIMENSIONS, arr_dims);
-	}
+
+	VSSIndexOptions::Validate(create_index.info->options, arr_dims);
 
 	// Projection to execute expressions on the key columns
 	vector<LogicalType> new_column_types;

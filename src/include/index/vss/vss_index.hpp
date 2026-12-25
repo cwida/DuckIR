@@ -46,7 +46,7 @@ struct VSSIndexStats {
 	int64_t n_probe;
 	int64_t seed;
 	bool is_normalized;
-	bool cluster_sketches;
+	bool enable_cluster_sketches;
 	int64_t approximate_lower_bound_memory_usage_bytes;
 	int64_t table_scan_reserved_bytes;
 	int64_t cluster_acquires;
@@ -167,16 +167,12 @@ class VSSIndex : public BoundIndex {
 public:
 	static constexpr const char *TYPE_NAME = "DUCKIR_VSS";
 
-	static const case_insensitive_map_t<PDX::DistanceMetric> DISTANCE_METRIC_MAP;
-	static const case_insensitive_map_t<PDX::Quantization> QUANTIZATION_MAP;
-	static const case_insensitive_map_t<PDX::ClusterSketchCheck> CLUSTER_SKETCH_CHECK_MAP;
-
 private:
 	// Null only when the index was not loaded from storage and paging is off.
 	unique_ptr<VSSBlockChainReader> storage_reader;
-	bool cluster_paging = true;
-	bool record_paging_counters = false;
-	bool cache_tiers = false;
+	bool enable_cluster_paging = true;
+	bool enable_cluster_paging_counters = false;
+	bool enable_cluster_cache_tiers = false;
 	// How the index's memory counts toward memory_limit (the tags of duckdb_memory()):
 	// - ALLOCATOR: every buffer PDX and SuperKMeans allocate, through this allocator on DuckDB's buffer allocator,
 	//   which counts it as it is allocated: cluster data, the pruner's dense rotation, build and maintenance scratch,
@@ -195,7 +191,7 @@ private:
 	// Calls f with the wrapper as its quantization's VSSWrapperParallel, and returns what f returns.
 	template <class F>
 	decltype(auto) DispatchWrapper(F &&f) const {
-		switch (vss_wrapper->GetQuantization()) {
+		switch (vss_wrapper->options.quantization) {
 		case PDX::F32:
 			return f(*static_cast<const VSSWrapperF32 *>(vss_wrapper.get()));
 		case PDX::U8:
@@ -208,7 +204,7 @@ private:
 	}
 	template <class F>
 	decltype(auto) DispatchWrapper(F &&f) {
-		switch (vss_wrapper->GetQuantization()) {
+		switch (vss_wrapper->options.quantization) {
 		case PDX::F32:
 			return f(*static_cast<VSSWrapperF32 *>(vss_wrapper.get()));
 		case PDX::U8:
@@ -548,37 +544,20 @@ public:
 		return max_num_clusters;
 	}
 
-	string GetQuantization() const;
-	PDX::Quantization GetQuantizationType() const {
-		return vss_wrapper->GetQuantization();
+	const VSSIndexOptions &GetOptions() const {
+		return vss_wrapper->options;
 	}
 
 	idx_t GetNumDimensions() const {
 		return vss_wrapper->GetNumDimensions();
 	}
 
-	string GetDistanceMetric() const;
-
 	bool IsNormalized() const {
 		return vss_wrapper->IsNormalized();
 	}
 
 	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
-	idx_t GetEffectiveNProbe(const ClientContext &context) const {
-		auto current_n_probe = static_cast<idx_t>(vss_wrapper->GetNProbe());
-
-		Value vss_n_probe_opt;
-		if (context.TryGetCurrentSetting("duckir_vss_n_probe", vss_n_probe_opt)) {
-			if (!vss_n_probe_opt.IsNull() && vss_n_probe_opt.type() == LogicalType::INTEGER) {
-				auto val = vss_n_probe_opt.GetValue<int32_t>();
-				if (val >= 0) {
-					current_n_probe = static_cast<idx_t>(val);
-				}
-			}
-		}
-
-		return current_n_probe;
-	}
+	idx_t GetEffectiveNProbe(const ClientContext &context) const;
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {
 		return memory_allocator;

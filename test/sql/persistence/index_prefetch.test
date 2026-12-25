@@ -37,7 +37,7 @@ statement ok
 CHECKPOINT p;
 
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 restart
 

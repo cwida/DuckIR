@@ -16,7 +16,7 @@ SET checkpoint_threshold = '10GB';
 
 # Sketch checks are lossy and depend on which clusters are cached: a paged index checks them, a fully loaded one does not.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Variables
 test-env DIMS 128
@@ -35,7 +35,7 @@ statement ok
 SET memory_limit = '32MB';
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 # Without paging, the index stays in memory: it does not fit (about 45 MB).
 statement error
@@ -44,7 +44,7 @@ CREATE INDEX t_idx ON p.t USING DUCKIR_VSS (emb) WITH (quantization = 'f32');
 Out of Memory Error
 
 statement ok
-SET duckir_vss_cluster_paging = true;
+SET duckir_vss_enable_cluster_paging = true;
 
 statement ok
 CREATE INDEX t_idx ON p.t USING DUCKIR_VSS (emb) WITH (quantization = 'f32');
@@ -69,7 +69,7 @@ statement ok
 SET memory_limit = '1GB';
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 restart
 

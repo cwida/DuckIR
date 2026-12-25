@@ -65,7 +65,7 @@ statement ok
 DROP TABLE p.t;
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 statement ok
 CREATE TABLE p.u AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 122880;

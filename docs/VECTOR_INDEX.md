@@ -20,19 +20,19 @@ PDX codebase: https://github.com/cwida/PDX
 
 **Embeddings**: We support three quantization schemes:
 
-### `f32`: No compression
+### `'f32'`: No compression
 
-`f32`, short for `float32`, means no compression. Embeddings are stored as-is in the [PDX layout](https://github.com/cwida/PDX#float32).
+`'f32'`, short for `float32`, means no compression. Embeddings are stored as-is in the [PDX layout](https://github.com/cwida/PDX#float32).
 
-### `u8`: ×4 compression
+### `'u8'`: ×4 compression
 
-`u8` stores 1 byte per dimension, resulting in a small quality loss (measured at around 1% on modern embedding datasets). `u8` uses the simplest form of scalar quantization: each local index maps its values between the minimum and maximum of its embeddings.
+`'u8'` stores 1 byte per dimension, resulting in a small quality loss (measured at around 1% on modern embedding datasets). `'u8'` uses the simplest form of scalar quantization: each local index maps its values between the minimum and maximum of its embeddings.
 
 Embeddings are stored in the [PDX layout for 8-bit values](https://github.com/cwida/PDX#8-bits).
 
-### `u4`: ×8 compression
+### `'u4'`: ×8 compression
 
-`u4` stores 4 bits per dimension. Remarkably, the quality loss is measured at 0.5-3% relative to `u8` in embedding datasets (Cohere, MXBAI, OpenAI, Jina). `u4` is an implementation of [SAQ](https://dl.acm.org/doi/pdf/10.1145/3769824).
+`'u4'` stores 4 bits per dimension. Remarkably, the quality loss is measured at 0.5-3% relative to `'u8'` in embedding datasets (Cohere, MXBAI, OpenAI, Jina). `'u4'` is an implementation of [SAQ](https://dl.acm.org/doi/pdf/10.1145/3769824).
 
 SAQ allocates more bits to more important dimensions. Vectors are PCA-rotated, and then a DP algorithm on a sample chooses how many bits to allocate to each segment.
 
@@ -72,6 +72,6 @@ In fact, our clustering is so fast that it prompted an experimental feature for 
 
 ## On-the-fly Index Creation
 
-*[EXPERIMENTAL]* Mid-range selectivities are known to be hard for vector search. To tackle this on LATERAL JOINs, we build a temporary index at query time with only the passing tuples. You can enable this feature with `SET duckir_vss_experimental_on_the_fly_indexing = 'auto';`. It is not available for `u4` indexes.
+*[EXPERIMENTAL]* Mid-range selectivities are known to be hard for vector search. To tackle this on LATERAL JOINs, we build a temporary index at query time with only the passing tuples. You can enable this feature with `SET duckir_vss_join_on_the_fly_indexing_mode = 'auto';`. It is not available for `'u4'` indexes.
 
 In the future, we would like this feature to be enabled by default, driven by a cost model.

@@ -28,7 +28,7 @@ SET duckir_vss_n_probe = 0;
 
 # Sketch checks are lossy and depend on which clusters are cached, which differs between the join and the single searches.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 CREATE TABLE t AS SELECT id, (id % 10)::INTEGER AS cat, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 32768;
@@ -522,7 +522,7 @@ SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL
 0
 
 # ============================================
-# Many passing rows (16,384) with duckir_vss_experimental_on_the_fly_indexing = 'always': the join searches indexes built over only them, one over all row groups and one per 2 row groups.
+# Many passing rows (16,384) with duckir_vss_join_on_the_fly_indexing_mode = 'always': the join searches indexes built over only them, one over all row groups and one per 2 row groups.
 # ============================================
 
 statement ok
@@ -539,12 +539,12 @@ INSERT INTO single_result SELECT {i}, id FROM t WHERE id % 2 = 0 ORDER BY array_
 endloop
 
 statement ok
-SET duckir_vss_experimental_on_the_fly_indexing = 'always';
+SET duckir_vss_join_on_the_fly_indexing_mode = 'always';
 
 foreach max_row_groups 0 2
 
 statement ok
-SET duckir_vss_on_the_fly_indexing_max_row_groups = {max_row_groups};
+SET duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index = {max_row_groups};
 
 statement ok
 CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t WHERE t.id % 2 = 0 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
@@ -564,10 +564,10 @@ endloop
 
 # 'auto' builds them when the passing rows per estimated query are few enough (16,384 / 10 against 10,000 here).
 statement ok
-SET duckir_vss_experimental_on_the_fly_indexing = 'auto';
+SET duckir_vss_join_on_the_fly_indexing_mode = 'auto';
 
 statement ok
-SET duckir_vss_on_the_fly_indexing_threshold = 10000;
+SET duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query = 10000;
 
 statement ok
 CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t WHERE t.id % 2 = 0 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
@@ -579,10 +579,10 @@ SELECT count(*) <= 4 FROM ((FROM single_result EXCEPT ALL FROM join_result) UNIO
 true
 
 statement ok
-RESET duckir_vss_experimental_on_the_fly_indexing;
+RESET duckir_vss_join_on_the_fly_indexing_mode;
 
 statement ok
-RESET duckir_vss_on_the_fly_indexing_threshold;
+RESET duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query;
 
 statement ok
-RESET duckir_vss_on_the_fly_indexing_max_row_groups;
+RESET duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index;

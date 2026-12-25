@@ -23,7 +23,7 @@ statement ok
 SET duckir_vss_n_probe = 0;
 
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 CREATE TABLE t AS SELECT id, emb::FLOAT[128] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 26000;

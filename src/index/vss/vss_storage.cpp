@@ -288,7 +288,7 @@ void VSSClusterCache::ReadFromHome(const idx_t offset, const idx_t num_bytes, ch
 
 // The thread that completes a period halves the counts: an access k periods old weighs 2^-k.
 void VSSClusterCache::RecordAccess(CachedCluster &cluster) {
-	if (!reader.cache_tiers) {
+	if (!reader.enable_cluster_cache_tiers) {
 		return;
 	}
 	cluster.access_count++;
@@ -305,7 +305,7 @@ void VSSClusterCache::RecordAccess(CachedCluster &cluster) {
 // A hot cluster goes to a managed queue DuckDB evicts after the other clusters.
 void VSSClusterCache::SetEvictionQueue(const CachedCluster &cluster, BufferHandle &new_block) const {
 	const idx_t average_access_count = total_access_count / num_clusters;
-	if (reader.cache_tiers && average_access_count > 0 &&
+	if (reader.enable_cluster_cache_tiers && average_access_count > 0 &&
 	    cluster.access_count >= HOT_ACCESS_FACTOR * average_access_count) {
 		new_block.GetBlockHandle()->GetMemory().SetEvictionQueueIndex(HOT_CLUSTER_EVICTION_QUEUE);
 	}
@@ -313,7 +313,7 @@ void VSSClusterCache::SetEvictionQueue(const CachedCluster &cluster, BufferHandl
 
 // As RecordAccess, for the sketch.
 void VSSClusterCache::RecordSketchAccess(CachedCluster &cluster) {
-	if (!reader.cache_tiers) {
+	if (!reader.enable_cluster_cache_tiers) {
 		return;
 	}
 	cluster.sketch_access_count++;
@@ -331,7 +331,7 @@ void VSSClusterCache::RecordSketchAccess(CachedCluster &cluster) {
 void VSSClusterCache::SetSketchEvictionQueue(const CachedCluster &cluster, BufferHandle &new_block) const {
 	const idx_t average_access_count = total_sketch_access_count / num_clusters;
 	idx_t queue = CLUSTER_SKETCH_EVICTION_QUEUE;
-	if (reader.cache_tiers && average_access_count > 0 &&
+	if (reader.enable_cluster_cache_tiers && average_access_count > 0 &&
 	    cluster.sketch_access_count >= HOT_ACCESS_FACTOR * average_access_count) {
 		queue = HOT_CLUSTER_SKETCH_EVICTION_QUEUE;
 	}

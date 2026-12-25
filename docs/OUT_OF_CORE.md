@@ -1,6 +1,6 @@
 # Out-of-Core
 
-DuckIR can go beyond memory, even on in-memory databases. Out-of-core capabilities are ON by default. If your data fits in memory, you can opt out: `SET duckir_vss_cluster_paging=false`. Note that you must run this command before issuing queries.
+DuckIR can go beyond memory, even on in-memory databases. Out-of-core capabilities are ON by default. If your data fits in memory, you can opt out: `SET duckir_vss_enable_cluster_paging = false;`. Note that you must run this command before creating or loading the index.
 
 At bind time, DuckIR only loads the part of the index that stays in memory (the resident data). As of today, it is mainly:
 
@@ -34,11 +34,11 @@ While we cannot leverage a "1-bit RaBitQ + candidate reranking" strategy, we can
 
 These 1-bit sketches also live out-of-core and use a tiered cache (hot vs. cold). Under memory pressure, our cache design makes DuckDB evict data in this order: cold clusters (evicted first), hot clusters, cold sketches, hot sketches (evicted last).
 
-Sketches result in 2-24× faster queries under memory pressure, while recall remains unchanged. However, note that sketches are not beneficial when a cluster's data is in memory, because PDX distance kernels are usually as fast as the 1-bit sketch check. Therefore, our default policy for checking sketches is `when_cluster_not_cached`. To turn sketch checks off, run `SET duckir_vss_cluster_sketch_check = 'never';` before issuing queries.
+Sketches result in 2-24× faster queries under memory pressure, while recall remains unchanged. However, note that sketches are not beneficial when a cluster's data is in memory, because PDX distance kernels are usually as fast as the 1-bit sketch check. Therefore, our default policy for checking sketches is `'when_cluster_not_cached'`. To turn sketch checks off, run `SET duckir_vss_cluster_sketch_check_mode = 'never';` before creating or loading the index.
 
-By default, sketches are built and maintained alongside the index, adding some overhead to index creation (+4% for `f32`, +10% for `u8`, +20% for `u4`) and memory usage. If you know your embeddings will fit in memory, you can opt out of building sketches when you create the index: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (cluster_sketches = false);`.
+By default, sketches are built and maintained alongside the index, adding some overhead to index creation (+4% for `'f32'`, +10% for `'u8'`, +20% for `'u4'`) and memory usage. If you know your embeddings will fit in memory, you can opt out of building sketches when you create the index: `CREATE INDEX ... USING DUCKIR_VSS (emb) WITH (enable_cluster_sketches = false);`.
 
-Finally, note that sketches need additional space on disk (4% with `f32`, 14% with `u8`, and 28% with `u4`).
+Finally, note that sketches need additional space on disk (4% with `'f32'`, 14% with `'u8'`, and 28% with `'u4'`).
 
 ## `CREATE INDEX`
 
@@ -62,10 +62,10 @@ We have tested DuckIR using the full MS MARCO v2.1 corpus, embedded by Cohere, a
 
 | RAM | Index | `CREATE INDEX` | Search p50 (ms) | p90 | p99 |
 |---|---|---|---|---|---|
-| 64 GiB | `u8` | 18 min | 79 | 93 | 168 |
-| 64 GiB | `u4` | 14 min | 59 | 68 | 107 |
-| 8 GiB | `u8` | 27 min | 608 | 718 | 793 |
-| 8 GiB | `u4` | 26 min | 813 | 963 | 1,099 |
+| 64 GiB | `'u8'` | 18 min | 79 | 93 | 168 |
+| 64 GiB | `'u4'` | 14 min | 59 | 68 | 107 |
+| 8 GiB | `'u8'` | 27 min | 608 | 718 | 793 |
+| 8 GiB | `'u4'` | 26 min | 813 | 963 | 1,099 |
 
 All searches are measured cold at recall@10 = 0.95.
 Note: With only 8 GiB of memory, we had to set DuckDB's `memory_limit` slightly below its default (6 GiB instead of 6.4 GiB). This is because DuckDB's allocator doesn't count towards `memory_limit` what `jemalloc` actually uses to allocate our blocks on Linux. 
