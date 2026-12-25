@@ -26,6 +26,7 @@ Types of changes:
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
 - Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
 - Improved function documentation and made it accessible via `FROM duckdb_functions()` [(#119)](https://github.com/cwida/DuckIR/pull/119).
+- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension, with casts from and to `FLOAT[N]`, `duckir_quantize`, distance functions, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

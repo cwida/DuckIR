@@ -1,6 +1,7 @@
 #include "index/vss/vss_blob_functions.hpp"
 #include "index/vss/vss_blob_codec.hpp"
 #include "index/vss/vss_module.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/types/vector.hpp"
@@ -329,6 +330,146 @@ static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier 
 }
 
 //------------------------------------------------------------------------------
+// Distance Function Overloads (QVEC8, ARRAY|BLOB)
+//------------------------------------------------------------------------------
+
+// A signature cannot name "QVEC8(N) for any N", so the QVEC8 argument is an ANY. Its cast score keeps these overloads
+// behind every other one: they bind only when no other overload does. The QVEC8-second overloads score one higher, so
+// that two BLOBs fail in a QVEC8-first overload instead of being ambiguous.
+static constexpr idx_t QVEC8_FIRST_CAST_SCORE = 1000;
+
+// The QVEC8 argument is at QVEC8_POSITION; the other one is a FLOAT[N] or, if OTHER_IS_BLOB, a BLOB query.
+template <idx_t QVEC8_POSITION, bool OTHER_IS_BLOB>
+static void QVec8DistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	const auto name = bound_function.GetName().GetIdentifierName();
+	auto &qvec8_type = input.GetArgumentType(QVEC8_POSITION);
+	auto &other_type = input.GetArgumentType(1 - QVEC8_POSITION);
+	if (!QVec8Type::Is(qvec8_type)) {
+		throw BinderException("%s: no overload takes (%s, %s)", name, input.GetArgumentType(0).ToString(),
+		                      input.GetArgumentType(1).ToString());
+	}
+	const auto num_dimensions = QVec8Type::GetNumDimensions(qvec8_type);
+	bound_function.GetArguments()[QVEC8_POSITION] = qvec8_type;
+	if (OTHER_IS_BLOB) {
+		return;
+	}
+	if (other_type.id() == LogicalTypeId::ARRAY && ArrayType::GetSize(other_type) != num_dimensions) {
+		throw BinderException("%s: %s and %s have different dimensions", name, input.GetArgumentType(0).ToString(),
+		                      input.GetArgumentType(1).ToString());
+	}
+	bound_function.GetArguments()[1 - QVEC8_POSITION] = LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions);
+}
+
+// Execute: (QVEC8(N), FLOAT[N] or BLOB) and its mirror -> FLOAT, on the dequantized row
+template <class OP, idx_t QVEC8_POSITION, bool OTHER_IS_BLOB>
+static void QVec8DistanceExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	const auto count = args.size();
+	auto &other_vec = args.data[1 - QVEC8_POSITION];
+	const QVec8VectorReader reader(args.data[QVEC8_POSITION]);
+	const auto num_dimensions = reader.num_dimensions;
+
+	UnifiedVectorFormat other_format;
+	other_vec.ToUnifiedFormat(other_format);
+	const float *other_array_data = nullptr;
+	if (!OTHER_IS_BLOB) {
+		other_array_data = FlatVector::GetData<float>(ArrayVector::GetChild(other_vec));
+	}
+	const string_t *other_blob_data = nullptr;
+	if (OTHER_IS_BLOB) {
+		other_blob_data = UnifiedVectorFormat::GetData<string_t>(other_format);
+	}
+
+	auto res_data = FlatVector::GetDataMutable<float>(result);
+	auto row = make_unsafe_uniq_array<float>(num_dimensions);
+	auto decoded = make_unsafe_uniq_array<float>(num_dimensions);
+	optional_idx decoded_blob_idx;
+
+	for (idx_t i = 0; i < count; i++) {
+		const auto other_idx = other_format.sel->get_index(i);
+		if (!other_format.validity.RowIsValid(other_idx) || !reader.Dequantize(i, row.get())) {
+			FlatVector::SetNull(result, i, true);
+			continue;
+		}
+		const float *other = nullptr;
+		if (OTHER_IS_BLOB) {
+			// A constant query vector is copied once per chunk.
+			if (!decoded_blob_idx.IsValid() || decoded_blob_idx.GetIndex() != other_idx) {
+				auto &blob = other_blob_data[other_idx];
+				if (blob.GetSize() != num_dimensions * sizeof(float)) {
+					throw InvalidInputException("BLOB of %llu bytes does not hold the %llu float32 values of the array",
+					                            blob.GetSize(), num_dimensions);
+				}
+				DecodeBlobToFloatArray(const_data_ptr_cast(blob.GetData()), blob.GetSize(), decoded.get());
+				decoded_blob_idx = other_idx;
+			}
+			other = decoded.get();
+		} else {
+			other = other_array_data + other_idx * num_dimensions;
+		}
+		res_data[i] = QVEC8_POSITION == 0 ? OP::template Operation<float>(row.get(), other, num_dimensions)
+		                                  : OP::template Operation<float>(other, row.get(), num_dimensions);
+	}
+
+	if (count == 1) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+template <class OP>
+static void RegisterQVec8DistanceOverloads(ExtensionLoader &loader, const char *func_name,
+                                           const string &distance_name) {
+	const auto array_type = LogicalType::ARRAY(LogicalType::FLOAT, optional_idx());
+	const auto qvec8_first = LogicalType::ANY_PARAMS(LogicalType::ANY, QVEC8_FIRST_CAST_SCORE);
+	const auto qvec8_second = LogicalType::ANY_PARAMS(LogicalType::ANY, QVEC8_FIRST_CAST_SCORE + 1);
+	auto &entry = loader.GetFunction(func_name);
+
+	// Adds one overload, and its description to the catalog entry (see RegisterDistanceOverloads)
+	const auto add_overload = [&](ScalarFunction function, vector<LogicalType> parameter_types, const char *first_name,
+	                              const char *second_name, const string &example) {
+		function.GetSignature().GetParameter(0).SetName(first_name);
+		function.GetSignature().GetParameter(1).SetName(second_name);
+		FunctionDescription description;
+		description.parameter_types = std::move(parameter_types);
+		description.description = "Calculates the " + distance_name +
+		                          " between a QVEC8(d) vector, dequantized to float32, and a FLOAT[d] vector or a "
+		                          "d-dimensional vector encoded as a little-endian float32 BLOB.";
+		description.examples = {example};
+		description.categories = {"array"};
+		loader.AddFunctionOverload(std::move(function));
+		entry.descriptions.push_back(std::move(description));
+	};
+	const string example_array = "SELECT id FROM t ORDER BY " + string(func_name) +
+	                             "(quantized_embedding, [0.25, 0.79, -0.50]::FLOAT[3]) LIMIT 10;";
+	const string example_blob = "SELECT id FROM t ORDER BY " + string(func_name) +
+	                            "(quantized_embedding, duckir_vss_encode_query('[0.25, 0.79, -0.50]')) LIMIT 10;";
+
+	ScalarFunction qvec8_array(func_name, {qvec8_first, array_type}, LogicalType::FLOAT,
+	                           QVec8DistanceExecute<OP, 0, false>);
+	qvec8_array.SetResolveTypesCallback(QVec8DistanceResolveTypes<0, false>);
+	add_overload(std::move(qvec8_array), {qvec8_first, array_type}, "quantized_vector", "vector", example_array);
+
+	ScalarFunction array_qvec8(func_name, {array_type, qvec8_second}, LogicalType::FLOAT,
+	                           QVec8DistanceExecute<OP, 1, false>);
+	array_qvec8.SetResolveTypesCallback(QVec8DistanceResolveTypes<1, false>);
+	add_overload(std::move(array_qvec8), {array_type, qvec8_second}, "vector", "quantized_vector", example_array);
+
+	ScalarFunction qvec8_blob(func_name, {qvec8_first, LogicalType::BLOB}, LogicalType::FLOAT,
+	                          QVec8DistanceExecute<OP, 0, true>);
+	qvec8_blob.SetResolveTypesCallback(QVec8DistanceResolveTypes<0, true>);
+	qvec8_blob.SetFallible();
+	add_overload(std::move(qvec8_blob), {qvec8_first, LogicalType::BLOB}, "quantized_vector", "encoded_vector",
+	             example_blob);
+
+	ScalarFunction blob_qvec8(func_name, {LogicalType::BLOB, qvec8_second}, LogicalType::FLOAT,
+	                          QVec8DistanceExecute<OP, 1, true>);
+	blob_qvec8.SetResolveTypesCallback(QVec8DistanceResolveTypes<1, true>);
+	blob_qvec8.SetFallible();
+	add_overload(std::move(blob_qvec8), {LogicalType::BLOB, qvec8_second}, "encoded_vector", "quantized_vector",
+	             example_blob);
+}
+
+//------------------------------------------------------------------------------
 // Registration
 //------------------------------------------------------------------------------
 
@@ -388,6 +529,10 @@ void VSSBlobFunctions::Register(ExtensionLoader &loader) {
 	    "https://github.com/cwida/DuckIR/blob/main/docs/OPTIMIZATION_GUIDE.md).",
 	    /*example=*/
 	    "SELECT id FROM t ORDER BY embedding <=> duckir_vss_encode_query('[0.25, 0.79, -0.50]') LIMIT 10;");
+	RegisterQVec8DistanceOverloads<BlobDistanceOp>(loader, "array_distance", "Euclidean distance");
+	RegisterQVec8DistanceOverloads<BlobDistanceOp>(loader, "<->", "Euclidean distance");
+	RegisterQVec8DistanceOverloads<BlobCosineDistanceOp>(loader, "array_cosine_distance", "cosine distance");
+	RegisterQVec8DistanceOverloads<BlobCosineDistanceOp>(loader, "<=>", "cosine distance");
 }
 
 void VSSModule::RegisterBlobFunctions(ExtensionLoader &loader) {

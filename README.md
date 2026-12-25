@@ -169,6 +169,28 @@ Available index options:
 - `cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
   - `true` (*default*) or `false`.
 
+### Quantized Embedding Columns
+
+A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
+brute-force scans and index builds read ~4x less. It is a `STRUCT(base FLOAT, step FLOAT, codes UTINYINT[N])`: dimension
+`i` is `base + step * codes[i]`.
+
+```sql
+CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
+INSERT INTO t2 SELECT id, embedding FROM t1;  -- FLOAT[1536] values are quantized on insert
+CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (embedding);
+SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
+```
+
+- Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. The
+  cast picks one `base` and `step` per chunk of rows, and keeps the previous chunk's while their step is at most 10%
+  coarser than the chunk's own. Every value is within `step / 2` of the original, and `base` and `step` compress to
+  almost nothing. The same `FLOAT[N]` can get different codes in different chunks.
+- `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
+- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]` or BLOB query, and
+  compute on the dequantized embedding. `embedding.base`, `.step` and `.codes` read its fields.
+- An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
+
 ### Vector Search
 
 The index is used for queries of the form:

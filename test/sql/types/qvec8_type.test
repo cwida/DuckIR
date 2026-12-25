@@ -1,0 +1,198 @@
+# name: test/sql/types/qvec8_type.test
+# description: The QVEC8(N) type: its casts from and to FLOAT[N], duckir_quantize, and its storage
+# group: [types]
+
+require duckir
+
+load {TEST_DIR}/qvec8_type.db
+
+# ============================================
+# 1. The type and its dimensions
+# ============================================
+
+query I
+SELECT typeof([1, 2, 3, 4]::FLOAT[4]::QVEC8(4));
+----
+QVEC8(4)
+
+statement error
+SELECT [1, 2, 3]::FLOAT[3]::QVEC8(4);
+----
+their dimensions differ
+
+statement error
+SELECT [1, 2, 3]::FLOAT[3]::QVEC8(3)::FLOAT[4];
+----
+their dimensions differ
+
+statement error
+SELECT NULL::QVEC8(0);
+----
+dimensions must be between 1 and
+
+statement error
+SELECT NULL::QVEC8;
+----
+QVEC8
+
+# A list casts when its length is N
+query I
+SELECT typeof([1, 2, 3, 4]::QVEC8(4));
+----
+QVEC8(4)
+
+statement error
+SELECT [1, 2, 3]::QVEC8(4);
+----
+Cannot cast list with length 3 to array with length 4
+
+# ============================================
+# 2. Round trip: each value within step / 2, and the step close to the best one for the values
+# ============================================
+
+statement ok
+CREATE TABLE f (id INTEGER, emb FLOAT[8]);
+
+statement ok
+INSERT INTO f SELECT i, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8] FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE q AS SELECT id, emb::QVEC8(8) AS qv FROM f;
+
+query I
+SELECT typeof(qv) FROM q LIMIT 1;
+----
+QVEC8(8)
+
+query I
+SELECT count(*) FROM f JOIN q USING (id)
+WHERE list_max([abs(f.emb[d] - (q.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > q.qv.step / 2 * 1.0001;
+----
+0
+
+# All 1000 rows fit one chunk: one set of parameters, with a step at most 10% above the best one
+query I
+SELECT count(DISTINCT (qv.base, qv.step)) FROM q;
+----
+1
+
+query I
+SELECT (SELECT any_value(qv.step) FROM q) <= (max(list_max(emb)) - min(list_min(emb))) / 255 * 1.1 FROM f;
+----
+true
+
+# The codes use (almost) the whole byte
+query I
+SELECT min(list_min(qv.codes)) <= 13 AND max(list_max(qv.codes)) >= 242 FROM q;
+----
+true
+
+# To other arrays and lists, through FLOAT[N]
+query I
+SELECT count(*) FROM q WHERE qv::DOUBLE[8] IS NULL OR qv::FLOAT[] IS NULL OR len(qv::FLOAT[]) != 8;
+----
+0
+
+# ============================================
+# 3. NULLs, NULL elements and non-finite values
+# ============================================
+
+query I
+SELECT NULL::FLOAT[2]::QVEC8(2) IS NULL;
+----
+true
+
+query I
+SELECT NULL::QVEC8(2)::FLOAT[2] IS NULL;
+----
+true
+
+statement error
+SELECT [1, NULL]::FLOAT[2]::QVEC8(2);
+----
+the array has a NULL element
+
+statement error
+SELECT ['nan', '1']::FLOAT[2]::QVEC8(2);
+----
+the array has a NaN or infinite element
+
+query I
+SELECT TRY_CAST(['inf', '1']::FLOAT[2] AS QVEC8(2)) IS NULL;
+----
+true
+
+# A constant vector decodes to itself
+query I
+SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3];
+----
+[2.5, 2.5, 2.5]
+
+# ============================================
+# 4. duckir_quantize: the given parameters, codes clamped to [0, 255]
+# ============================================
+
+query I
+SELECT duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1);
+----
+{'base': 0.0, 'step': 1.0, 'codes': [0, 1, 2, 3, 0, 255]}
+
+query I
+SELECT typeof(duckir_quantize([0, 1]::FLOAT[2], 0, 1));
+----
+QVEC8(2)
+
+query I
+SELECT duckir_quantize([0, 1, 2]::FLOAT[3], 0.5, 0.5)::FLOAT[3];
+----
+[0.5, 1.0, 2.0]
+
+statement error
+SELECT duckir_quantize([0, 1]::FLOAT[2], 0, -1);
+----
+step finite and not negative
+
+# ============================================
+# 5. Columns: INSERT casts FLOAT[N] by itself, the type survives a restart, and the parameters compress
+# ============================================
+
+statement ok
+CREATE TABLE c (id INTEGER, qv QVEC8(8));
+
+statement ok
+INSERT INTO c SELECT id, emb FROM f;
+
+statement error
+INSERT INTO c VALUES (1, [1, 2, 3]::FLOAT[3]);
+----
+their dimensions differ
+
+statement ok
+INSERT INTO c SELECT i, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8] FROM range(1000, 200000) t(i);
+
+query I
+SELECT count(DISTINCT (qv.base, qv.step)) < 50 FROM c;
+----
+true
+
+statement ok
+CHECKPOINT
+
+query I
+SELECT bool_and(compression IN ('RLE', 'Constant')) FROM pragma_storage_info('c')
+WHERE column_path IN ('[1, 1]', '[1, 2]');
+----
+true
+
+restart
+
+query II
+SELECT typeof(qv), count(*) FROM c GROUP BY ALL;
+----
+QVEC8(8)	200000
+
+query I
+SELECT count(*) FROM c JOIN f USING (id)
+WHERE list_max([abs(f.emb[d] - (c.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > c.qv.step / 2 * 1.0001;
+----
+0

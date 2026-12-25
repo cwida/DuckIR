@@ -13,6 +13,7 @@
 #include "index/vss/vss_blob_codec.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_parallel_executor.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include "pdx/ivf_searcher.hpp"
 
@@ -530,6 +531,8 @@ public:
 	// The input chunk being processed: its query column, and the next row to search.
 	bool input_started {false};
 	UnifiedVectorFormat query_format;
+	// Reads the query column when it is a QVEC8.
+	unique_ptr<QVec8VectorReader> query_reader;
 	idx_t next_input_row {0};
 
 	// The input chunk's queries searched in bulk, and each input row's nearest rows (none for a NULL query).
@@ -557,6 +560,10 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 		return false;
 	}
 	const auto num_dimensions = state.num_dimensions;
+	if (state.query_reader) {
+		// A QVEC8 with NULL codes is searched as no query: its distances are NULL.
+		return state.query_reader->Dequantize(row, raw_query);
+	}
 	if (query_vector.GetType().id() == LogicalTypeId::BLOB) {
 		const auto &blob = UnifiedVectorFormat::GetData<string_t>(state.query_format)[query_idx];
 		if (blob.GetSize() != num_dimensions * sizeof(float)) {
@@ -749,6 +756,10 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 	}
 
 	if (!state.input_started) {
+		// The reader flattens the query column, so it comes before the column's unified format.
+		state.query_reader = QVec8Type::Is(input.data[query_column].GetType())
+		                         ? make_uniq<QVec8VectorReader>(input.data[query_column])
+		                         : nullptr;
 		input.data[query_column].ToUnifiedFormat(state.query_format);
 		state.next_input_row = 0;
 		state.input_started = true;

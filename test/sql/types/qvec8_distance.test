@@ -1,0 +1,71 @@
+# name: test/sql/types/qvec8_distance.test
+# description: Distance functions on QVEC8(N) equal those on the dequantized FLOAT[N], with FLOAT[N] and BLOB queries
+# group: [types]
+
+require duckir
+
+statement ok
+CREATE TABLE q AS SELECT i AS id, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8]::QVEC8(8) AS qv FROM range(5000) t(i);
+
+statement ok
+SET VARIABLE query = [0.5, -1, 2, 0.25, 3, -2, 1, 0]::FLOAT[8];
+
+statement ok
+SET VARIABLE query_blob = duckir_vss_encode_query('[0.5, -1, 2, 0.25, 3, -2, 1, 0]');
+
+# Every overload, in both argument orders, against the function on the dequantized array
+foreach func array_distance array_cosine_distance
+
+query I
+SELECT count(*) FROM q WHERE NOT (
+    {func}(qv, getvariable('query')) = {func}(qv::FLOAT[8], getvariable('query'))
+    AND {func}(getvariable('query'), qv) = {func}(getvariable('query'), qv::FLOAT[8])
+    AND {func}(qv, getvariable('query_blob')) = {func}(qv::FLOAT[8], getvariable('query'))
+    AND {func}(getvariable('query_blob'), qv) = {func}(getvariable('query'), qv::FLOAT[8]));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM q WHERE NOT (
+    qv <-> getvariable('query') = array_distance(qv::FLOAT[8], getvariable('query'))
+    AND qv <=> getvariable('query') = array_cosine_distance(qv::FLOAT[8], getvariable('query')));
+----
+0
+
+# A brute-force top-k on QVEC8 ranks the dequantized vectors
+query I
+SELECT count(*) FROM (
+    (SELECT id FROM q ORDER BY array_distance(qv, getvariable('query')), id LIMIT 20)
+    EXCEPT
+    (SELECT id FROM q ORDER BY array_distance(qv::FLOAT[8], getvariable('query')), id LIMIT 20));
+----
+0
+
+# NULLs give NULL; dimensions must match
+query I
+SELECT array_distance(NULL::QVEC8(8), getvariable('query')) IS NULL;
+----
+true
+
+statement error
+SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]) FROM q;
+----
+different dimensions
+
+statement error
+SELECT array_distance(qv, duckir_vss_encode_query('[1, 2, 3]')) FROM q;
+----
+does not hold the 8 float32 values of the array
+
+# Overloads on other types are unchanged
+query I
+SELECT array_distance([0, 0]::FLOAT[2], [3, 4]::FLOAT[2]);
+----
+5.0
+
+statement error
+SELECT array_distance(1, 2);
+----
+No function matches the given name and argument types

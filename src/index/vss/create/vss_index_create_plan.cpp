@@ -10,6 +10,7 @@
 
 #include "index/vss/vss_index.hpp"
 #include "index/vss/create/vss_index_create.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include <algorithm>
 
@@ -80,20 +81,21 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 	}
 	// Syncs read the column itself, not the expression: an expression key would mix the values of both.
 	if (create_index.unbound_expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		throw BinderException("DuckIR VSS index keys must be a FLOAT[N] column, not an expression: store the "
-		                      "expression's result in a FLOAT[N] column and index that column");
+		throw BinderException("DuckIR VSS index keys must be a FLOAT[N] or QVEC8(N) column, not an expression: store "
+		                      "the expression's result in a FLOAT[N] or QVEC8(N) column and index that column");
 	}
 	const auto &arr_type = create_index.expressions[0]->GetReturnType();
-	if (arr_type.id() != LogicalTypeId::ARRAY) {
-		throw BinderException("DuckIR VSS index keys must be of type FLOAT[N]");
+	if (!QVec8Type::Is(arr_type)) {
+		if (arr_type.id() != LogicalTypeId::ARRAY) {
+			throw BinderException("DuckIR VSS index keys must be of type FLOAT[N] or QVEC8(N)");
+		}
+		const auto &child_type = ArrayType::GetChildType(arr_type);
+		if (child_type.id() != LogicalTypeId::FLOAT) {
+			throw BinderException("DuckIR VSS index key type must be FLOAT");
+		}
 	}
 
-	const auto &child_type = ArrayType::GetChildType(arr_type);
-	if (child_type.id() != LogicalTypeId::FLOAT) {
-		throw BinderException("DuckIR VSS index key type must be FLOAT");
-	}
-
-	const auto arr_dims = ArrayType::GetSize(arr_type);
+	const auto arr_dims = GetEmbeddingDimensions(arr_type);
 	if (arr_dims > PDX::PDX_MAX_DIMS) {
 		throw BinderException(
 		    "DuckIR VSS index FLOAT array length (i.e., dimensions) must be less than or equal to %d, got %d",
