@@ -16,7 +16,7 @@ SET checkpoint_threshold = '10GB';
 
 # Sketch checks are lossy and depend on which clusters are cached: a paged index checks them, a fully loaded one does not.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Variables
 test-env DIMS 128
@@ -35,7 +35,7 @@ statement ok
 CHECKPOINT p;
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 restart
 
@@ -50,7 +50,7 @@ SELECT q.qid, s.id FROM p.q q, LATERAL (SELECT id FROM p.t ORDER BY array_distan
 ----
 
 statement ok
-SET duckir_vss_cluster_paging = true;
+SET duckir_vss_enable_cluster_paging = true;
 
 restart
 
@@ -88,10 +88,10 @@ statement ok
 SET memory_limit = '32MB';
 
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 statement ok
-SET duckir_vss_cache_tiers = true;
+SET duckir_vss_enable_cluster_cache_tiers = true;
 
 restart
 
@@ -109,7 +109,7 @@ SELECT cluster_cache_misses > 0 FROM duckir_vss_index_info() WHERE index_name = 
 true
 
 statement ok
-SET duckir_vss_cluster_paging = false;
+SET duckir_vss_enable_cluster_paging = false;
 
 restart
 
@@ -137,10 +137,10 @@ SELECT q.qid, s.id FROM p.q q, LATERAL (SELECT id FROM p.t ORDER BY array_distan
 
 # The open row group stays on the heap: syncs that append to it do not reload it, and searches read none of its clusters.
 statement ok
-SET duckir_vss_cluster_paging = true;
+SET duckir_vss_enable_cluster_paging = true;
 
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 statement ok
 CREATE TABLE p.u AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 4096;

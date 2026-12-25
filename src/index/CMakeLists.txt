@@ -1,6 +1,8 @@
 set(EXTENSION_SOURCES
     ${EXTENSION_SOURCES}
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_index.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_index_options.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_storage.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_index_info_function.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_sync_function.cpp

@@ -17,11 +17,11 @@ SET checkpoint_threshold = '10GB';
 
 # Read when the index loads: cluster_acquires counts the clusters the searches read.
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 # Read when the index loads: no sketch skips a probed cluster, so cluster_acquires counts every one.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 SET duckir_vss_n_probe = 0;
@@ -36,7 +36,7 @@ statement ok
 CREATE TABLE q AS SELECT id AS qid, emb::FLOAT[{DIMS}] AS vec FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id = 200000;
 
 statement ok
-SET duckir_vss_experimental_max_cluster_size = 32;
+SET duckir_vss_max_cluster_size = 32;
 
 statement ok
 CREATE INDEX t_idx ON t USING DUCKIR_VSS (emb) WITH (quantization = 'f32');

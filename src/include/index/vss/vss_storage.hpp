@@ -69,7 +69,7 @@ private:
 	unique_ptr<SegmentHandle> current_segment;
 };
 
-// What an index's paging did since it loaded (if duckir_vss_paging_counters was on when it loaded).
+// What an index's paging did since it loaded (if duckir_vss_enable_cluster_paging_counters was on when it loaded).
 struct VSSPagingCounters {
 	atomic<bool> enabled {false};
 	atomic<idx_t> cluster_acquires {0};
@@ -100,7 +100,7 @@ public:
 	                     unordered_set<block_id_t> &seen) const;
 
 	mutable VSSPagingCounters counters;
-	bool cache_tiers = false;
+	bool enable_cluster_cache_tiers = false;
 
 protected:
 	int_type underflow() override;
@@ -167,7 +167,7 @@ private:
 	BufferHandle pinned_block;
 };
 
-// The clusters of a row group that was loaded with paging (duckir_vss_cluster_paging).
+// The clusters of a row group that was loaded with paging (duckir_vss_enable_cluster_paging).
 // Each cluster a search probes gets its own DuckDB buffer, allocated on miss and sized to its bytes. DuckDB may evict
 // an unpinned buffer. The next Acquire then reads the cluster from the row group's chain again.
 class VSSClusterCache : public PDX::IClusterSource {
@@ -191,7 +191,8 @@ public:
 	uint64_t GetInMemorySizeInBytes() const;
 
 private:
-	// duckir_vss_cache_tiers: the access counts halve every ACQUIRES_PER_CLUSTER_BETWEEN_DECAYS acquires per cluster,
+	// duckir_vss_enable_cluster_cache_tiers: the access counts halve every ACQUIRES_PER_CLUSTER_BETWEEN_DECAYS acquires
+	// per cluster,
 	// and a cluster acquired at least HOT_ACCESS_FACTOR times the average when it is fetched goes to the eviction queue
 	// HOT_CLUSTER_EVICTION_QUEUE: evicted after the other clusters, before the sketches (CLUSTER_SKETCH_EVICTION_QUEUE)
 	// and the temporary chains. Sketches are counted the same way: a sketch hot in the same sense when it is fetched
@@ -236,7 +237,7 @@ private:
 	atomic<idx_t> sketch_acquires_since_decay {0};
 };
 
-static constexpr uint32_t VSS_STORAGE_VERSION = 12;
+static constexpr uint32_t VSS_STORAGE_VERSION = 13;
 
 // A checkpoint syncs the database file each time the row group chains it wrote add up 256 MiB.
 static constexpr idx_t MAX_UNSYNCED_CHECKPOINT_BYTES = 256ULL * 1024 * 1024;

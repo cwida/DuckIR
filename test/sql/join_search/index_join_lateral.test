@@ -28,7 +28,7 @@ SET duckir_vss_n_probe = 0;
 
 # Sketch checks are lossy and depend on which clusters are cached, which differs between the join and the single searches.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 CREATE TABLE t AS SELECT id, (id % 10)::INTEGER AS cat, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 32768;
@@ -593,7 +593,7 @@ endloop
 # ============================================
 
 statement ok
-SET duckir_vss_rank_clusters_across_row_groups = false;
+SET duckir_vss_join_enable_global_cluster_ranking = false;
 
 statement ok
 RESET duckir_vss_n_probe;

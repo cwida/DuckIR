@@ -21,7 +21,7 @@ SET checkpoint_threshold = '10GB';
 
 # Sketch checks are lossy and depend on which clusters are cached, which differs between the join and the single searches.
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Variables
 test-env DIMS 128
