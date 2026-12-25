@@ -33,6 +33,7 @@ Types of changes:
 - [BREAKING CHANGE] Renamed (`WITH ...`) index option `cluster_sketches` to `enable_cluster_sketches` [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
+- u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

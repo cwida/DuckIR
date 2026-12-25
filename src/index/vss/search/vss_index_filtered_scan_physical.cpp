@@ -48,6 +48,7 @@ public:
 		index->PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
 		ranking_query = index->EncodeQueryForRanking(preprocessed_query_embedding.get());
 		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
+		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get());
 
 		auto n_probe = index->GetEffectiveNProbe(client);
 		// The cluster count varies per row group, but the iteration loop uses a single value across all row groups. We
@@ -57,8 +58,9 @@ public:
 		partitions_to_probe_per_row_group_on_first_iteration =
 		    (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
 
-		identity_clusters_access_order.resize(max_num_clusters);
-		std::iota(identity_clusters_access_order.begin(), identity_clusters_access_order.end(), 0);
+		auto &identity_cluster_ids = identity_clusters_access_order.cluster_ids;
+		identity_cluster_ids.resize(max_num_clusters);
+		std::iota(identity_cluster_ids.begin(), identity_cluster_ids.end(), 0);
 
 		search_cursors.reserve(index->GetNumRowGroups());
 		clusters_access_orders.resize(index->GetNumRowGroups());
@@ -70,6 +72,7 @@ public:
 	// Drops the guard once the result row ids are known.
 	void EndSearch() {
 		search_cursors.clear();
+		saq_query.reset();
 		sketch_query_table.reset();
 		ranking_query.reset();
 		index = nullptr;
@@ -91,6 +94,7 @@ public:
 	const unique_ptr<float[]> preprocessed_query_embedding;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
+	unique_ptr<PDX::SAQQuery> saq_query;
 
 	// Top-k heap shared by the searches of all row groups (and threads).
 	PDX::TopKHeap top_k_heap {/*thread_safe=*/true};
@@ -107,10 +111,11 @@ public:
 	std::vector<unique_ptr<PDX::IIterativeSearch>> search_cursors;
 	// Per row group, the clusters nearest to the query first: ranked by the row group's first search and reused by its
 	// other searches (several when a hash join below spills). Written once, under the row group's once_flag.
-	std::vector<std::vector<uint32_t>> clusters_access_orders;
+	std::vector<PDX::ClustersAccessOrder> clusters_access_orders;
 	unique_ptr<std::once_flag[]> clusters_access_orders_once;
-	// The clusters in id order, for the row groups that are not ranked. Sized for the largest row group.
-	std::vector<uint32_t> identity_clusters_access_order;
+	// The clusters in id order, without distances, for the row groups that are not ranked. Sized for the largest row
+	// group.
+	PDX::ClustersAccessOrder identity_clusters_access_order;
 	// Per row group, whether the first run of it to end was searched. The row ids of its later runs (a hash join below
 	// spilled and replays its rows, or verify_parallelism split the row group) go to late_passing_rowids, appended
 	// under the sink lock, and get one more search of the row group at Finalize.
@@ -163,7 +168,8 @@ static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &
 	if (passing_rowids.size() <= g_sink.partitions_to_probe_per_row_group_on_first_iteration) {
 		auto search_cursor = index.BeginSearchForRowGroup(
 		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap, &passing_rowids,
-		    &g_sink.identity_clusters_access_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
+		    &g_sink.identity_clusters_access_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get(),
+		    g_sink.saq_query.get());
 		search_cursor->Next(search_cursor->ClustersRemaining());
 		return search_cursor;
 	}
@@ -176,10 +182,10 @@ static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &
 	const auto row_group_rows = static_cast<idx_t>(row_group_range.end - row_group_range.start);
 	// Every row id in the row group's range passed, so all of its indexed rows did: search it unfiltered.
 	const bool all_rows_pass = passing_rowids.size() == row_group_rows;
-	auto search_cursor = index.BeginSearchForRowGroup(row_group_idx, g_sink.preprocessed_query_embedding.get(),
-	                                                  g_sink.limit, g_sink.top_k_heap,
-	                                                  all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order,
-	                                                  g_sink.ranking_query.get(), g_sink.sketch_query_table.get());
+	auto search_cursor = index.BeginSearchForRowGroup(
+	    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap,
+	    all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order, g_sink.ranking_query.get(),
+	    g_sink.sketch_query_table.get(), g_sink.saq_query.get());
 	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.partitions_to_probe_per_row_group_on_first_iteration,
 	                                             row_group_rows, passing_rowids.size()));
 	return search_cursor;

@@ -474,15 +474,15 @@ public:
 
 	std::unique_ptr<PDX::IIterativeSearch> BeginSearch(const PDX::IPDXIndex &index, const idx_t limit,
 	                                                   const PDX::PredicateEvaluator *evaluator,
-	                                                   const std::vector<uint32_t> *order = nullptr) {
+	                                                   const PDX::ClustersAccessOrder *order = nullptr) {
 		const auto k = static_cast<uint32_t>(limit);
 		if (evaluator) {
-			return index.BeginIterativeSearchWithSharedEvaluator(query.get(), k, heap, *evaluator,
-			                                                     /*is_query_transformed=*/true, order,
-			                                                     ranking_query.get(), sketch_query_table.get());
+			return index.BeginIterativeSearchWithSharedEvaluator(
+			    query.get(), k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
+			    sketch_query_table.get(), saq_query.get());
 		}
 		return index.BeginIterativeSearch(query.get(), k, heap, nullptr, /*is_query_transformed=*/true, order,
-		                                  ranking_query.get(), sketch_query_table.get());
+		                                  ranking_query.get(), sketch_query_table.get(), saq_query.get());
 	}
 
 	const idx_t num_dimensions;
@@ -490,11 +490,11 @@ public:
 	const unique_ptr<float[]> query;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
+	unique_ptr<PDX::SAQQuery> saq_query;
 	PDX::TopKHeap heap;
 	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
 
-	std::vector<float> centroid_distances;
-	std::vector<uint32_t> clusters_access_order;
+	PDX::ClustersAccessOrder clusters_access_order;
 	std::vector<std::pair<float, idx_t>> clusters_ranked_across_row_groups;
 
 	// The input chunk being processed: its query column, and the next row to search.
@@ -555,14 +555,15 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state,
                                        const PDX::IPDXIndex &index, const PDX::PredicateEvaluator *evaluator) {
 	const uint32_t num_clusters = index.GetNumClusters();
-	auto &distances = state.centroid_distances;
+	auto &clusters_access_order = state.clusters_access_order;
+	auto &distances = clusters_access_order.distances_to_centroids;
 	distances.resize(num_clusters);
 	index.GetDistancesToCentroids(state.query.get(), /*is_query_transformed=*/true, distances.data(),
 	                              state.ranking_query.get());
-	auto &clusters_access_order = state.clusters_access_order;
-	clusters_access_order.resize(num_clusters);
-	std::iota(clusters_access_order.begin(), clusters_access_order.end(), 0);
-	std::sort(clusters_access_order.begin(), clusters_access_order.end(),
+	auto &cluster_ids = clusters_access_order.cluster_ids;
+	cluster_ids.resize(num_clusters);
+	std::iota(cluster_ids.begin(), cluster_ids.end(), 0);
+	std::sort(cluster_ids.begin(), cluster_ids.end(),
 	          [&distances](const uint32_t a, const uint32_t b) { return distances[a] < distances[b]; });
 	// The cursor copies the order, so the scratch vectors serve the next index.
 	const idx_t cursor_idx = state.search_cursors.size();
@@ -629,6 +630,7 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	// Normalizes raw_query in place for the cosine distance: our copy, not the input the operators above read.
 	search.index.PreprocessEmbeddings(state.raw_query.get(), state.query.get(), 1);
 	state.ranking_query = search.index.EncodeQueryForRanking(state.query.get());
+	state.saq_query = search.index.CreateSAQQuery(state.query.get());
 
 	state.heap.Clear();
 	state.search_cursors.clear();
@@ -664,6 +666,7 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	}
 	// The state keeps nothing of the index: OperatorFinalize can drop the guard before DuckDB destroys the state.
 	state.search_cursors.clear();
+	state.saq_query.reset();
 	state.sketch_query_table.reset();
 	state.ranking_query.reset();
 	return nearest.size();

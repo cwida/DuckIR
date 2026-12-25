@@ -127,7 +127,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 - u4 needs d >= 64. Mirrors stay Flat until the u4 fit: at CREATE INDEX for >= 2048 rows, else at the first sync that
   builds an IVF mirror. The fit rebuilds the Flats before it swaps, so a throw changes nothing. Only one fit runs at a
   time, never inside CREATE INDEX's concurrent builds.
-- `SAQ_PRUNING_SIGNIFICANCE` is 0.01, not PDX's 0.1: the mirrors share one heap; 0.1 lost up to 0.08 recall@10.
+- `SAQ_PRUNING_SIGNIFICANCE` is 0.01 (PDX's default): the mirrors share one heap; 0.1 lost up to 0.08 recall@10.
+- A search encodes its SAQ query once for every mirror.
 - PDX's parallel loops run on `DuckDBParallelExecutor` (DuckDB's scheduler); SuperKMeans is serial. Start no threads.
 
 ### Row groups and clusters
