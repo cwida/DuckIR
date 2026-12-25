@@ -41,15 +41,19 @@ idx_t QVec8Type::GetNumDimensions(const LogicalType &type) {
 	return ArrayType::GetSize(StructType::GetChildType(type, CODES_INDEX));
 }
 
-static Vector &FlattenedQVec8(Vector &vector) {
+// A constant vector (a query) stays constant: flattening would copy its codes to every row
+static const ValidityMask &QVec8Validity(Vector &vector) {
 	D_ASSERT(QVec8Type::Is(vector.GetType()));
+	if (vector.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		return ConstantVector::Validity(vector);
+	}
 	vector.Flatten();
-	return vector;
+	return FlatVector::Validity(vector);
 }
 
 QVec8VectorReader::QVec8VectorReader(Vector &vector)
-    : num_dimensions(QVec8Type::GetNumDimensions(vector.GetType())),
-      validity(FlatVector::Validity(FlattenedQVec8(vector))),
+    : num_dimensions(QVec8Type::GetNumDimensions(vector.GetType())), validity(QVec8Validity(vector)),
+      is_constant(vector.GetVectorType() == VectorType::CONSTANT_VECTOR),
       code_validity(
           FlatVector::Validity(ArrayVector::GetChild(StructVector::GetEntries(vector)[QVec8Type::CODES_INDEX]))) {
 	auto &entries = StructVector::GetEntries(vector);
@@ -62,6 +66,16 @@ QVec8VectorReader::QVec8VectorReader(Vector &vector)
 }
 
 bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
+	QVec8Row qvec8_row;
+	if (!GetRow(row, qvec8_row)) {
+		return false;
+	}
+	DequantizeCodes(qvec8_row.base, qvec8_row.step, qvec8_row.codes, num_dimensions, output);
+	return true;
+}
+
+bool QVec8VectorReader::GetRow(const idx_t input_row, QVec8Row &output) const {
+	const auto row = is_constant ? 0 : input_row;
 	const auto base_idx = base_format.sel->get_index(row);
 	const auto step_idx = step_format.sel->get_index(row);
 	const auto codes_idx = codes_format.sel->get_index(row);
@@ -77,7 +91,9 @@ bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
 			}
 		}
 	}
-	DequantizeCodes(bases[base_idx], steps[step_idx], codes + first_code, num_dimensions, output);
+	output.base = bases[base_idx];
+	output.step = steps[step_idx];
+	output.codes = codes + first_code;
 	return true;
 }
 

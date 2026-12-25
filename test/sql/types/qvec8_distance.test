@@ -1,36 +1,65 @@
 # name: test/sql/types/qvec8_distance.test
-# description: Distance functions on QVEC8(N) equal those on the dequantized FLOAT[N], with FLOAT[N] and BLOB queries
+# description: Distance functions on QVEC8(N) equal those on the dequantized FLOAT[N] up to float rounding, with FLOAT[N], BLOB and QVEC8(N) queries, at dimensions that use the SIMD loops and their tails
 # group: [types]
 
 require duckir
 
-statement ok
-CREATE TABLE q AS SELECT i AS id, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8]::QVEC8(8) AS qv FROM range(5000) t(i);
+# 8 dimensions: the scalar tail only; 100: SIMD blocks of 16 and a tail of 4
+foreach dims 8 100
 
 statement ok
-SET VARIABLE query = [0.5, -1, 2, 0.25, 3, -2, 1, 0]::FLOAT[8];
+CREATE OR REPLACE TABLE q AS SELECT i AS id, [sin(i * {dims} + d) * 3 + 1 FOR d IN range({dims})]::FLOAT[{dims}]::QVEC8({dims}) AS qv FROM range(5000) t(i);
 
 statement ok
-SET VARIABLE query_blob = duckir_vss_encode_query('[0.5, -1, 2, 0.25, 3, -2, 1, 0]');
+SET VARIABLE query = [cos(d) * 2 FOR d IN range({dims})]::FLOAT[{dims}];
 
-# Every overload, in both argument orders, against the function on the dequantized array
+statement ok
+SET VARIABLE query_blob = duckir_vss_encode_query(getvariable('query')::VARCHAR);
+
+statement ok
+SET VARIABLE query_qvec8 = getvariable('query')::QVEC8({dims});
+
+statement ok
+SET VARIABLE query_dequantized = getvariable('query_qvec8')::FLOAT[{dims}];
+
+# Every overload, in both argument orders, against the function on the dequantized arrays
 foreach func array_distance array_cosine_distance
 
 query I
-SELECT count(*) FROM q WHERE NOT (
-    {func}(qv, getvariable('query')) = {func}(qv::FLOAT[8], getvariable('query'))
-    AND {func}(getvariable('query'), qv) = {func}(getvariable('query'), qv::FLOAT[8])
-    AND {func}(qv, getvariable('query_blob')) = {func}(qv::FLOAT[8], getvariable('query'))
-    AND {func}(getvariable('query_blob'), qv) = {func}(getvariable('query'), qv::FLOAT[8]));
+SELECT count(*) FROM (SELECT *, {func}(qv::FLOAT[{dims}], getvariable('query')) AS expected, {func}(qv::FLOAT[{dims}], getvariable('query_dequantized')) AS expected_qvec8 FROM q) WHERE NOT (
+    abs({func}(qv, getvariable('query')) - expected) <= 1e-5 * (1 + expected)
+    AND abs({func}(getvariable('query'), qv) - expected) <= 1e-5 * (1 + expected)
+    AND abs({func}(qv, getvariable('query_blob')) - expected) <= 1e-5 * (1 + expected)
+    AND abs({func}(getvariable('query_blob'), qv) - expected) <= 1e-5 * (1 + expected)
+    AND abs({func}(qv, getvariable('query_qvec8')) - expected_qvec8) <= 1e-5 * (1 + expected_qvec8)
+    AND abs({func}(getvariable('query_qvec8'), qv) - expected_qvec8) <= 1e-5 * (1 + expected_qvec8));
 ----
 0
 
 endloop
 
 query I
-SELECT count(*) FROM q WHERE NOT (
-    qv <-> getvariable('query') = array_distance(qv::FLOAT[8], getvariable('query'))
-    AND qv <=> getvariable('query') = array_cosine_distance(qv::FLOAT[8], getvariable('query')));
+SELECT count(*) FROM (SELECT *, array_distance(qv::FLOAT[{dims}], getvariable('query')) AS expected, array_cosine_distance(qv::FLOAT[{dims}], getvariable('query_dequantized')) AS expected_cosine FROM q) WHERE NOT (
+    abs((qv <-> getvariable('query')) - expected) <= 1e-5 * (1 + expected)
+    AND abs((qv <=> getvariable('query_qvec8')) - expected_cosine) <= 1e-5);
+----
+0
+
+# A row is at distance 0 from itself, also across chunks with different base and step
+query I
+SELECT max(array_distance(qv, qv)) FROM q;
+----
+0.0
+
+query I
+SELECT max(array_distance(qv, qv::FLOAT[{dims}])) < 1e-5 FROM q;
+----
+true
+
+# Two QVEC8 columns with different base and step per row
+query I
+SELECT count(*) FROM (SELECT a.qv AS x, b.qv AS y, array_distance(a.qv::FLOAT[{dims}], b.qv::FLOAT[{dims}]) AS expected FROM q a JOIN q b ON b.id = (a.id * 7 + 1) % 5000) WHERE NOT
+    abs(array_distance(x, y) - expected) <= 1e-5 * (1 + expected);
 ----
 0
 
@@ -39,15 +68,25 @@ query I
 SELECT count(*) FROM (
     (SELECT id FROM q ORDER BY array_distance(qv, getvariable('query')), id LIMIT 20)
     EXCEPT
-    (SELECT id FROM q ORDER BY array_distance(qv::FLOAT[8], getvariable('query')), id LIMIT 20));
+    (SELECT id FROM q ORDER BY array_distance(qv::FLOAT[{dims}], getvariable('query')), id LIMIT 20));
 ----
 0
 
+endloop
+
+statement ok
+SET VARIABLE query = [0.5, -1, 2, 0.25, 3, -2, 1, 0]::FLOAT[8];
+
 # NULLs give NULL; dimensions must match
-query I
-SELECT array_distance(NULL::QVEC8(8), getvariable('query')) IS NULL;
+query III
+SELECT array_distance(NULL::QVEC8(8), getvariable('query')) IS NULL,
+    array_distance(NULL::QVEC8(8), getvariable('query')::QVEC8(8)) IS NULL,
+    array_cosine_distance(getvariable('query')::QVEC8(8), NULL::QVEC8(8)) IS NULL;
 ----
-true
+true	true	true
+
+statement ok
+CREATE OR REPLACE TABLE q AS SELECT i AS id, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8]::QVEC8(8) AS qv FROM range(100) t(i);
 
 statement error
 SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]) FROM q;
@@ -55,9 +94,21 @@ SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]) FROM q;
 different dimensions
 
 statement error
+SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]::QVEC8(3)) FROM q;
+----
+different dimensions
+
+statement error
 SELECT array_distance(qv, duckir_vss_encode_query('[1, 2, 3]')) FROM q;
 ----
 does not hold the 8 float32 values of the array
+
+# A zero vector has no cosine distance (NaN), as with FLOAT[N]
+query II
+SELECT isnan(array_cosine_distance(qv, [0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]::QVEC8(8))),
+    isnan(array_cosine_distance(qv, [0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8])) FROM q LIMIT 1;
+----
+true	true
 
 # Overloads on other types are unchanged
 query I

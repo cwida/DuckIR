@@ -34,6 +34,7 @@ Types of changes:
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension, with casts from and to `FLOAT[N]`, `duckir_quantize`, distance functions, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns.
+- The distance functions on `QVEC8(N)` compute on the codes, a chunk at a time, without dequantizing the rows; with a `QVEC8(N)` query they use an 8-bit integer dot product.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
