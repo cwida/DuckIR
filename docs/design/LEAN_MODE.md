@@ -27,26 +27,20 @@ The index's partial distance and the table's distance are never added together. 
 
 Range scans go through DuckDB's scan, so deleted and uncommitted rows are filtered as in a normal scan. This reuses DuckIR's existing handling of rows invisible to the reader.
 
-## 8-bit distance kernel on QVEC8
+## Distances on QVEC8 (done in the QVEC8 PR)
 
-The inner loop is a u8×u8 integer dot product (UDOT on ARM, VNNI on x86), whatever each row's base and step are. The query is quantized once per query to u8 with its own parameters: q_i ≈ b_q + s_q·d_i. For a row x_i = b + s·c_i:
+QVEC8 is PDX's LVQ8 encoding: each row has its own base b (its minimum) and step s (its range / 255), its dequantized squared norm ‖x‖², and the sum of its codes Σc. The QVEC8 distance functions already compute on the codes with PDX's kernels, and lean mode re-ranks with the same code:
 
 ```
-q·x   ≈ N·b·b_q + b·s_q·Σd_i + b_q·s·Σc_i + s·s_q·Σ d_i·c_i
-‖x‖²  = N·b² + 2·b·s·Σc_i + s²·Σc_i²
-‖q−x‖² = ‖q‖² − 2·q·x + ‖x‖²
+‖q − x‖² = ‖q‖² + ‖x‖² − 2·q·x
+q·x (FLOAT query)                   = b·Σq + s·Σ q_i·c_i                                 PDX float × u8 dot
+q·x (QVEC8 query, q_i = b_q + s_q·d_i) = N·b·b_q + b·s_q·Σd + b_q·s·Σc + s·s_q·Σ d_i·c_i   PDX int8 × u8 dot
 ```
 
-Base and step are scalars shared by all N dimensions of a row, so they factor out of the sums.
-
-- **Per query:** quantize the query, and compute Σd and ‖q‖².
-- **Per row, in one SIMD pass:** Σ d_i·c_i and Σc_i (a dot product with ones, or a sum of absolute differences against zero). L2 also needs Σc_i², a second integer dot product in the same pass.
-- **Per row, scalar:** combine with the row's b and s in a few FMAs.
-- **On x86:** VNNI multiplies unsigned by signed bytes, so the query uses the usual shift by 128 with a correction term.
-
-Optional type change: store Σc² as a fourth QVEC8 field (4 bytes per row) so L2 costs the same as inner product. The query's own quantization adds error on top of the row's, and the expansion loses precision when a distance is tiny compared with the norms; both need a recall check against the float re-rank.
-
-The same kernel also speeds up brute-force QVEC8 distances, which today dequantize to float32 first.
+- **Per query:** prepare it once. A QVEC8 query's codes are shifted to d_i − 128 for PDX's int8 kernel, and 128·Σc is added back.
+- **Per row:** one SIMD dot product over the codes, then a few scalar operations with b, s, ‖x‖² and Σc, all read from the row.
+- **Precision:** with a QVEC8 query the distance is exact on the dequantized query and row, up to float cancellation when the distance is tiny compared with the norms. The only extra error is the query's own 8-bit quantization (top-10 overlap 0.94 with the float query's on hard synthetic data); a FLOAT query avoids it at about 1.5× the cost.
+- **Speed** (200k rows × 768 dims, one thread, M2): 16 ms with a QVEC8 query, 23 ms with a FLOAT query, against 170 ms for DuckDB's `array_distance` on FLOAT[768].
 
 ## Sorting on ingest
 
@@ -67,7 +61,7 @@ This needs DuckDB to pick the batch insert: `preserve_insertion_order` on (the d
 
 ### How the index recovers the clusters
 
-- **Recommended, no schema change:** the operator and the index call the same clustering function. Its seeding depends on the vectors, not their order (for example, initial centroids are the rows with the smallest hash of their codes). Run on the sorted row group at sync, it reproduces the operator's assignment. Float summation order can move a few borderline rows; those become exceptions.
+- **Recommended, no schema change:** the operator and the index call the same clustering function. Its seeding depends on the vectors, not their order (for example, initial centroids are the rows with the smallest hash of their codes). Run on the sorted row group at sync, it reproduces the operator's assignment. Since QVEC8 codes depend only on their own row (no parameters shared across rows), the operator can cluster on the codes and the index sees the same codes. Float summation order can move a few borderline rows; those become exceptions.
 - **Alternative, exact:** the operator also fills a cluster-id column (`USMALLINT`), named in the index options. Sorted, it compresses to a few bytes per cluster with RLE. The index reads its runs and takes each cluster's mean as its centroid. This is simpler and exact, but adds a visible column the user must declare.
 
 ### How users get it
@@ -109,15 +103,15 @@ Lean mode is an index option, `WITH (storage = 'lean')`, and is refused where it
 
 - **One lean index per table.** A table has one row order, so a second lean index (another embedding column) is refused. Other DuckIR indexes on the same table use full storage.
 - **Other indexes are allowed.** ART stores row ids, and sorting happens before rows get their ids, so ART indexes rows at their final positions. Only `duckir_vss_reorganize` moves rows, and it does so with deletes and inserts, which maintain ART.
-- **Column type:** QVEC8(N) is the intended column. FLOAT[N] would also work, with 4× the bytes fetched per survivor and a float kernel.
+- **Column type:** QVEC8(N) is the intended column (N + 16 bytes per row). FLOAT[N] would also work, with 4× the bytes fetched per survivor and a float kernel.
 - **Row order changes on ingest.** Users opt in to a table whose insertion order is cluster order within each row group. The docs must say this plainly.
-- **Recall:** final distances come from QVEC8 codes (one base and step per run of rows), not the index's per-dimension u8. On embeddings with uneven dimension ranges, this can be coarser than today's u8 re-rank.
+- **Recall:** final distances come from QVEC8 codes (one base and step per row, over all its dimensions), not the index's per-dimension u8. On embeddings with uneven dimension ranges, this can be coarser than today's u8 re-rank.
 
 ## Phases
 
 Each phase ends with a measurement that decides whether the next one is worth building.
 
-1. **8-bit QVEC8 kernel.** Integer dot-product kernel with per-query quantization, used by the QVEC8 distance functions. Gate: brute-force QVEC8 is faster than FLOAT[N] on SIFT and Cohere, with recall loss under 1%.
+1. **8-bit QVEC8 kernel.** Done in the QVEC8 PR, with PDX's LVQ8 kernels. Still to measure: recall on SIFT and Cohere against the float re-rank.
 2. **Lean search on a hand-sorted table.** Sort a table by a helper that returns each row's cluster (`ORDER BY` within row groups), build the index in lean mode, and search with table re-ranking. Gate: recall and latency within agreed margins of today's u4 and u8 indexes, in memory and out of core.
 3. **Ingest operator.** `duckir_cluster_sort` with order-independent clustering shared with the index, plus row-group alignment through the batch insert. Gate: over 95% of rows in their cluster's main run on bulk loads.
 4. **Automatic ingest and maintenance.** The optimizer rule, `duckir_vss_reorganize`, the lean/full decision per row group, and tests for inserts, deletes, updates, restart and checkpoints.
@@ -129,5 +123,5 @@ Each phase ends with a measurement that decides whether the next one is worth bu
 - **Survivor count:** lean pays per survivor fetched. If u4 pruning on 25% of dimensions leaves too many survivors, fetch cost dominates. Phase 2 measures this.
 - **Out of core:** today PDX reads index pages; lean reads table blocks instead. Both go through the buffer manager, but the cache now competes with ordinary table scans.
 - **Batch insert conditions:** inserts with `RETURNING`, `ON CONFLICT` or `preserve_insertion_order = false` lose row-group alignment and fall back to exceptions or full storage.
-- **Memory on ingest:** each thread buffers one row group (about 94 MB at 768 dims for QVEC8, 4× for FLOAT input) before it can emit.
-- **Query quantization error:** quantizing the query to u8 adds error on top of the row's. Check that recall holds, or keep the query in 16 bits.
+- **Memory on ingest:** each thread buffers one row group (about 96 MB at 768 dims for QVEC8, 4× for FLOAT input) before it can emit.
+- **Query quantization error:** a QVEC8 query adds its own 8-bit error. If recall needs it, the re-rank can take the FLOAT query at about 1.5× the kernel cost.
