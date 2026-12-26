@@ -4,20 +4,13 @@ Status: proposal, not implemented.
 
 ## Summary
 
-Lean mode keeps only the vertical part of each vector in the index and re-ranks survivors from the table's QVEC8 column. This removes the horizontal part that today duplicates the table.
+Lean mode keeps no vectors in the index. When a search probes a cluster, PDX asks for the cluster's data through its existing `IClusterSource::Acquire`, as it does today for out-of-core indexes, and DuckIR answers from the table's QVEC8 column instead of from index storage. This removes the copy of the vectors that the index holds today, with no change to PDX.
 
-PDX's layouts have a switchpoint between a vertical and a horizontal part:
-
-- **u8 (and f32):** the first 25% of the rotated dimensions are vertical (`PROPORTION_HORIZONTAL_DIM = 0.75` in `GetPDXDimensionSplit`): 192 of 768, 256 of 1024. Lean keeps these 192 bytes per row instead of 768.
-- **u4 (SAQ):** from 640 dimensions (`SAQ_PDX_U8_HEAD_MIN_DIMENSIONS`), a 64-dimension 8-bit head in PCA order is vertical, and the tail chunks are per-row records.
-
-Measured on Cohere (below), the u8 vertical part prunes well and the SAQ head does not, so lean mode builds on the u8 layout.
-
-It works well only when each cluster's rows are contiguous in the table, so row groups are written in cluster order at ingest.
+It works only when each cluster's rows are contiguous in the table, so row groups are written in cluster order at ingest. A cluster of about 256 rows is then about one 256 KB block of codes. Fetching only the rows that survive pruning would save no I/O: survivors are spread over the cluster, so every block of a probed cluster is read either way.
 
 The recommended design has three parts:
 
-- **Search:** prune with the index's partial u8 distance on its vertical part, then compute the full distance of survivors from the table with an 8-bit integer kernel. One distance source fills the top-k heap.
+- **Search:** PDX's search unchanged. Acquire reads the cluster's row range from the table, converts the QVEC8 rows to the index's u8 encoding and PDX layout, and the existing cluster cache keeps the result.
 - **Ingest:** a DuckIR operator buffers a row group's worth of rows, clusters them, and emits them in cluster order. The index clusters each row group again with the same order-independent clustering and derives each cluster's row range.
 - **Per row group:** a row group is lean only if it was written sorted. Other row groups keep full index storage, so trickle inserts and updates degrade gracefully.
 
@@ -25,33 +18,34 @@ Lean mode is opt-in per index, allows one lean index per table, and works alongs
 
 ## Search in lean mode
 
-A lean row group answers a query in four steps, and the top-k heap only ever holds full distances computed from the table.
-
 1. **Rank clusters** by centroid distance, as today.
-2. **Prune** each probed cluster with the index's u8 partial distance on its vertical 25% of rotated dimensions, with PDX's ADSampling test against the current k-th distance.
-3. **Fetch survivors** from the table. A cluster is one contiguous row range, so survivors are read with one range scan of the QVEC8 column (about one 256 KB block per cluster at 768 dims), not with per-row fetches.
-4. **Re-rank** survivors with the full distance from their QVEC8 codes, and update the heap and threshold.
+2. **Acquire** a probed cluster. On a cache hit, the cluster cache returns its bytes, as today. On a miss, DuckIR reads the cluster's row range of the QVEC8 column with a range scan, so deleted and uncommitted rows are filtered as in a normal scan, and writes the rows in the u8 layout that `SaveClusterData` would have written: the row ids, the 192 vertical dimensions in 4-byte groups, then the horizontal dimensions in 64-byte blocks.
+3. **Search** the cluster with PDX's pruning and u8 distances, exactly as today.
 
-The index's partial distance and the table's distance are never added together. The table stores unrotated vectors, and the rotation preserves L2 and inner product, so the table's full distance is directly comparable with the query. Cosine needs the query and rows normalized, as today.
+**Same rotation.** The index must use QVEC8's rotation. Then a QVEC8 code maps to the index's code with one affine map per row, `round((base + step * c - index_base) * index_scale)`, with no float vector in between. With a different rotation, every row must be decoded, un-rotated, rotated again and quantized. PDX can already take a rotation as packed FHT signs (the `ADSamplingPruner` constructor that `ReadRotation` uses), so DuckIR can give the index QVEC8's signs. This holds where both rotate with FHT: on Apple, PDX uses a dense rotation below 384 dimensions, so smaller indexes would keep full storage.
 
-Range scans go through DuckDB's scan, so deleted and uncommitted rows are filtered as in a normal scan. This reuses DuckIR's existing handling of rows invisible to the reader.
+**Index size.** Per row group: centroids (480 × 768 floats, 1.5 MB, or less quantized), each cluster's row range and the u8 base and scale. Today's u8 index holds 772 bytes per row (codes and row id), 95 MB per full row group at 768 dimensions.
 
-## Distances on QVEC8 (done in the QVEC8 PR)
+### Measurement: Acquire from a sorted QVEC8 table
 
-QVEC8 is PDX's LVQ8 encoding: each row has its own base b (its minimum) and step s (its range / 255), its dequantized squared norm ‖x‖², and the sum of its codes Σc. The QVEC8 distance functions already compute on the codes with PDX's kernels, and lean mode re-ranks with the same code:
+Cohere 768-d, 245,760 rows (two row groups, 480 clusters each, about 256 rows per cluster), 100 queries, top-10 recall against exact float. Standalone C++ with PDX's quantizers and SuperKMeans' FHT rotator, and DuckDB 2.0.1 for the table reads.
 
-```
-‖q − x‖² = ‖q‖² + ‖x‖² − 2·q·x
-q·x (FLOAT query)                   = b·Σq + s·Σ q_i·c_i                                 PDX float × u8 dot
-q·x (QVEC8 query, q_i = b_q + s_q·d_i) = N·b·b_q + b·s_q·Σd + b_q·s·Σc + s·s_q·Σ d_i·c_i   PDX int8 × u8 dot
-```
+| u8 index built from | Brute force | n_probe 24 | n_probe 48 |
+| --- | --- | --- | --- |
+| the floats (today) | 0.987 | 0.932 | 0.969 |
+| the QVEC8 rows (lean) | 0.989 | 0.934 | 0.970 |
 
-- **Per query:** prepare it once. A QVEC8 query's codes are shifted to d_i − 128 for PDX's int8 kernel, and 128·Σc is added back.
-- **Per row:** one SIMD dot product over the codes, then a few scalar operations with b, s, ‖x‖² and Σc, all read from the row.
-- **Precision:** with a QVEC8 query the distance is exact on the dequantized query and row, up to float cancellation when the distance is tiny compared with the norms. The only extra error is the query's own 8-bit quantization (top-10 overlap 0.94 with the float query's on hard synthetic data); a FLOAT query avoids it at about 1.5× the cost.
-- **Speed** (200k rows × 768 dims, one thread, M2): 16 ms with a QVEC8 query, 23 ms with a FLOAT query, against 170 ms for DuckDB's `array_distance` on FLOAT[768].
+- **Second rounding:** no recall loss. QVEC8's rotated per-row step (0.9e-3 on average) is finer than the index's global step (1.4e-3 to 1.5e-3).
+- **Conversion on a cache miss,** per cluster of 256 rows already in memory: 30 µs to write the PDX layout (mostly reading the 200 KB of codes), plus 7 µs for the affine code map with the same rotation, or plus 680 µs with a different rotation. At n_probe 24 / 48 over two row groups that is 1.8 / 3.6 ms per query with the same rotation, against 0.4 to 0.7 ms for a search on today's u8 index in memory. **On a hit** in the cluster cache, the converted bytes are reused and the search costs what it costs today.
+- **Reading the table:** a full single-threaded scan computing distances on all 245,760 QVEC8 rows takes 23 ms (0.09 µs per row, about 24 µs per cluster's worth of rows). 48 range scans of 256 rows through SQL take 40 ms, 0.8 ms each, because each scan of the codes column starts work far before its range. Acquire therefore needs a direct row-range read of the column (DuckDB's `ColumnData` scan from a row offset), not a SQL range scan. This is the main open cost.
+- **Unsorted table, or rows appended later:** a cluster's 256 rows then fall in most of the row group's ~360 blocks of codes, so a probe reads nearly the whole row group (the 23 ms scan above for two row groups, on every miss). Such row groups must keep full index storage, which is the per-row-group rule above.
+- **Cold reads** (from disk, with an empty buffer pool) are not measured: macOS needs root to drop the page cache.
 
-## Measurement (phase 2, standalone)
+### Earlier variant: keep the vertical part and re-rank survivors
+
+The first prototype kept the u8 index's vertical 25% (192 bytes per row) in the index, pruned with it, and re-ranked survivors from the table. It pruned well (5 to 7% of probed rows survived, with no recall loss against re-ranking every probed row), but it needs a PDX change to stop the search at the switchpoint, and it saves no I/O against fetching whole clusters from a sorted table. The measurements below are from that variant.
+
+### Measurement of the earlier variant
 
 Cohere wikipedia 768-d, the first 245,760 rows (two row groups of 122,880, 480 clusters each), 100 test queries, cosine (normalized, L2), top-10 recall against exact float. A standalone prototype in C++ (not DuckIR): k-means per row group, the vertical part quantized to 8 bits per dimension, survivors re-ranked from QVEC8 rows stored in cluster order.
 
@@ -68,6 +62,21 @@ Cohere wikipedia 768-d, the first 245,760 rows (two row groups of 122,880, 480 c
 - **QVEC8's error on Cohere:** brute-force top-10 recall is 0.980 with a FLOAT query and 0.978 with a QVEC8 query. Cohere rows have outlier dimensions: their 10 extreme values span 77% of a row's range, so the per-row step is about four times coarser than the rest needs. LVQ8 after a random rotation reaches 0.994 (FLOAT query) and 0.996 (LVQ8 query), and per-dimension 8-bit 0.995. A rotated QVEC8 is an open design choice.
 - Today's DuckIR indexes on the same data (index join, 100 queries, one thread): u8 0.907 / 0.951 and u4 0.916 / 0.963 recall at n_probe 24 / 48, about 0.4 to 0.7 ms per query. Their clustering differs from the prototype's, so recall compares only loosely.
 - Latency of lean search is not measured: the prototype's loops are scalar. A survivor costs about 150 ns to re-rank in memory, so 1,400 to 1,700 survivors add about 0.2 to 0.3 ms per query. Out of core is not measured.
+
+## Distances on QVEC8 (done in the QVEC8 PR)
+
+QVEC8 is PDX's LVQ8 encoding: each row has its own base b (its minimum) and step s (its range / 255), its dequantized squared norm ‖x‖², and the sum of its codes Σc. The QVEC8 distance functions already compute on the codes with PDX's kernels, and lean mode re-ranks with the same code:
+
+```
+‖q − x‖² = ‖q‖² + ‖x‖² − 2·q·x
+q·x (FLOAT query)                   = b·Σq + s·Σ q_i·c_i                                 PDX float × u8 dot
+q·x (QVEC8 query, q_i = b_q + s_q·d_i) = N·b·b_q + b·s_q·Σd + b_q·s·Σc + s·s_q·Σ d_i·c_i   PDX int8 × u8 dot
+```
+
+- **Per query:** prepare it once. A QVEC8 query's codes are shifted to d_i − 128 for PDX's int8 kernel, and 128·Σc is added back.
+- **Per row:** one SIMD dot product over the codes, then a few scalar operations with b, s, ‖x‖² and Σc, all read from the row.
+- **Precision:** with a QVEC8 query the distance is exact on the dequantized query and row, up to float cancellation when the distance is tiny compared with the norms. The only extra error is the query's own 8-bit quantization (top-10 overlap 0.94 with the float query's on hard synthetic data); a FLOAT query avoids it at about 1.5× the cost.
+- **Speed** (200k rows × 768 dims, one thread, M2): 16 ms with a QVEC8 query, 23 ms with a FLOAT query, against 170 ms for DuckDB's `array_distance` on FLOAT[768].
 
 ## Sorting on ingest
 
@@ -138,8 +147,8 @@ Lean mode is an index option, `WITH (storage = 'lean')`, and is refused where it
 
 Each phase ends with a measurement that decides whether the next one is worth building.
 
-1. **8-bit QVEC8 kernel.** Done in the QVEC8 PR, with PDX's LVQ8 kernels. Still to measure: recall on SIFT and Cohere against the float re-rank.
-2. **Lean search on a hand-sorted table.** Sort a table by a helper that returns each row's cluster (`ORDER BY` within row groups), build the index in lean mode, and search with table re-ranking. Gate: recall and latency within agreed margins of today's u4 and u8 indexes, in memory and out of core.
+1. **QVEC8.** Done in the QVEC8 PR: PDX's LVQ8 encoding after a fixed FHT rotation, with distances on the codes. Brute-force recall on Cohere 0.997 (FLOAT query) and 0.994 (QVEC8 query).
+2. **Lean search on a hand-sorted table.** Sort a table by a helper that returns each row's cluster (`ORDER BY` within row groups), build the index in lean mode with QVEC8's rotation, and answer Acquire from the table with a direct row-range read of the QVEC8 column. Gate: recall, and warm and cold latency, within agreed margins of today's u8 index.
 3. **Ingest operator.** `duckir_cluster_sort` with order-independent clustering shared with the index, plus row-group alignment through the batch insert. Gate: over 95% of rows in their cluster's main run on bulk loads.
 4. **Automatic ingest and maintenance.** The optimizer rule, `duckir_vss_reorganize`, the lean/full decision per row group, and tests for inserts, deletes, updates, restart and checkpoints.
 
