@@ -132,7 +132,7 @@ WHERE name LIKE 'duckir_%';
 - **I pulled the latest commits, and now the build fails.** Were any of the
   submodules (e.g., DuckDB) bumped by another maintainer? Then your submodules
   might be out of date; `git status` will show `modified: duckdb (new commits)`.
-  Run `git submodule update --init --recursive` from the repository root.
+  Run `git submodule update --init --recursive` from the DuckIR repository root.
 
 ## Publishing
 
@@ -142,7 +142,7 @@ We currently follow the [pre-release extension](https://duckdb.org/docs/2.0/exte
 
 We document user-visible extension changes in the [CHANGELOG.md](CHANGELOG.md).
 
-### Release process
+### Release Process
 
 DuckIR maintainers can release new versions.
 
@@ -158,7 +158,7 @@ DuckIR maintainers can release new versions.
    ([example](https://github.com/duckdb/community-extensions/pull/3940)).
      - The ReleaseNewVersion workflow, besides the version bump, will mirror any
        other changes made in the
-       [docs/ce](https://github.com/cwida/DuckIR/tree/main/docs/ce) folder. This
+       [docs/community-extensions-mirror](https://github.com/cwida/DuckIR/tree/main/docs/community-extensions-mirror) folder. This
        allows us to keep the source of truth of all of our documentation changes
        in the DuckIR repo, with them automatically applied/copied to the
        upstream [duckir community-extensions directory](https://github.com/duckdb/community-extensions/tree/main/extensions/duckir)
