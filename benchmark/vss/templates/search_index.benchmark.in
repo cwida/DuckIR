@@ -1,0 +1,24 @@
+# name: benchmark/vss/templates/search_index.benchmark.in
+# description: The checkpointed index that the search templates share, over the dataset's first `rows` vectors plus half a row group. The first search benchmark builds it (load), the others attach it (reload)
+# group: [vss]
+
+# Delete this database after changing how DuckIR builds an index: a later local run would search the old index.
+cache_file vss_search_${DATASET}_${rows}_${row_group_size}_${QUANTIZATION}.db
+
+# Attaches the new index again, so that the first benchmark also searches it from storage.
+load
+ATTACH '${BENCHMARK_DIR}/vss_search_${DATASET}_${rows}_${row_group_size}_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${row_group_size});
+USE vss;
+SET checkpoint_threshold = '10GB';
+CREATE TABLE vectors AS FROM dataset.base WHERE id < ${rows} + ${row_group_size} // 2;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
+CHECKPOINT;
+USE memory;
+DETACH vss;
+ATTACH '${BENCHMARK_DIR}/vss_search_${DATASET}_${rows}_${row_group_size}_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${row_group_size});
+USE vss;
+
+reload
+ATTACH '${BENCHMARK_DIR}/vss_search_${DATASET}_${rows}_${row_group_size}_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${row_group_size});
+USE vss;

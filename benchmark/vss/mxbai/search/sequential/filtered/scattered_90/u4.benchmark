@@ -1,0 +1,8 @@
+# name: benchmark/vss/mxbai/search/sequential/filtered/scattered_90/u4.benchmark
+# description: filtered search on 9 of every 10 rows (rowid % 10 < 9), one statement per query, with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=mxbai
+QUANTIZATION=u4
+FILTER=rowid % 10 < 9

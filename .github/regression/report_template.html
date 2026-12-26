@@ -19,7 +19,7 @@ h3 { font-size: 16px; font-weight: 600; margin: 24px 0 4px; }
 .faster { color: var(--faster); }
 
 .appbar { position: sticky; top: 0; z-index: 1; background: #fff; border-bottom: 1px solid var(--border); }
-.appbar .controls { max-width: 900px; margin: 0 auto; padding: 8px 16px; }
+.appbar .controls { align-items: center; max-width: 900px; margin: 0 auto; padding: 8px 16px; }
 .controls { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 12px 0; font-size: 13px; color: var(--muted); }
 .controls label { display: flex; align-items: center; gap: 8px; }
 .buttons { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -48,10 +48,17 @@ th:last-child, td:last-child { padding-right: 0; }
 td.change { font-weight: 600; }
 .values, td { font-variant-numeric: tabular-nums; }
 
-svg { display: block; width: 100%; }
+td.left, th.left { text-align: left; }
+tr.drop td { background: #fdf3f2; }
+.badge { color: var(--slower); font-weight: 600; }
+#filter label { flex-wrap: wrap; }
+#chart, #overview { overflow-x: auto; }
+
+svg { display: block; width: 100%; min-width: 640px; }
 svg text { font-size: 12px; fill: var(--muted); }
 svg text.name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--text); }
 svg text.folder { font-weight: 600; fill: var(--text); }
+svg tspan.dataset { font-weight: 400; fill: var(--muted); }
 svg text.slower { fill: var(--slower); }
 svg text.faster { fill: var(--faster); }
 #tooltip { position: fixed; pointer-events: none; display: none; background: #fff; border: 1px solid var(--border);
@@ -70,10 +77,13 @@ svg text.faster { fill: var(--faster); }
 </main>
 <div id="tooltip"></div>
 <script type="text/csv" id="samples">/*__SAMPLES_CSV__*/</script>
+<script type="text/csv" id="recalls">/*__RECALLS_CSV__*/</script>
 <script>
 const NOISE = 0.03, LIMIT = 0.10;
+// Recall changes are absolute: a drop of 0.5 points fails the check. Identical builds differ by less than 0.1 points.
+const RECALL_LIMIT = 0.005;
 // A folder at one thread count fails the gate when the geomean of its medians rises by LIMIT: test_runner.py's own gate,
-// but on all runs instead of the initial ones, and without its 50 ms limit.
+// but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
 // The five ranges of the relative change, which together hold every benchmark.
 // color: of its bars and dots; alert: its count is coloured too.
 const RANGES = [
@@ -84,8 +94,13 @@ const RANGES = [
   { title: 'Improvements', sub: `≥ ${LIMIT * 100}% speedup`, color: 'faster', alert: true, test: () => true },
 ];
 const rangeOf = change => RANGES.find(range => range.test(change));
-// path: the selected folder, e.g. 'vss/delete'; '' shows everything.
-const state = { threads: null, diff: 'relative', view: 'bars', path: '' };
+// path: the selected folder, e.g. 'vss/search'. An empty dataset or path shows everything.
+const state = { metric: 'speed', threads: null, diff: 'relative', view: 'bars', dataset: '', path: '' };
+// benchmark/<suite>/<dataset>/<folder>/<quantization>.benchmark; the shown folder keeps the suite, e.g. vss/insert.
+const parse = benchmark => {
+  const [, suite, dataset, ...below] = benchmark.replace(/\.benchmark$/, '').split('/'), path = [suite, ...below];
+  return { dataset, folder: path.slice(0, -1).join('/'), quantization: path.at(-1), name: path.join('/') };
+};
 
 const median = values => {
   const sorted = [...values].sort((a, b) => a - b), mid = sorted.length >> 1;
@@ -106,11 +121,9 @@ const fmtShown = v => relative() ? fmtPercent(v) : fmtDiff(v);
 const results = new Map(), failed = [];
 for (const line of document.getElementById('samples').textContent.trim().split('\n').slice(1)) {
   const [benchmark, threads, side, seconds] = line.split(',');
-  const name = benchmark.replace(/^benchmark\/|\.benchmark$/g, ''), key = `${threads}|${name}`;
-  if (side === 'failed') { failed.push({ threads: +threads, name }); continue; }
-  // path: the benchmark's folder below benchmark/, e.g. vss/insert.
-  if (!results.has(key)) results.set(key, { threads: +threads, name, path: name.replace(/\/[^/]*$/, ''),
-    base: [], pr: [] });
+  const key = `${threads}|${benchmark}`;
+  if (side === 'failed') { failed.push({ ...parse(benchmark), threads: +threads }); continue; }
+  if (!results.has(key)) results.set(key, { ...parse(benchmark), threads: +threads, base: [], pr: [] });
   results.get(key)[side].push(+seconds);
 }
 for (const r of results.values()) {
@@ -118,29 +131,55 @@ for (const r of results.values()) {
   r.change = r.prMedian / r.baseMedian - 1;
   r.range = rangeOf(r.change);
 }
+// One recall per benchmark, from the CSV rows: benchmark, side, recall. A failed one has one row with the side failed.
+const recalls = new Map(), failedRecalls = [];
+for (const line of document.getElementById('recalls').textContent.trim().split('\n').slice(1)) {
+  const [benchmark, side, recall] = line.split(',');
+  if (side === 'failed') { failedRecalls.push(parse(benchmark)); continue; }
+  if (!recalls.has(benchmark)) recalls.set(benchmark, parse(benchmark));
+  recalls.get(benchmark)[side] = +recall;
+}
+for (const r of recalls.values()) {
+  r.change = Math.round((r.pr - r.base) * 1e4) / 1e4;
+  r.color = r.change <= -RECALL_LIMIT ? 'slower' : r.change >= RECALL_LIMIT ? 'faster' : 'same';
+}
+const fmtRecall = recall => `${(recall * 100).toFixed(2)}%`;
+const fmtPoints = change => `${sign(change, 0.00005)}${Math.abs(change * 100).toFixed(2)}`;
+
 const threadCounts = [...new Set([...results.values(), ...failed].map(r => r.threads))].sort((a, b) => a - b);
-const folders = [...new Set([...results.values()].map(r => r.path))].sort();
 state.threads = threadCounts[0];
 const under = (path, prefix) => !prefix || path === prefix || path.startsWith(prefix + '/');
+const isSelected = r => (!state.dataset || r.dataset === state.dataset) && under(r.folder, state.path);
+// The rows of each folder of each dataset.
+const groupsOf = rows => {
+  const groups = new Map();
+  for (const r of rows) {
+    const key = `${r.folder}|${r.dataset}`;
+    if (!groups.has(key)) groups.set(key, { folder: r.folder, dataset: r.dataset, rows: [] });
+    groups.get(key).rows.push(r);
+  }
+  return [...groups.keys()].sort().map(key => groups.get(key));
+};
 
 // A button group; a click sets state[key] to the button's value.
 const buttons = (key, options, label = option => option) => `<span class="buttons">${options.map(option =>
   `<button data-key="${key}" data-value="${option}" aria-pressed="${String(state[key]) === String(option)}">${label(option)}</button>`).join('')}</span>`;
 
+const value = (title, number, sub, color = '') =>
+  `<div class="value"><div class="title">${title}</div><div class="number ${color}">${number}</div><div class="sub">${sub}</div></div>`;
+const failedTable = rows => rows.length ? `<h3>Failed</h3><table>
+  ${rows.map(r => `<tr><td>${r.dataset}</td><td class="mono left">${r.name}</td></tr>`).join('')}</table>` : '';
+
 function renderOverview(rows) {
   const gmBase = geomean(rows.map(r => r.baseMedian)), gmPr = geomean(rows.map(r => r.prMedian));
   const gmRange = rangeOf(gmPr / gmBase - 1);
-  const value = (title, number, sub, color) =>
-    `<div class="value"><div class="title">${title}</div><div class="number ${color}">${number}</div><div class="sub">${sub}</div></div>`;
   const changed = rows.filter(r => r.range.color !== 'same').sort((a, b) => b.change - a.change);
-  const failedNames = failed.filter(f => f.threads === state.threads).map(f => f.name);
-  const gates = folders.map(folder => {
-    const own = rows.filter(r => r.path === folder);
-    return { folder, base: geomean(own.map(r => r.baseMedian)), pr: geomean(own.map(r => r.prMedian)) };
-  }).filter(g => g.pr / g.base - 1 >= LIMIT);
+  const failedRows = failed.filter(r => r.threads === state.threads);
+  const gates = groupsOf(rows).map(g => ({ ...g, base: geomean(g.rows.map(r => r.baseMedian)),
+    pr: geomean(g.rows.map(r => r.prMedian)) })).filter(g => g.pr / g.base - 1 >= LIMIT);
   document.getElementById('overview').innerHTML = `<div class="values">
     ${gates.length ? value('Failed gates', gates.length, `geomean ≥ +${LIMIT * 100}%`, 'slower') : ''}
-    ${failedNames.length ? value('Failed', failedNames.length, 'see the job logs', 'slower') : ''}
+    ${failedRows.length ? value('Failed', failedRows.length, 'see the job logs', 'slower') : ''}
     ${rows.length ? value('Geomean change', relative() ? fmtPercent(gmPr / gmBase - 1) : fmtDiff(gmPr - gmBase),
       `${fmtTime(gmBase)} → ${fmtTime(gmPr)}`, gmRange.alert ? gmRange.color : '') : ''}
     ${RANGES.map(range => {
@@ -149,34 +188,66 @@ function renderOverview(rows) {
     }).join('')}
     </div>
     ${gates.length ? `<h3>Failed geomean gates</h3><table>
-      <tr><th>Folder</th><th>Base</th><th>PR</th><th>Change</th></tr>
-      ${gates.map(g => `<tr><td class="mono">${g.folder}/</td><td>${fmtTime(g.base)}</td><td>${fmtTime(g.pr)}</td>
+      <tr><th>Dataset</th><th class="left">Folder</th><th>Base</th><th>PR</th><th>Change</th></tr>
+      ${gates.map(g => `<tr><td>${g.dataset}</td><td class="mono left">${g.folder}</td><td>${fmtTime(g.base)}</td><td>${fmtTime(g.pr)}</td>
         <td class="change slower">${fmtShown(relative() ? g.pr / g.base - 1 : g.pr - g.base)}</td></tr>`).join('')}
     </table>` : ''}
     ${changed.length ? `<h3>Outside ±${NOISE * 100}%</h3><table>
-      <tr><th>Benchmark</th><th>Base</th><th>PR</th><th>Change</th></tr>
-      ${changed.map(r => `<tr><td class="mono">${r.name}</td><td>${fmtTime(r.baseMedian)}</td><td>${fmtTime(r.prMedian)}</td>
+      <tr><th>Dataset</th><th class="left">Benchmark</th><th>Base</th><th>PR</th><th>Change</th></tr>
+      ${changed.map(r => `<tr><td>${r.dataset}</td><td class="mono left">${r.name}</td><td>${fmtTime(r.baseMedian)}</td><td>${fmtTime(r.prMedian)}</td>
         <td class="change ${r.range.color}">${fmtShown(shown(r))}</td></tr>`).join('')}
     </table>` : ''}
-    ${failedNames.length ? `<h3>Failed</h3><table>${failedNames.map(name => `<tr><td class="mono">${name}</td></tr>`).join('')}</table>` : ''}`;
+    ${failedTable(failedRows)}`;
 }
 
-// One row of buttons per level of the selected path, plus one for the level below it.
+// The recall view: how many searches moved by RECALL_LIMIT, then one row per search, the moved ones first.
+function renderRecall() {
+  const all = [...recalls.values()], count = color => all.filter(r => r.color === color).length;
+  const points = RECALL_LIMIT * 100, drops = count('slower'), gains = count('faster');
+  document.getElementById('overview').innerHTML = `<div class="values">
+    ${failedRecalls.length ? value('Failed', failedRecalls.length, 'see the job logs', 'slower') : ''}
+    ${value('Drops', drops, `≥ ${points} points lower`, drops ? 'slower' : '')}
+    ${value('Unchanged', count('same'), `within ±${points} points`)}
+    ${value('Gains', gains, `≥ ${points} points higher`, gains ? 'faster' : '')}
+    </div>
+    ${failedTable(failedRecalls)}`;
+  const order = ['slower', 'faster', 'same'];
+  const rows = all.filter(isSelected).sort((a, b) => order.indexOf(a.color) - order.indexOf(b.color));
+  document.getElementById('chart').innerHTML = `<table>
+    <tr><th>Dataset</th><th class="left">Benchmark</th><th class="left">Quantization</th><th>Base</th><th>PR</th>
+      <th>Change (points)</th></tr>
+    ${rows.map(r => `<tr class="${r.color === 'slower' ? 'drop' : ''}"><td>${r.dataset}</td><td class="mono left">${r.folder}</td>
+      <td class="mono left">${r.quantization}</td><td>${fmtRecall(r.base)}</td><td>${fmtRecall(r.pr)}</td>
+      <td class="${r.color === 'same' ? '' : `change ${r.color}`}">${fmtPoints(r.change)}</td></tr>`).join('')}
+    </table>`;
+}
+
+// The datasets, then the folders: a button group per level of the selected path, plus one for the level below it.
 function renderFilter() {
-  const selected = state.path ? state.path.split('/') : [];
-  const rows = [];
-  for (let depth = 0; depth <= selected.length; depth++) {
-    const prefix = selected.slice(0, depth).join('/');
+  const all = [...(state.metric === 'speed' ? results : recalls).values()];
+  const datasets = [...new Set(all.map(r => r.dataset))].sort();
+  if (!datasets.includes(state.dataset)) state.dataset = '';
+  const folders = [...new Set(all.filter(r => !state.dataset || r.dataset === state.dataset).map(r => r.folder))].sort();
+  if (!folders.some(folder => under(folder, state.path))) state.path = '';
+  const group = (key, options) => `<span class="buttons">${options.map(([option, label, pressed]) =>
+    `<button data-key="${key}" data-value="${option}" aria-pressed="${pressed}">${label}</button>`).join('')}</span>`;
+  const path = state.path ? state.path.split('/') : [], levels = [];
+  for (let depth = 0; depth <= path.length; depth++) {
+    const prefix = path.slice(0, depth).join('/');
     const below = folders.filter(folder => under(folder, prefix) && folder !== prefix);
-    if (!below.length) break;
     const children = [...new Set(below.map(folder => folder.split('/')[depth]))];
-    const options = ['', ...children].map(child => [prefix, child].filter(Boolean).join('/'));
-    const pressed = selected.slice(0, depth + 1).join('/');
-    rows.push(`<label>Folder <span class="buttons">${options.map(option =>
-      `<button data-key="path" data-value="${option}" aria-pressed="${option === pressed}">${option === prefix ? 'All'
-        : option.split('/').pop() + '/'}</button>`).join('')}</span></label>`);
+    if (!children.length) break;
+    // An only child is always selected, so that the level below it shows.
+    if (children.length === 1 && path.length === depth) path.push(children[0]);
+    const pressed = path.slice(0, depth + 1).join('/');
+    levels.push(group('path', [...(children.length > 1 ? [[prefix, 'All', pressed === prefix]] : []), ...children.map(child => {
+      const option = [prefix, child].filter(Boolean).join('/');
+      return [option, child, pressed === option];
+    })]));
   }
-  document.getElementById('filter').innerHTML = rows.join('');
+  document.getElementById('filter').innerHTML = `
+    <label>Dataset ${group('dataset', [['', 'All', !state.dataset], ...datasets.map(d => [d, d, state.dataset === d])])}</label>
+    <label>Folder ${levels.join('')}</label>`;
 }
 
 // One row per benchmark, grouped by folder, on a shared axis: a bar for the median change, or a dot per run.
@@ -184,18 +255,20 @@ function renderChart(rows) {
   const dots = state.view === 'dots';
   const extent = rows.flatMap(r => dots ? [...r.base, ...r.pr].map(s => Math.abs(shown(r, s))) : [Math.abs(shown(r))]);
   const limit = Math.max(relative() ? LIMIT * 1.2 : 1e-6, ...extent) * 1.1;
-  const W = 900, left = 190, right = 60, top = 22, rowH = 30;
+  const W = 900, left = 60, right = 60, top = 22, rowH = 30;
   const x = v => left + (W - left - right) * (v + limit) / (2 * limit);
   const circles = (r, runs, y, color) => runs.map(s => `<circle cx="${x(shown(r, s))}" cy="${y}" r="3" fill="var(--${color})" fill-opacity=".6"/>`).join('');
   let y = top, marks = '';
-  for (const folder of folders.filter(folder => under(folder, state.path))) {
-    marks += `<text class="folder" y="${y + 18}">${folder}/</text>`;
+  for (const group of groupsOf(rows)) {
+    // The white background keeps the gridlines out of the folder's name.
+    marks += `<rect width="${W}" y="${y}" height="${rowH}" fill="#fff"/>
+      <text class="folder" y="${y + 18}">${group.folder} <tspan class="dataset">${group.dataset}</tspan></text>`;
     y += rowH;
-    for (const r of rows.filter(r => r.path === folder)) {
+    for (const r of group.rows) {
       const end = x(shown(r)), color = r.range.color;
-      marks += `<g data-tip="${r.name}: ${fmtTime(r.baseMedian)} → ${fmtTime(r.prMedian)}">
+      marks += `<g data-tip="${r.dataset} ${r.name}: ${fmtTime(r.baseMedian)} → ${fmtTime(r.prMedian)}">
         <rect width="${W}" y="${y}" height="${rowH}" fill="transparent"/>
-        <text class="name" y="${y + 19}">${r.name}</text>
+        <text class="name" y="${y + 19}">${r.quantization}</text>
         ${dots ? `${circles(r, r.base, y + 10, 'same')}${circles(r, r.pr, y + 21, color === 'same' ? 'text' : color)}
           <line x1="${end}" x2="${end}" y1="${y + 15}" y2="${y + 27}" stroke="var(--text)" stroke-width="2"/>`
         : `<rect x="${Math.min(x(0), end)}" y="${y + 9}" width="${Math.max(Math.abs(end - x(0)), 1)}" height="12" fill="var(--${color})"/>`}
@@ -215,14 +288,22 @@ function renderChart(rows) {
 }
 
 function render() {
+  const speed = state.metric === 'speed', drops = [...recalls.values()].filter(r => r.color === 'slower').length;
+  const alerts = [[drops, drops === 1 ? 'drop' : 'drops'], [failedRecalls.length, 'failed']].filter(([n]) => n);
+  const badge = alerts.map(([n, label]) => ` <span class="badge">${n} ${label}</span>`).join('');
+  // PRs whose run predates the recall check have no recall to show.
+  const hasRecall = recalls.size + failedRecalls.length > 0;
   document.getElementById('controls').innerHTML = `
-    <label>Threads ${buttons('threads', threadCounts)}</label>
+    ${hasRecall ? buttons('metric', ['speed', 'recall'], metric => metric === 'speed' ? 'Speed' : `Recall${badge}`) : ''}
+    ${speed ? `<label>Threads ${buttons('threads', threadCounts)}</label>
     <label>Change ${buttons('diff', ['relative', 'absolute'])}</label>
-    <label>Show ${buttons('view', ['bars', 'dots'], view => view === 'bars' ? 'median' : 'every run')}</label>`;
+    <label>Show ${buttons('view', ['bars', 'dots'], view => view === 'bars' ? 'median' : 'every run')}</label>`
+    : 'Recall@10 of 1,000 queries on 90,000 rows'}`;
+  renderFilter();
+  if (!speed) return renderRecall();
   const rows = [...results.values()].filter(r => r.threads === state.threads);
   renderOverview(rows);
-  renderFilter();
-  renderChart(rows.filter(r => under(r.path, state.path)));
+  renderChart(rows.filter(isSelected));
 }
 
 document.addEventListener('click', event => {

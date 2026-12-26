@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/create/f32.benchmark
+# description: create with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/create.benchmark.in
+DATASET=mxbai
+QUANTIZATION=f32

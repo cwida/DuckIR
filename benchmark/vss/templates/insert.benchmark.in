@@ -1,0 +1,30 @@
+# name: benchmark/vss/templates/insert.benchmark.in
+# description: INSERT plus sync that grows an indexed table of the first 40% of the dataset's first `rows` vectors to all of them, both plus half a row group: the insert fills the open row group (appended to its mirror) and adds new row groups (built)
+# group: [vss]
+
+name Insert and sync DUCKIR_VSS ${QUANTIZATION}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/${DATASET}/sizes.benchmark.in
+
+load
+ATTACH '${BENCHMARK_DIR}/${DATASET}.duckdb' AS dataset (READ_ONLY);
+ATTACH '${BENCHMARK_DIR}/vss_writes_${DATASET}.db' AS vss (ROW_GROUP_SIZE ${row_group_size});
+USE vss;
+SET checkpoint_threshold = '10GB';
+CREATE OR REPLACE TABLE vectors AS FROM dataset.base WHERE id < ${rows} * 2 // 5 + ${row_group_size} // 2;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
+
+run
+INSERT INTO vectors FROM dataset.base WHERE id >= ${rows} * 2 // 5 + ${row_group_size} // 2 AND id < ${rows} + ${row_group_size} // 2;
+CALL duckir_vss_sync_index('vectors_index');
+
+cleanup
+CREATE OR REPLACE TABLE vectors AS FROM dataset.base WHERE id < ${rows} * 2 // 5 + ${row_group_size} // 2;
+CREATE INDEX vectors_index ON vectors USING DUCKIR_VSS (embedding) WITH (quantization = '${QUANTIZATION}', seed = 0);
+CALL duckir_vss_sync_index('vectors_index');
