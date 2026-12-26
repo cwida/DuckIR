@@ -5,50 +5,29 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/storage/data_table.hpp"
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/storage/table/row_group.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_lean.hpp"
 #include "index/vss/vss_module.hpp"
-#include "pdx/common.hpp"
-#include "pdx/indexes/cluster.hpp"
 #include "index/vss/vss_qvec8.hpp"
 
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <numeric>
+#include <cstring>
+#include <memory>
 
 namespace duckdb {
 
-// Lean mode prototype: reads a cluster's row range of a QVEC8 column from the table.
-
-// Reads rows [row_start, row_start + count) of the columns `column_ids` that are visible to `transaction` into
-// `result`, which must hold count rows. DuckDB's bulk row fetch: deleted rows are left out.
-static void FetchRowRange(DuckTransaction &transaction, DataTable &table, const vector<StorageIndex> &column_ids,
-                          const row_t row_start, const idx_t count, DataChunk &result, ColumnFetchState &fetch_state) {
-	Vector row_ids(LogicalType::ROW_TYPE, count);
-	auto data = reinterpret_cast<row_t *>(FlatVector::GetDataMutable(row_ids));
-	for (idx_t i = 0; i < count; i++) {
-		data[i] = row_start + static_cast<row_t>(i);
-	}
-	table.Fetch(transaction, result, column_ids, row_ids, count, fetch_state);
-}
-
-//------------------------------------------------------------------------------
-// VSSLeanSource
-//------------------------------------------------------------------------------
-
-VSSLeanSource::VSSLeanSource(Allocator &allocator_p, StorageIndex column_p, const idx_t num_dimensions_p,
-                             const bool is_normalized_p)
+VSSLeanSource::VSSLeanSource(Allocator &allocator_p, StorageIndex column_p, const idx_t num_dimensions_p)
     : allocator(allocator_p), column(std::move(column_p)), num_dimensions(num_dimensions_p),
-      is_normalized(is_normalized_p) {
+      rotation(QVec8Rotation::Create(num_dimensions_p)) {
 }
+
+VSSLeanSource::~VSSLeanSource() = default;
 
 std::atomic<bool> VSSLeanSource::drop_clusters {false};
 
@@ -56,265 +35,221 @@ void VSSLeanSource::SetTable(DataTable &table_p) {
 	table = &table_p;
 }
 
-// The factor that normalizes a row whose dequantized values have squared norm squared_norm (1 without normalization)
-static float NormalizeFactor(const bool is_normalized, const float squared_norm) {
-	return is_normalized && squared_norm > 0 ? 1.0f / std::sqrt(squared_norm) : 1.0f;
+uint32_t VSSLeanSource::GetNumStoredChunks(const idx_t num_dimensions) {
+	const idx_t kept_dimensions = (num_dimensions + 3) / 4;
+	return static_cast<uint32_t>((kept_dimensions + PDX::SAQ_CHUNK_SIZE - 1) / PDX::SAQ_CHUNK_SIZE);
 }
 
-// Lean reads see every committed row and every deleted one: a QVEC8 value never changes in place (an UPDATE of it is
-// a delete and an insert, since it holds an array), and a filled cluster serves every transaction, also those that
-// still see a row another one deleted. Searches apply each reader's snapshot before ranking.
-static TableRangeScanner MakeLeanScanner(DataTable &table, Allocator &allocator, const StorageIndex &column,
-                                         const idx_t num_dimensions, const std::vector<VSSRowRange> &ranges) {
-	return TableRangeScanner(table, allocator, {column, StorageIndex()},
-	                         {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE},
-	                         TransactionData(MAX_TRANSACTION_ID, VisibilityBound::AllCommitted()), ranges,
-	                         DeletedScanType::INCLUDE_ALL_DELETED);
-}
-
-VSSLeanSource::QuantizationParams VSSLeanSource::ComputeParams(const std::vector<uint32_t> &row_ids) {
-	std::vector<VSSRowRange> ranges;
-	for (const auto row_id : row_ids) {
-		if (!ranges.empty() && ranges.back().end == static_cast<row_t>(row_id)) {
-			ranges.back().end++;
-		} else {
-			ranges.push_back({static_cast<row_t>(row_id), static_cast<row_t>(row_id) + 1});
-		}
+// TEMP experiment: rows, fetches and 256 KiB blocks of codes per query
+#include <cstdlib>
+#include <mutex>
+#include <set>
+static std::mutex exp_lock;
+static std::set<uint64_t> exp_blocks;
+static uint64_t exp_rows = 0, exp_calls = 0, exp_blocks_total = 0, exp_queries = 0;
+void LeanExperimentEndQuery() {
+	std::lock_guard<std::mutex> g(exp_lock);
+	exp_blocks_total += exp_blocks.size();
+	exp_blocks.clear();
+	exp_queries++;
+	if (exp_queries % 100 == 0 && std::getenv("LEAN_STATS")) {
+		fprintf(stderr, "LEANSTATS rows/query %.1f calls/query %.1f blocks/query %.1f\n", double(exp_rows) / 100,
+		        double(exp_calls) / 100, double(exp_blocks_total) / 100);
+		exp_rows = exp_calls = exp_blocks_total = 0;
 	}
-	// Every row's codes span 0 to 255 (QVEC8's step is its range / 255), so its values span base to base + 255 * step
-	auto scanner = MakeLeanScanner(*table.load(), allocator, column, num_dimensions, ranges);
-	float lo = NumericLimits<float>::Maximum();
-	float hi = NumericLimits<float>::Minimum();
+}
+static void CountExperiment(const uint32_t *row_ids, idx_t count, idx_t num_dimensions) {
+	std::lock_guard<std::mutex> g(exp_lock);
+	exp_rows += count;
+	exp_calls++;
+	for (idx_t i = 0; i < count; i++) {
+		const uint64_t rg = row_ids[i] / 122880, off = row_ids[i] % 122880;
+		exp_blocks.insert((rg << 32) | (off * num_dimensions / 262144));
+	}
+}
+
+// The base, step and squared norm of FACTOR_BLOCK_SIZE rows from a multiple of it
+struct VSSLeanSource::FactorBlock {
+	// The rows of the block the table held when it was read
+	idx_t count = 0;
+	float base[FACTOR_BLOCK_SIZE];
+	float step[FACTOR_BLOCK_SIZE];
+	float squared_norm[FACTOR_BLOCK_SIZE];
+};
+
+// Reads the block with one scan of the three fields: a fetch of single rows would decode a whole vector of each
+// compressed field per row. Every row the table holds, deleted ones included, as FetchQVec8Codes reads them.
+shared_ptr<const VSSLeanSource::FactorBlock> VSSLeanSource::ReadFactorBlock(DataTable &data_table,
+                                                                           const idx_t block_index) const {
+	auto block = make_shared_ptr<FactorBlock>();
+	const auto first_row = static_cast<row_t>(block_index * FACTOR_BLOCK_SIZE);
+	const std::vector<VSSRowRange> ranges {{first_row, first_row + static_cast<row_t>(FACTOR_BLOCK_SIZE)}};
+	StorageIndex factors(column.GetPrimaryIndex(),
+	                     {StorageIndex(QVec8Type::BASE_INDEX), StorageIndex(QVec8Type::STEP_INDEX),
+	                      StorageIndex(QVec8Type::SQUARED_NORM_INDEX)});
+	TableRangeScanner scanner(data_table, allocator, {std::move(factors), StorageIndex()},
+	                          {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE},
+	                          TransactionData(MAX_TRANSACTION_ID, VisibilityBound::AllCommitted()), ranges,
+	                          DeletedScanType::INCLUDE_ALL_DELETED);
 	while (scanner.Next()) {
-		const QVec8VectorReader reader(scanner.chunk.data[0]);
-		for (idx_t i = 0; i < scanner.sel_count; i++) {
-			QVec8Row row;
-			if (!reader.GetRow(scanner.sel.IsSet() ? scanner.sel.get_index(i) : i, row)) {
-				continue;
-			}
-			const float factor = NormalizeFactor(is_normalized, row.squared_norm);
-			lo = std::min(lo, row.base * factor);
-			hi = std::max(hi, (row.base + 255.0f * row.step) * factor);
+		auto &entries = StructVector::GetEntries(scanner.chunk.data[0]);
+		UnifiedVectorFormat base, step, squared_norm;
+		entries[QVec8Type::BASE_INDEX].ToUnifiedFormat(scanner.chunk.size(), base);
+		entries[QVec8Type::STEP_INDEX].ToUnifiedFormat(scanner.chunk.size(), step);
+		entries[QVec8Type::SQUARED_NORM_INDEX].ToUnifiedFormat(scanner.chunk.size(), squared_norm);
+		const auto row_ids = FlatVector::GetData<row_t>(scanner.chunk.data[1]);
+		for (idx_t sel_idx = 0; sel_idx < scanner.sel_count; sel_idx++) {
+			const idx_t i = scanner.sel.IsSet() ? scanner.sel.get_index(sel_idx) : sel_idx;
+			const auto offset = static_cast<idx_t>(row_ids[i] - first_row);
+			// A NULL value has no index entry, so nothing fetches it
+			block->base[offset] = UnifiedVectorFormat::GetData<float>(base)[base.sel->get_index(i)];
+			block->step[offset] = UnifiedVectorFormat::GetData<float>(step)[step.sel->get_index(i)];
+			block->squared_norm[offset] =
+			    UnifiedVectorFormat::GetData<float>(squared_norm)[squared_norm.sel->get_index(i)];
+			block->count = MaxValue(block->count, offset + 1);
 		}
 	}
-	const float range = hi - lo;
-	return {lo, range > 0 ? 255.0f / range : 1.0f};
+	return std::move(block);
 }
 
-void VSSLeanSource::SetParams(const row_t row_start, const QuantizationParams params_p) {
-	lock_guard<mutex> guard(lock);
-	params[row_start] = params_p;
-}
-
-void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, const idx_t num_embeddings,
-                                char *const dst) {
-	QuantizationParams quantization;
+// The block that holds row_id, read again if the table held fewer rows when it was read
+shared_ptr<const VSSLeanSource::FactorBlock> VSSLeanSource::GetFactorBlock(DataTable &data_table,
+                                                                          const row_t row_id) {
+	const idx_t block_index = static_cast<idx_t>(row_id) / FACTOR_BLOCK_SIZE;
+	const idx_t offset = static_cast<idx_t>(row_id) % FACTOR_BLOCK_SIZE;
 	{
-		lock_guard<mutex> guard(lock);
-		const auto it = params.find(row_start);
-		if (it == params.end()) {
-			throw InternalException("DuckIR VSS: a lean row group has no quantization parameters");
-		}
-		quantization = it->second;
-	}
-	const idx_t n = num_dimensions;
-	const auto row_ids = reinterpret_cast<const uint32_t *>(dst);
-	// The cluster's rows in row id order (usually already), as row ranges
-	std::vector<uint32_t> order(num_embeddings);
-	std::iota(order.begin(), order.end(), 0);
-	if (!std::is_sorted(row_ids, row_ids + num_embeddings)) {
-		std::vector<uint64_t> keys(num_embeddings);
-		for (idx_t i = 0; i < num_embeddings; i++) {
-			keys[i] = (static_cast<uint64_t>(row_ids[i]) << 32) | i;
-		}
-		std::sort(keys.begin(), keys.end());
-		for (idx_t i = 0; i < num_embeddings; i++) {
-			order[i] = static_cast<uint32_t>(keys[i]);
+		const lock_guard<mutex> guard(factor_lock);
+		if (block_index < factor_blocks.size() && factor_blocks[block_index] &&
+		    offset < factor_blocks[block_index]->count) {
+			return factor_blocks[block_index];
 		}
 	}
-	std::vector<VSSRowRange> ranges;
-	for (const auto position : order) {
-		const auto row_id = static_cast<row_t>(row_ids[position]);
-		if (!ranges.empty() && ranges.back().end == row_id) {
-			ranges.back().end++;
-		} else {
-			ranges.push_back({row_id, row_id + 1});
-		}
+	auto block = ReadFactorBlock(data_table, block_index);
+	const lock_guard<mutex> guard(factor_lock);
+	if (block_index >= factor_blocks.size()) {
+		factor_blocks.resize(block_index + 1);
 	}
-	// Each row's codes go straight to PDX's compact u8 layout: the vertical dimensions in groups of
-	// U8_INTERLEAVE_SIZE, each group's rows one after the other, then the horizontal dimensions in blocks of H_DIM_SIZE
-	const auto split = PDX::GetPDXDimensionSplit(static_cast<uint32_t>(n));
-	const idx_t vertical = split.vertical_dimensions;
-	D_ASSERT(vertical % PDX::U8_INTERLEAVE_SIZE == 0 && (n - vertical) % PDX::H_DIM_SIZE == 0);
-	uint8_t *const data = reinterpret_cast<uint8_t *>(dst) + num_embeddings * sizeof(uint32_t);
-	uint8_t *const horizontal = data + num_embeddings * vertical;
-	std::vector<bool> filled(num_embeddings, false);
-	auto row_codes = make_unsafe_uniq_array_uninitialized<uint8_t>(n);
-	auto scanner = MakeLeanScanner(*table.load(), allocator, column, num_dimensions, ranges);
-	idx_t next = 0;
-	while (scanner.Next()) {
-		const QVec8VectorReader reader(scanner.chunk.data[0]);
-		const auto scanned_row_ids = FlatVector::GetData<row_t>(scanner.chunk.data[1]);
-		for (idx_t i = 0; i < scanner.sel_count; i++) {
-			const idx_t chunk_row = scanner.sel.IsSet() ? scanner.sel.get_index(i) : i;
-			const auto row_id = scanned_row_ids[chunk_row];
-			while (next < num_embeddings && static_cast<row_t>(row_ids[order[next]]) < row_id) {
-				next++;
-			}
-			if (next == num_embeddings || static_cast<row_t>(row_ids[order[next]]) != row_id) {
-				continue;
-			}
-			QVec8Row row;
-			if (!reader.GetRow(chunk_row, row)) {
-				continue;
-			}
-			// code' = round((factor * (base + step * c) - index_base) * index_scale) = floor(a + b * c)
-			const float factor = NormalizeFactor(is_normalized, row.squared_norm);
-			const float a = (row.base * factor - quantization.base) * quantization.scale + 0.5f;
-			const float b = row.step * factor * quantization.scale;
-			uint8_t *__restrict const codes = row_codes.get();
-			const uint8_t *__restrict const source = row.codes;
-			for (idx_t d = 0; d < n; d++) {
-				const float v = std::min(std::max(a + b * static_cast<float>(source[d]), 0.0f), 255.0f);
-				codes[d] = static_cast<uint8_t>(static_cast<int32_t>(v));
-			}
-			const idx_t r = order[next];
-			for (idx_t d = 0; d < vertical; d += PDX::U8_INTERLEAVE_SIZE) {
-				memcpy(data + d * num_embeddings + r * PDX::U8_INTERLEAVE_SIZE, codes + d, PDX::U8_INTERLEAVE_SIZE);
-			}
-			for (idx_t d = vertical; d < n; d += PDX::H_DIM_SIZE) {
-				memcpy(horizontal + (d - vertical) * num_embeddings + r * PDX::H_DIM_SIZE, codes + d, PDX::H_DIM_SIZE);
-			}
-			filled[r] = true;
-		}
+	factor_blocks[block_index] = block;
+	return block;
+}
+
+namespace {
+// The rows FetchRows returns: factors copied from the factor blocks, codes copied, or pointed at in the one fetch of
+// them that holds all rows
+struct LVQ8RowsBuffer {
+	LVQ8RowsBuffer(const idx_t count) : base(count), step(count), squared_norm(count), present(count, 1) {
 	}
-	// Rows the table no longer holds (a checkpoint dropped them once no transaction could see them) get zero codes:
-	// no search ranks them
-	for (idx_t r = 0; r < num_embeddings; r++) {
-		if (filled[r]) {
+	std::vector<float> base;
+	std::vector<float> step;
+	std::vector<float> squared_norm;
+	std::vector<uint8_t> present;
+	std::vector<uint8_t> codes;
+	DataChunk codes_chunk;
+};
+} // namespace
+
+// Reads the codes and row ids of row_ids (at most STANDARD_VECTOR_SIZE) into chunk, in their order, leaving out rows
+// the table does not hold. Every row the table holds, deleted ones included (FORCE_FETCH): a QVEC8 value never changes
+// in place (an UPDATE of it is a delete and an insert, since it holds an array), and an index serves every
+// transaction, also those that still see a row another one deleted. Searches apply each reader's snapshot before
+// ranking.
+static void FetchQVec8Codes(DataTable &table, Allocator &allocator, const StorageIndex &column,
+                            const idx_t num_dimensions, const uint32_t *row_ids, const idx_t count, DataChunk &chunk) {
+	D_ASSERT(count <= STANDARD_VECTOR_SIZE);
+	StorageIndex codes(column.GetPrimaryIndex(), {StorageIndex(QVec8Type::CODES_INDEX)});
+	codes.SetPushdownExtract();
+	chunk.Initialize(allocator, {LogicalType::ARRAY(LogicalType::UTINYINT, num_dimensions), LogicalType::ROW_TYPE});
+	Vector row_id_vector(LogicalType::ROW_TYPE, count);
+	auto data = FlatVector::GetDataMutable<row_t>(row_id_vector);
+	for (idx_t i = 0; i < count; i++) {
+		data[i] = static_cast<row_t>(row_ids[i]);
+	}
+	ColumnFetchState fetch_state;
+	fetch_state.fetch_type = FetchType::FORCE_FETCH;
+	table.GetRowGroupCollection()->Fetch(TransactionData(MAX_TRANSACTION_ID, VisibilityBound::AllCommitted()), chunk,
+	                                     {std::move(codes), StorageIndex()}, row_id_vector, count, fetch_state);
+}
+
+void VSSLeanSource::FetchRows(const uint32_t *row_ids, const idx_t count, PDX::LVQ8Rows &out) {
+	auto &data_table = *table.load();
+	CountExperiment(row_ids, count, num_dimensions); // TEMP
+	auto buffer = std::make_shared<LVQ8RowsBuffer>(count);
+	shared_ptr<const FactorBlock> block;
+	for (idx_t i = 0; i < count; i++) {
+		const idx_t offset = row_ids[i] % FACTOR_BLOCK_SIZE;
+		if (!block || row_ids[i] / FACTOR_BLOCK_SIZE != row_ids[i - 1] / FACTOR_BLOCK_SIZE) {
+			block = GetFactorBlock(data_table, static_cast<row_t>(row_ids[i]));
+		}
+		if (offset >= block->count) {
+			buffer->present[i] = 0;
 			continue;
 		}
-		for (idx_t d = 0; d < vertical; d += PDX::U8_INTERLEAVE_SIZE) {
-			memset(data + d * num_embeddings + r * PDX::U8_INTERLEAVE_SIZE, 0, PDX::U8_INTERLEAVE_SIZE);
+		buffer->base[i] = block->base[offset];
+		buffer->step[i] = block->step[offset];
+		buffer->squared_norm[i] = block->squared_norm[offset];
+	}
+	for (idx_t start = 0; start < count; start += STANDARD_VECTOR_SIZE) {
+		const idx_t batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - start);
+		auto &chunk = buffer->codes_chunk;
+		chunk.Destroy();
+		FetchQVec8Codes(data_table, allocator, column, num_dimensions, row_ids + start, batch, chunk);
+		auto &codes = ArrayVector::GetChildMutable(chunk.data[0]);
+		codes.Flatten(chunk.size() * num_dimensions);
+		const auto fetched_codes = FlatVector::GetData<uint8_t>(codes);
+		// Usually all rows in one fetch: out points at its codes
+		if (batch == count && chunk.size() == count) {
+			out.codes = fetched_codes;
+			break;
 		}
-		for (idx_t d = vertical; d < n; d += PDX::H_DIM_SIZE) {
-			memset(horizontal + (d - vertical) * num_embeddings + r * PDX::H_DIM_SIZE, 0, PDX::H_DIM_SIZE);
-		}
-	}
-}
-
-//------------------------------------------------------------------------------
-// duckir_lean_read_benchmark(table, column, starts, count, mode): reads `count` rows from each start with
-// DuckDB's bulk row fetch (mode 'fetch') or with a table scan from the vector holding the start (mode 'scan'), and
-// returns the microseconds and the rows each read. Prototype only.
-//------------------------------------------------------------------------------
-
-struct LeanReadBenchmarkBindData : public TableFunctionData {
-	DataTable *table = nullptr;
-	PhysicalIndex column {0};
-	LogicalType type;
-	vector<idx_t> starts;
-	idx_t count = 0;
-	string mode;
-};
-
-struct LeanReadBenchmarkState : public GlobalTableFunctionState {
-	bool done = false;
-};
-
-static unique_ptr<FunctionData> LeanReadBenchmarkBind(ClientContext &context, TableFunctionBindInput &input,
-                                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result = make_uniq<LeanReadBenchmarkBindData>();
-	auto &table_entry = Catalog::GetEntry<TableCatalogEntry>(
-	    context, QualifiedName(Identifier(""), Identifier(""), Identifier(input.inputs[0].GetValue<string>())));
-	result->table = &table_entry.GetStorage();
-	auto &column = table_entry.GetColumn(Identifier(input.inputs[1].GetValue<string>()));
-	result->column = column.Physical();
-	result->type = column.Type();
-	for (auto &start : ListValue::GetChildren(input.inputs[2])) {
-		result->starts.push_back(start.GetValue<idx_t>());
-	}
-	result->count = input.inputs[3].GetValue<idx_t>();
-	result->mode = input.inputs[4].GetValue<string>();
-	if (result->mode != "fetch" && result->mode != "scan") {
-		throw BinderException("mode must be 'fetch' or 'scan'");
-	}
-	names.emplace_back("microseconds");
-	return_types.push_back(LogicalType::DOUBLE);
-	names.emplace_back("rows_read");
-	return_types.push_back(LogicalType::UBIGINT);
-	names.emplace_back("checksum");
-	return_types.push_back(LogicalType::UBIGINT);
-	return std::move(result);
-}
-
-static unique_ptr<GlobalTableFunctionState> LeanReadBenchmarkInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<LeanReadBenchmarkState>();
-}
-
-static uint64_t Checksum(Vector &vector, const idx_t count) {
-	uint64_t sum = 0;
-	if (QVec8Type::Is(vector.GetType())) {
-		auto &codes = ArrayVector::GetChild(StructVector::GetEntries(vector)[QVec8Type::CODES_INDEX]);
-		const auto n = QVec8Type::GetNumDimensions(vector.GetType());
-		const auto data = FlatVector::GetData(codes);
-		for (idx_t i = 0; i < count * n; i++) {
-			sum += data[i];
-		}
-	}
-	return sum;
-}
-
-static void LeanReadBenchmarkExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<LeanReadBenchmarkState>();
-	if (state.done) {
-		return;
-	}
-	auto &bind = data_p.bind_data->Cast<LeanReadBenchmarkBindData>();
-	uint64_t rows_read = 0;
-	uint64_t checksum = 0;
-	const auto begin = std::chrono::steady_clock::now();
-	vector<StorageIndex> column_ids {StorageIndex(bind.column.index)};
-	if (bind.mode == "fetch") {
-		auto &transaction = DuckTransaction::Get(context, bind.table->db);
-		ColumnFetchState fetch_state;
-		DataChunk chunk;
-		chunk.Initialize(context, {bind.type}, bind.count);
-		for (auto start : bind.starts) {
-			chunk.Reset();
-			FetchRowRange(transaction, *bind.table, column_ids, static_cast<row_t>(start), bind.count, chunk,
-			              fetch_state);
-			rows_read += chunk.size();
-			checksum += Checksum(chunk.data[0], chunk.size());
-		}
-	} else {
-		DataChunk chunk;
-		chunk.Initialize(context, {bind.type});
-		auto &transaction = DuckTransaction::Get(context, bind.table->db);
-		ScanOptions options(transaction);
-		for (auto start : bind.starts) {
-			TableScanState scan_state;
-			scan_state.Initialize(column_ids);
-			bind.table->GetRowGroupCollection()->InitializeScanWithOffset(QueryContext(context), scan_state.table_state,
-			                                                              column_ids, start, start + bind.count);
-			while (true) {
-				chunk.Reset();
-				scan_state.table_state.Scan(options, chunk);
-				if (chunk.size() == 0) {
-					break;
-				}
-				chunk.Flatten();
-				rows_read += chunk.size();
-				checksum += Checksum(chunk.data[0], chunk.size());
+		buffer->codes.resize(count * num_dimensions);
+		const auto fetched_row_ids = FlatVector::GetData<row_t>(chunk.data[1]);
+		// The fetch keeps the order of row_ids
+		idx_t next = start;
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			for (; static_cast<row_t>(row_ids[next]) != fetched_row_ids[i]; next++) {
+				buffer->present[next] = 0;
 			}
+			memcpy(buffer->codes.data() + next * num_dimensions, fetched_codes + i * num_dimensions, num_dimensions);
+			next++;
+		}
+		for (; next < start + batch; next++) {
+			buffer->present[next] = 0;
+		}
+		out.codes = buffer->codes.data();
+	}
+	out.base = buffer->base.data();
+	out.step = buffer->step.data();
+	out.squared_norm = buffer->squared_norm.data();
+	out.present = buffer->present.data();
+	out.keep_alive = std::move(buffer);
+}
+
+void VSSLeanSource::ReadEmbeddings(const row_t *row_ids, const idx_t count, float *out) {
+	PDX::LVQ8Rows rows;
+	std::vector<uint32_t> ids(row_ids, row_ids + count);
+	FetchRows(ids.data(), count, rows);
+	for (idx_t i = 0; i < count; i++) {
+		float *row = out + i * num_dimensions;
+		if (rows.present && !rows.present[i]) {
+			throw InternalException("DuckIR VSS: the table no longer holds a row of a lean row group");
+		}
+		DequantizeCodes(rows.base[i], rows.step[i], rows.codes + i * num_dimensions, num_dimensions, row);
+		if (rotation) {
+			rotation->Unrotate(row, row);
 		}
 	}
-	const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
-	output.data[0].Append(Value::DOUBLE(us));
-	output.data[1].Append(Value::UBIGINT(rows_read));
-	output.data[2].Append(Value::UBIGINT(checksum));
-	output.CheckCardinality(1);
-	state.done = true;
+}
+
+void LeanExperimentEndQuery();
+unique_ptr<float[]> VSSLeanSource::RotateQuery(const float *normalized_query) const {
+	LeanExperimentEndQuery(); // TEMP: counts the previous query
+	auto query = make_uniq_array<float>(num_dimensions);
+	if (rotation) {
+		rotation->Rotate(normalized_query, query.get());
+	} else {
+		memcpy(query.get(), normalized_query, num_dimensions * sizeof(float));
+	}
+	return query;
 }
 
 //------------------------------------------------------------------------------
@@ -394,23 +329,13 @@ static void LeanClusterOrderExecute(ClientContext &context, TableFunctionInput &
 }
 
 void VSSModule::RegisterLeanPrototype(ExtensionLoader &loader) {
-	TableFunction function("duckir_lean_read_benchmark",
-	                       FunctionSignature()
-	                           .AddPositionalOnly("table_name", LogicalType::VARCHAR)
-	                           .AddPositionalOnly("column_name", LogicalType::VARCHAR)
-	                           .AddPositionalOnly("starts", LogicalType::LIST(LogicalType::UBIGINT))
-	                           .AddPositionalOnly("count", LogicalType::UBIGINT)
-	                           .AddPositionalOnly("mode", LogicalType::VARCHAR),
-	                       LeanReadBenchmarkExecute, LeanReadBenchmarkBind, LeanReadBenchmarkInit);
-	loader.RegisterFunction(CreateTableFunctionInfo(std::move(function)));
 	TableFunction cluster_order("duckir_lean_cluster_order",
 	                            FunctionSignature().AddPositionalOnly("index_name", LogicalType::VARCHAR),
 	                            LeanClusterOrderExecute, LeanClusterOrderBind, LeanClusterOrderInit);
 	loader.RegisterFunction(CreateTableFunctionInfo(std::move(cluster_order)));
-
 	ExtensionOption option(
-	    "[HIDDEN] Lean mode prototype: whether searches drop each cluster filled from the table when they "
-	    "release it, so that every probe reads the table (default: false).",
+	    "[HIDDEN] Whether searches drop each paged cluster when they release it, so that every probe reads it "
+	    "again (default: false).",
 	    LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(false), SetScope::GLOBAL, /*is_debug_p=*/true,
 	    /*is_deprecated_p=*/false);
 	option.supports_global = true;

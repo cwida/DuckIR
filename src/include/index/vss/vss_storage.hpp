@@ -188,35 +188,16 @@ public:
 	bool IsClusterCached(uint32_t cluster_id) const override;
 	const char *AcquireSketch(uint32_t cluster_id) override;
 	void ReleaseSketch(uint32_t cluster_id) override;
+	// A lean index's rows, from the table
+	void FetchRows(uint32_t cluster_id, const uint32_t *row_ids, size_t count, PDX::LVQ8Rows &out) override;
+	void SetLeanSource(VSSLeanSource &source) {
+		lean_source = &source;
+	}
 
 	uint64_t GetInMemorySizeInBytes() const;
 
-	// Lean mode prototype: a miss fills the cluster from the table rows [row_start, row_start + row_count)
-	void SetLeanSource(VSSLeanSource &source, row_t row_start, idx_t row_count);
-	// The home holds each cluster's row ids only, not its codes (VSSWrapperParallel::WriteIndex), and ends with the
-	// lean tail. Gives the tail's parameters to the lean source.
-	void SetLeanLayout(idx_t home_bytes);
-	// The u8 base and scale a lean home ends with, and a marker
-	static void WriteLeanTail(std::ostream &out, const VSSLeanSource::QuantizationParams &params);
-	static constexpr uint32_t LEAN_TAIL_MARKER = 0x4E41454C; // "LEAN"
-	static constexpr idx_t LEAN_TAIL_SIZE = 2 * sizeof(float) + sizeof(uint32_t);
-	bool IsLeanLayout() const {
-		return lean_layout;
-	}
-	// Writes the stream the index would have written: the resident data, each cluster filled from the table, the
-	// sketches
-	void WriteFullIndex(const PDX::IPDXIndex &resident_index, std::ostream &out);
-
 private:
 	optional_ptr<VSSLeanSource> lean_source;
-	bool lean_layout = false;
-	idx_t lean_home_bytes = 0;
-	// The codes the home leaves out, before the sketch data
-	idx_t lean_omitted_bytes = 0;
-	// Where a cluster's row ids are in the home, from the start of the cluster data
-	idx_t GetIdsOffset(idx_t offset) const;
-	row_t lean_row_start = 0;
-	idx_t lean_row_count = 0;
 
 	// duckir_vss_enable_cluster_cache_tiers: the access counts halve every ACQUIRES_PER_CLUSTER_BETWEEN_DECAYS acquires
 	// per cluster,

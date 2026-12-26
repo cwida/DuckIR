@@ -394,9 +394,15 @@ public:
 	// Syncs the index with the table if it is out of date, then returns the shared lock a search holds while it runs.
 	unique_ptr<StorageLockKey> SyncAndLockForSearch(ClientContext &context, DataTable &table);
 
-	// Lean mode prototype: see VSSWrapper::GetClusterOrder
+	// Lean mode: see VSSWrapper::GetClusterOrder
 	void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const {
 		vss_wrapper->GetClusterOrder(result);
+	}
+
+	// Of a lean index, the query in the rotation of the rows its searches fetch (PDX::TopKHeap::fetched_rows_query),
+	// from the query PreprocessEmbeddings normalized in place; null otherwise
+	unique_ptr<float[]> CreateLeanQuery(const float *normalized_query) const {
+		return vss_wrapper->lean_source ? vss_wrapper->lean_source->RotateQuery(normalized_query) : nullptr;
 	}
 
 	bool HasUnindexedRows() const {

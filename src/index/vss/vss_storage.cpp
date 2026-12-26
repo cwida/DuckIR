@@ -1,5 +1,4 @@
 #include "index/vss/vss_storage.hpp"
-#include "index/vss/vss_lean.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
@@ -271,79 +270,6 @@ void VSSClusterCache::MoveHomeToPersistedChain(const VSSBlockChain &chain_p) {
 	chain = &chain_p;
 }
 
-void VSSClusterCache::SetLeanSource(VSSLeanSource &source, const row_t row_start, const idx_t row_count) {
-	lean_source = &source;
-	lean_row_start = row_start;
-	lean_row_count = row_count;
-}
-
-idx_t VSSClusterCache::GetIdsOffset(const idx_t offset) const {
-	return lean_layout ? offset / (index->GetNumDimensions() + sizeof(uint32_t)) * sizeof(uint32_t) : offset;
-}
-
-void VSSClusterCache::WriteLeanTail(std::ostream &out, const VSSLeanSource::QuantizationParams &params) {
-	char tail[LEAN_TAIL_SIZE];
-	memcpy(tail, &params.base, sizeof(float));
-	memcpy(tail + sizeof(float), &params.scale, sizeof(float));
-	const uint32_t marker = LEAN_TAIL_MARKER;
-	memcpy(tail + 2 * sizeof(float), &marker, sizeof(uint32_t));
-	out.write(tail, static_cast<std::streamsize>(LEAN_TAIL_SIZE));
-}
-
-void VSSClusterCache::SetLeanLayout(const idx_t home_bytes) {
-	D_ASSERT(lean_source);
-	lean_layout = true;
-	lean_home_bytes = home_bytes;
-	idx_t cluster_bytes = 0;
-	for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
-		cluster_bytes += index->GetClusterDataRange(cluster).second;
-	}
-	lean_omitted_bytes = cluster_bytes / (index->GetNumDimensions() + sizeof(uint32_t)) * index->GetNumDimensions();
-	char tail[LEAN_TAIL_SIZE];
-	ReadFromHome(home_bytes - LEAN_TAIL_SIZE - cluster_data_start, LEAN_TAIL_SIZE, tail);
-	uint32_t marker;
-	memcpy(&marker, tail + 2 * sizeof(float), sizeof(uint32_t));
-	if (marker != LEAN_TAIL_MARKER) {
-		throw IOException("DuckIR VSS: a lean row group's storage does not end with its quantization parameters");
-	}
-	VSSLeanSource::QuantizationParams params;
-	memcpy(&params.base, tail, sizeof(float));
-	memcpy(&params.scale, tail + sizeof(float), sizeof(float));
-	lean_source->SetParams(lean_row_start, params);
-}
-
-void VSSClusterCache::WriteFullIndex(const PDX::IPDXIndex &resident_index, std::ostream &out) {
-	std::string buffer(cluster_data_start, '\0');
-	if (temporary_chain) {
-		temporary_chain->ReadRange(buffer_manager, 0, cluster_data_start, &buffer[0]);
-	} else {
-		reader.ReadRange(*chain, 0, cluster_data_start, &buffer[0]);
-	}
-	out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-	std::vector<std::pair<uint64_t, uint32_t>> order;
-	for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
-		if (resident_index.GetClusterDataRange(cluster).second > 0) {
-			order.emplace_back(resident_index.GetClusterDataRange(cluster).first, cluster);
-		}
-	}
-	std::sort(order.begin(), order.end());
-	idx_t cluster_bytes = 0;
-	for (const auto &entry : order) {
-		const auto size = resident_index.GetClusterDataRange(entry.second).second;
-		const char *data = Acquire(entry.second);
-		out.write(data, static_cast<std::streamsize>(size));
-		Release(entry.second);
-		cluster_bytes += size;
-	}
-	const idx_t home_bytes = lean_home_bytes - LEAN_TAIL_SIZE;
-	const idx_t sketch_start = cluster_data_start + cluster_bytes - lean_omitted_bytes;
-	if (home_bytes > sketch_start) {
-		std::string sketches(home_bytes - sketch_start, '\0');
-		ReadFromHome(cluster_bytes - lean_omitted_bytes, sketches.size(), &sketches[0]);
-		out.write(sketches.data(), static_cast<std::streamsize>(sketches.size()));
-	}
-}
-
 void VSSClusterCache::BindIndex(const PDX::IPDXIndex &index_p, const idx_t cluster_data_start_p) {
 	index = &index_p;
 	cluster_data_start = cluster_data_start_p;
@@ -435,16 +361,7 @@ const char *VSSClusterCache::Acquire(const uint32_t cluster_id) {
 			}
 			auto new_block = buffer_manager.Allocate(MemoryTag::EXTENSION, range.second, /*can_destroy=*/true);
 			SetEvictionQueue(cluster, new_block);
-			if (lean_layout) {
-				// The row ids from the index, the codes from the table (u8 clusters: N + 4 bytes per row)
-				const idx_t num_embeddings = range.second / (index->GetNumDimensions() + sizeof(uint32_t));
-				ReadFromHome(GetIdsOffset(range.first), num_embeddings * sizeof(uint32_t),
-				             char_ptr_cast(new_block.GetDataMutable()));
-				lean_source->FillCluster(lean_row_start, lean_row_count, num_embeddings,
-				                         char_ptr_cast(new_block.GetDataMutable()));
-			} else {
-				ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
-			}
+			ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
 			cluster.block = new_block.GetBlockHandle();
 			cluster.pinned_block = std::move(new_block);
 		}
@@ -463,6 +380,13 @@ void VSSClusterCache::Release(const uint32_t cluster_id) {
 			cluster.block.reset();
 		}
 	}
+}
+
+void VSSClusterCache::FetchRows(uint32_t, const uint32_t *row_ids, const size_t count, PDX::LVQ8Rows &out) {
+	if (!lean_source) {
+		throw InternalException("DuckIR VSS: a search fetched rows of an index that is not lean");
+	}
+	lean_source->FetchRows(row_ids, count, out);
 }
 
 // Without pinning it: DuckDB may evict it right after, so this is a hint.
@@ -493,8 +417,7 @@ const char *VSSClusterCache::AcquireSketch(const uint32_t cluster_id) {
 			}
 			auto new_block = buffer_manager.Allocate(MemoryTag::EXTENSION, range.second, /*can_destroy=*/true);
 			SetSketchEvictionQueue(cluster, new_block);
-			ReadFromHome(lean_layout ? range.first - lean_omitted_bytes : range.first, range.second,
-			             char_ptr_cast(new_block.GetDataMutable()));
+			ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
 			cluster.sketch_block = new_block.GetBlockHandle();
 			cluster.pinned_sketch_block = std::move(new_block);
 		}

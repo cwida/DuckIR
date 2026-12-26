@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_lean.test
-# description: Lean mode prototype: an index with lean = true fills probed clusters from the table's QVEC8 rows, keeps no codes for a row group sorted by cluster, and returns the same rows after checkpoints, restarts, deletes and inserts
+# description: Lean mode: an index with lean = true keeps a quarter of the dimensions of closed row groups, ranks the rows that survive them on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
 # group: [types]
 
 require duckir
@@ -16,6 +16,9 @@ statement ok
 SET duckir_vss_enable_cluster_paging = true;
 
 statement ok
+SET duckir_vss_enable_cluster_paging_counters = true;
+
+statement ok
 SET duckir_vss_n_probe = 0;
 
 statement ok
@@ -23,30 +26,49 @@ SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Three closed row groups (IVF)
 statement ok
-CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(64)]::QVEC8(64) AS qv FROM range(12288) t(i);
+CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(256)]::QVEC8(256) AS qv FROM range(12288) t(i);
 
 statement ok
-CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(64)]::FLOAT[64] AS emb FROM range(5) t(id);
+CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(256)]::FLOAT[256] AS emb FROM range(5) t(id);
 
 statement error
-CREATE INDEX bad ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'f32');
+CREATE INDEX bad ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'u8');
 ----
-needs quantization 'u8'
+needs quantization 'u4'
 
 statement ok
-CREATE INDEX l0 ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
-
-statement ok
-CREATE TABLE l.ts AS SELECT t.* FROM l.t t JOIN duckir_lean_cluster_order('l0') o ON t.rowid = o.row_id ORDER BY o.sort_key, o.row_id;
+CREATE TABLE l.ts AS SELECT * FROM l.t;
 
 statement ok
 CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
 
-# The clustering does not depend on row order: each cluster of the sorted table is one row range
+statement ok
+CREATE INDEX full_index ON l.t USING DUCKIR_VSS (qv) WITH (quantization = 'u4', seed = 1);
+
+# The lean index reads fewer bytes per probed cluster than the full one, with the same clusters
+statement ok
+SET duckir_vss_lean_drop_clusters = true;
+
+statement ok
+SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
+
+statement ok
+SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
+
 query I
-SELECT count(*) FILTER (WHERE sort_key IS DISTINCT FROM prev) = count(DISTINCT sort_key) FROM (SELECT sort_key, lag(sort_key) OVER (ORDER BY row_id) AS prev FROM duckir_lean_cluster_order('ls'));
+SELECT (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'ls') * 2 <
+       (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'full_index');
 ----
 true
+
+statement ok
+SET duckir_vss_lean_drop_clusters = false;
+
+statement ok
+SET duckir_vss_enable_cluster_paging_counters = false;
+
+statement ok
+DROP INDEX l.full_index;
 
 query I
 SELECT avg(len(list_intersect(r.ids, b.ids))) >= 9 FROM
@@ -59,7 +81,28 @@ query II nosort lean
 SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
 
-# Every probe reads the table: the same rows
+# A build that DuckDB splits over several tasks appends to a lean row group after it was paged, which rebuilds the
+# row group from the table: the same rows
+statement ok
+CREATE TABLE l.tp AS SELECT * FROM l.t;
+
+statement ok
+PRAGMA verify_parallelism;
+
+statement ok
+CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+
+statement ok
+PRAGMA disable_verify_parallelism;
+
+query II nosort lean
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.tp ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+----
+
+statement ok
+DROP TABLE l.tp;
+
+# Every probe reads its cluster again: the same rows
 statement ok
 SET duckir_vss_lean_drop_clusters = true;
 
@@ -138,7 +181,7 @@ SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER 
 
 # An UPDATE of the QVEC8 column is a delete and an insert: the row moves to a new row group, with its new value
 statement ok
-UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(64)]::QVEC8(64) WHERE id = 4242;
+UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(256)]::QVEC8(256) WHERE id = 4242;
 
 query I
 SELECT rowid >= 12288 FROM l.ts WHERE id = 4242;
@@ -146,7 +189,7 @@ SELECT rowid >= 12288 FROM l.ts WHERE id = 4242;
 true
 
 query I
-SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(64)]::FLOAT[64]) LIMIT 1;
+SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(256)]::FLOAT[256]) LIMIT 1;
 ----
 4242
 
@@ -198,7 +241,7 @@ SET duckir_vss_lean_drop_clusters = false;
 
 # Inserts land in a new row group, which keeps full storage
 statement ok
-INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(64) FROM l.q;
+INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(256) FROM l.q;
 
 query I
 SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 1) WHERE id = 100000 + qid;

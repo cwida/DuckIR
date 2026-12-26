@@ -98,8 +98,8 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		if (!enable_cluster_paging) {
 			throw InvalidInputException("DuckIR VSS index option 'lean' needs duckir_vss_enable_cluster_paging");
 		}
-		vss_wrapper->lean_source = make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]),
-		                                                    num_dimensions, vss_wrapper->IsNormalized());
+		vss_wrapper->lean_source =
+		    make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]), num_dimensions);
 	}
 	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
 	if (!persistence_info.IsValid()) {
@@ -179,7 +179,7 @@ unique_ptr<StorageLockKey> VSSIndex::SyncAndLockForSearch(ClientContext &context
 	Value drop_clusters;
 	VSSLeanSource::drop_clusters = context.TryGetCurrentSetting(VSSLeanSource::DROP_CLUSTERS_SETTING, drop_clusters) &&
 	                               !drop_clusters.IsNull() && drop_clusters.GetValue<bool>();
-	// Before a sync, which may rebuild a lean row group from the table
+	// Before a sync, which may rebuild a lean row group from the table, and the search
 	if (vss_wrapper->lean_source) {
 		vss_wrapper->lean_source->SetTable(table);
 	}

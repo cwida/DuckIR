@@ -1,44 +1,43 @@
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
-#include <atomic>
-#include <vector>
+#include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/vector.hpp"
 #include "duckdb/storage/storage_index.hpp"
-#include "duckdb/transaction/transaction_data.hpp"
+#include "pdx/indexes/ivf_core.hpp"
+
+#include <atomic>
+#include <cstdint>
 
 namespace duckdb {
 
-class DataTable;
 class Allocator;
+class DataTable;
+class QVec8Rotation;
 
-// Lean mode prototype (the `lean` index option): a probed cluster of a u8 index on a QVEC8 column is filled from the
-// table's QVEC8 rows instead of from the index's own storage. The index uses QVEC8's rotation, so a QVEC8 code maps to
-// the index's code with one affine map per row.
+// Lean mode (the `lean` index option): an SAQ index on a QVEC8 column keeps only its first chunks, a quarter of the
+// dimensions (PDX's SetSavedSAQChunks). PDX ranks the rows that survive them on their QVEC8 values, which this source
+// reads from the table (PDX's IClusterSource::FetchRows).
 class VSSLeanSource {
 public:
-	VSSLeanSource(Allocator &allocator, StorageIndex column, idx_t num_dimensions, bool is_normalized);
+	VSSLeanSource(Allocator &allocator, StorageIndex column, idx_t num_dimensions);
+	~VSSLeanSource();
 
-	struct QuantizationParams {
-		float base;
-		float scale;
-	};
 	// The table to read, set before a build or a search. The index's table does not change.
 	void SetTable(DataTable &table);
-	bool HasTable() const {
-		return table.load() != nullptr;
-	}
-	// The u8 index's base and scale for the rows `row_ids` (ascending), as PDX computes them in the build: the minimum
-	// and maximum of all its rotated, normalized values, which here are the dequantized QVEC8 codes. The rows the index
-	// holds give the index's own values; deleted rows count, as for the build.
-	QuantizationParams ComputeParams(const std::vector<uint32_t> &row_ids);
-	// The base and scale a lean row group stored (VSSWrapperParallel::WriteIndex), which its fills use.
-	void SetParams(row_t row_start, QuantizationParams params);
 
-	// dst holds the cluster's num_embeddings row ids (as the index stored them), and receives after them the cluster's
-	// u8 codes in PDX's compact layout, as SaveClusterData writes them. row_start: the row group's first row.
-	void FillCluster(row_t row_start, idx_t row_count, idx_t num_embeddings, char *dst);
+	// The SAQ chunks a lean index of num_dimensions keeps: a quarter of the dimensions, in whole chunks
+	static uint32_t GetNumStoredChunks(idx_t num_dimensions);
+
+	// The rows row_ids as LVQ8, as IClusterSource::FetchRows returns them
+	void FetchRows(const uint32_t *row_ids, idx_t count, PDX::LVQ8Rows &out);
+	// The rows row_ids as floats, un-rotated: to rebuild a lean row group's index, which cannot be loaded fully
+	void ReadEmbeddings(const row_t *row_ids, idx_t count, float *out);
+
+	// The query in QVEC8's rotation, as PDX ranks fetched rows (TopKHeap::fetched_rows_query). normalized_query:
+	// normalized if the index normalizes.
+	unique_ptr<float[]> RotateQuery(const float *normalized_query) const;
 
 	// Whether every paged index, lean or not, drops a cluster on release (duckir_vss_lean_drop_clusters), to measure
 	// misses. Set by each search.
@@ -47,13 +46,21 @@ public:
 	static constexpr const char *DROP_CLUSTERS_SETTING = "duckir_vss_lean_drop_clusters";
 
 private:
+	// Rows per factor block
+	static constexpr idx_t FACTOR_BLOCK_SIZE = 2048;
+	struct FactorBlock;
+	shared_ptr<const FactorBlock> ReadFactorBlock(DataTable &table, idx_t block_index) const;
+	shared_ptr<const FactorBlock> GetFactorBlock(DataTable &table, row_t row_id);
+
 	Allocator &allocator;
 	const StorageIndex column;
 	const idx_t num_dimensions;
-	const bool is_normalized;
-	mutex lock;
 	std::atomic<DataTable *> table {nullptr};
-	unordered_map<row_t, QuantizationParams> params;
+	unique_ptr<QVec8Rotation> rotation;
+	// The base, step and squared norm of the table's rows, in blocks of FACTOR_BLOCK_SIZE rows read on first use.
+	// Fetching only the codes of a row is cheap, and a row's values never change in place.
+	mutex factor_lock;
+	std::vector<shared_ptr<const FactorBlock>> factor_blocks;
 };
 
 } // namespace duckdb

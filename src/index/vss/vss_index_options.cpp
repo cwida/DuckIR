@@ -180,6 +180,10 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 	if (lean_opt != options.end()) {
 		lean = lean_opt->second.GetValue<bool>();
 	}
+	// A lean index keeps a prefix of SAQ's chunks
+	if (lean && quantization_opt == options.end()) {
+		quantization = PDX::Quantization::SAQ;
+	}
 
 	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean);
 }

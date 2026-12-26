@@ -46,6 +46,8 @@ public:
 		index = &guard->index;
 		// Preprocess the query embedding.
 		index->PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
+		lean_query = index->CreateLeanQuery(bind_data.query_embedding.get());
+		top_k_heap.fetched_rows_query = lean_query.get();
 		ranking_query = index->EncodeQueryForRanking(preprocessed_query_embedding.get());
 		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
 
@@ -91,6 +93,7 @@ public:
 	const unique_ptr<float[]> preprocessed_query_embedding;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
+	unique_ptr<float[]> lean_query;
 
 	// Top-k heap shared by the searches of all row groups (and threads).
 	PDX::TopKHeap top_k_heap {/*thread_safe=*/true};

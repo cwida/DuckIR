@@ -491,6 +491,7 @@ public:
 	const unique_ptr<float[]> query;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
+	unique_ptr<float[]> lean_query;
 	PDX::TopKHeap heap;
 	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
 
@@ -638,6 +639,8 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	state.ranking_query = search.index.EncodeQueryForRanking(state.query.get());
 
 	state.heap.Clear();
+	state.lean_query = search.index.CreateLeanQuery(state.raw_query.get());
+	state.heap.fetched_rows_query = state.lean_query.get();
 	state.search_cursors.clear();
 	// The indexes built on the fly have no sketches
 	state.sketch_query_table =

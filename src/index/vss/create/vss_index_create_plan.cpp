@@ -49,11 +49,12 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 	const auto lean = create_index.info->options.find(VSSIndexOptions::LEAN);
 	if (lean != create_index.info->options.end() && lean->second.GetValue<bool>()) {
 		const auto quantization = create_index.info->options.find(VSSIndexOptions::QUANTIZATION);
-		if (!QVec8Type::Is(arr_type) || !QVec8Rotation::IsRotated(arr_dims) ||
+		if (!QVec8Type::Is(arr_type) || arr_dims < PDX::SAQ_MIN_DIMENSIONS ||
 		    (quantization != create_index.info->options.end() &&
-		     !StringUtil::CIEquals(quantization->second.ToString(), "u8"))) {
-			throw BinderException("DuckIR VSS index option 'lean' needs quantization 'u8' on a QVEC8(N) column whose N "
-			                      "is a multiple of 32 from 64");
+		     !StringUtil::CIEquals(quantization->second.ToString(), "u4"))) {
+			throw BinderException("DuckIR VSS index option 'lean' needs quantization 'u4' on a QVEC8(N) column with "
+			                      "N at least %d",
+			                      PDX::SAQ_MIN_DIMENSIONS);
 		}
 	}
 
