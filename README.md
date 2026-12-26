@@ -72,7 +72,7 @@ Click [here](https://shell.duckdb.org/#queries=v0,INSTALL-duckir-FROM-community~
     ```
 
 2. Load the extension. Either:
-     - (*Recommended*) Install and load the community extension:
+     - (*Recommended*) Install (or [update](https://duckdb.org/docs/2.0/sql/statements/update_extensions)) and load the [community extension](https://duckdb.org/community_extensions/extensions/duckir):
 
         ```sql
         INSTALL AND LOAD duckir FROM community;

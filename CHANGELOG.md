@@ -26,7 +26,7 @@ Types of changes:
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
 - Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
 - Improved function documentation and made it accessible via `FROM
-  duckdb_functions()` [(#119)](https://github.com/cwida/DuckIR/pull/119).
+  duckdb_functions();` [(#119)](https://github.com/cwida/DuckIR/pull/119).
 - [BREAKING CHANGE] Renamed DuckIR settings and hid internal-only settings (see available settings with: `SELECT name,
   value, description FROM duckdb_settings() WHERE name LIKE 'duckir_%';`).
   [(#124)](https://github.com/cwida/DuckIR/pull/124).
