@@ -32,6 +32,7 @@ namespace duckdb {
 class VSSWrapper {
 public:
 	static constexpr PDX::CentroidQuantization CENTROID_QUANTIZATION = PDX::CentroidQuantization::LVQ8;
+	static constexpr PDX::CentroidQuantization SAQ_CENTROID_QUANTIZATION = PDX::CentroidQuantization::PCA_LVQ8;
 	static constexpr uint32_t SAQ_BITS_PER_DIMENSION = 4;
 	static constexpr float SAQ_PRUNING_SIGNIFICANCE = 0.01f;
 
@@ -119,6 +120,9 @@ public:
 	bool NeedsSAQFit() const {
 		return options.quantization == PDX::Quantization::SAQ && !saq_model;
 	}
+	PDX::CentroidQuantization GetCentroidQuantization() const {
+		return options.quantization == PDX::Quantization::SAQ ? SAQ_CENTROID_QUANTIZATION : CENTROID_QUANTIZATION;
+	}
 
 	// The config of every PDX index over this index's rows (the row groups' and the join's on-the-fly ones), which all
 	// take transformed embeddings. num_clusters 0 is PDX's default for the number of rows. A null executor is serial.
@@ -135,7 +139,7 @@ public:
 		config.allocator = &memory_allocator;
 		config.is_data_transformed = true;
 		config.base_row_id = static_cast<size_t>(base_row_id);
-		config.centroid_quantization = CENTROID_QUANTIZATION;
+		config.centroid_quantization = GetCentroidQuantization();
 		config.saq_pruning_significance = SAQ_PRUNING_SIGNIFICANCE;
 		return config;
 	}
@@ -383,19 +387,20 @@ public:
 	BeginSearchForRowGroup(const idx_t row_group_idx, const float *const preprocessed_query_embedding,
 	                       const idx_t limit, PDX::TopKHeap &top_k_heap,
 	                       const std::vector<size_t> *const passing_row_ids,
-	                       const std::vector<uint32_t> *const clusters_access_order = nullptr,
+	                       const PDX::ClustersAccessOrder *const clusters_access_order = nullptr,
 	                       const PDX::CentroidRankingQuery *const ranking_query = nullptr,
-	                       const PDX::ClusterSketchQueryTable *const sketch_query_table = nullptr) {
+	                       const PDX::ClusterSketchQueryTable *const sketch_query_table = nullptr,
+	                       const PDX::SAQQuery *const saq_query = nullptr) {
 		auto search_cursor = row_groups[row_group_idx]->index->BeginIterativeSearch(
 		    preprocessed_query_embedding, static_cast<uint32_t>(limit), top_k_heap, passing_row_ids,
-		    /*is_query_transformed=*/true, clusters_access_order, ranking_query, sketch_query_table);
+		    /*is_query_transformed=*/true, clusters_access_order, ranking_query, sketch_query_table, saq_query);
 		return unique_ptr<PDX::IIterativeSearch>(search_cursor.release());
 	}
 
 	// The row group's clusters, nearest to the query first (searches of one query share it).
-	std::vector<uint32_t> GetClustersAccessOrderForRowGroup(const idx_t row_group_idx,
-	                                                        const float *const preprocessed_query_embedding,
-	                                                        const PDX::CentroidRankingQuery *const ranking_query) {
+	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(const idx_t row_group_idx,
+	                                                           const float *const preprocessed_query_embedding,
+	                                                           const PDX::CentroidRankingQuery *const ranking_query) {
 		return row_groups[row_group_idx]->index->GetClustersAccessOrder(preprocessed_query_embedding,
 		                                                                /*is_query_transformed=*/true, ranking_query);
 	}
