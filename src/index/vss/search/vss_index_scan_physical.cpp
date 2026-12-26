@@ -49,7 +49,7 @@ public:
 		index.PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
 		ranking_query = index.EncodeQueryForRanking(preprocessed_query_embedding.get());
 		sketch_query_table = index.CreateSketchQueryTable(preprocessed_query_embedding.get());
-		saq_query = index.CreateSAQQuery(preprocessed_query_embedding.get());
+		saq_query = index.CreateSAQQuery(preprocessed_query_embedding.get(), bind_data.query_embedding.get());
 
 		// Determine number of clusters to probe per row group. The cluster count varies per row group, but a single
 		// upper bound is used here. We use the largest row group's count: for smaller row groups the per-row-group

@@ -637,7 +637,7 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	// Normalizes raw_query in place for the cosine distance: our copy, not the input the operators above read.
 	search.index.PreprocessEmbeddings(state.raw_query.get(), state.query.get(), 1);
 	state.ranking_query = search.index.EncodeQueryForRanking(state.query.get());
-	state.saq_query = search.index.CreateSAQQuery(state.query.get());
+	state.saq_query = search.index.CreateSAQQuery(state.query.get(), state.raw_query.get());
 
 	state.heap.Clear();
 	state.search_cursors.clear();

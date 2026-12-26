@@ -1,5 +1,6 @@
 #pragma once
 
+#include "index/vss/vss_lean.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -187,10 +188,17 @@ public:
 	bool IsClusterCached(uint32_t cluster_id) const override;
 	const char *AcquireSketch(uint32_t cluster_id) override;
 	void ReleaseSketch(uint32_t cluster_id) override;
+	// A lean index's rows, from the table
+	void FetchRows(uint32_t cluster_id, const uint32_t *row_ids, size_t count, PDX::LVQ8Rows &out) override;
+	void SetLeanSource(VSSLeanSource &source) {
+		lean_source = &source;
+	}
 
 	uint64_t GetInMemorySizeInBytes() const;
 
 private:
+	optional_ptr<VSSLeanSource> lean_source;
+
 	// duckir_vss_enable_cluster_cache_tiers: the access counts halve every ACQUIRES_PER_CLUSTER_BETWEEN_DECAYS acquires
 	// per cluster,
 	// and a cluster acquired at least HOT_ACCESS_FACTOR times the average when it is fetched goes to the eviction queue

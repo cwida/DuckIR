@@ -94,6 +94,13 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	} else {
 		throw InternalException("Unsupported quantization: %s", index_options.quantization);
 	}
+	if (index_options.lean) {
+		if (!enable_cluster_paging) {
+			throw InvalidInputException("DuckIR VSS index option 'lean' needs duckir_vss_enable_cluster_paging");
+		}
+		vss_wrapper->lean_source =
+		    make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]), num_dimensions);
+	}
 	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
 	if (!persistence_info.IsValid()) {
 		vss_wrapper->CreatePruner();
@@ -168,6 +175,13 @@ unique_ptr<StorageLockKey> VSSIndex::SyncAndLockForSearch(ClientContext &context
 	{
 		auto _lock = rwlock.GetSharedLock();
 		in_sync = IsInSyncWithTable(table);
+	}
+	Value drop_clusters;
+	VSSLeanSource::drop_clusters = context.TryGetCurrentSetting(VSSLeanSource::DROP_CLUSTERS_SETTING, drop_clusters) &&
+	                               !drop_clusters.IsNull() && drop_clusters.GetValue<bool>();
+	// Before a sync, which may rebuild a lean row group from the table, and the search
+	if (vss_wrapper->lean_source) {
+		vss_wrapper->lean_source->SetTable(table);
 	}
 	if (!in_sync) {
 		SyncWithTable(context, table);
@@ -315,9 +329,10 @@ vector<LogicalType> VSSIndex::GetScanTypes() const {
 
 TableRangeScanner::TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids_p,
                                      const vector<LogicalType> &types, const TransactionData &transaction,
-                                     const std::vector<VSSRowRange> &row_id_ranges)
+                                     const std::vector<VSSRowRange> &row_id_ranges, const DeletedScanType delete_type)
     : rows_returned(row_id_ranges.size(), 0), table(table), scan_options(transaction),
       column_ids(std::move(column_ids_p)), row_id_ranges(row_id_ranges) {
+	scan_options.delete_type = delete_type;
 	chunk.Initialize(allocator, types);
 }
 
@@ -777,6 +792,9 @@ unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &con
 }
 
 void VSSIndex::BuildRowGroupIndex(IndexSinkState &sink_state, DataTable &table) {
+	if (vss_wrapper->lean_source) {
+		vss_wrapper->lean_source->SetTable(table);
+	}
 	const auto &state = sink_state.Cast<VSSIndexSinkState>();
 	if (state.count == 0) {
 		return;

@@ -376,7 +376,17 @@ void VSSClusterCache::Release(const uint32_t cluster_id) {
 	cluster.pin_count--;
 	if (cluster.pin_count == 0) {
 		cluster.pinned_block.Destroy();
+		if (VSSLeanSource::drop_clusters) {
+			cluster.block.reset();
+		}
 	}
+}
+
+void VSSClusterCache::FetchRows(uint32_t, const uint32_t *row_ids, const size_t count, PDX::LVQ8Rows &out) {
+	if (!lean_source) {
+		throw InternalException("DuckIR VSS: a search fetched rows of an index that is not lean");
+	}
+	lean_source->FetchRows(row_ids, count, out);
 }
 
 // Without pinning it: DuckDB may evict it right after, so this is a hint.

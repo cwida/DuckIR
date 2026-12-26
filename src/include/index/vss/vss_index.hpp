@@ -71,7 +71,8 @@ class TableRangeScanner {
 public:
 	TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids,
 	                  const vector<LogicalType> &types, const TransactionData &transaction,
-	                  const std::vector<VSSRowRange> &row_id_ranges);
+	                  const std::vector<VSSRowRange> &row_id_ranges,
+	                  DeletedScanType delete_type = DeletedScanType::STANDARD);
 
 	// Per range, NULL values included.
 	std::vector<idx_t> rows_returned;
@@ -86,7 +87,7 @@ public:
 
 private:
 	DataTable &table;
-	const ScanOptions scan_options;
+	ScanOptions scan_options;
 	const vector<StorageIndex> column_ids;
 	// The current TableScanState reads row_id_ranges[current_ranges.start, current_ranges.end); start moves to the
 	// range the last row matched.
@@ -393,6 +394,11 @@ public:
 	// Syncs the index with the table if it is out of date, then returns the shared lock a search holds while it runs.
 	unique_ptr<StorageLockKey> SyncAndLockForSearch(ClientContext &context, DataTable &table);
 
+	// Lean mode: see VSSWrapper::GetClusterOrder
+	void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const {
+		vss_wrapper->GetClusterOrder(result);
+	}
+
 	bool HasUnindexedRows() const {
 		return has_unindexed_rows;
 	}
@@ -467,9 +473,19 @@ public:
 	}
 	unique_ptr<PDX::ClusterSketchQueryTable> CreateSketchQueryTable(const float *preprocessed_query_embedding) const;
 	// The transformed query encoded once for the scans of every u4 mirror (null for f32 and u8, and before the fit).
-	unique_ptr<PDX::SAQQuery> CreateSAQQuery(const float *preprocessed_query_embedding) const {
+	// `normalized_query`: the query PreprocessEmbeddings normalized in place, which a lean index rotates as the rows
+	// its searches fetch (PDX::SAQQuery::SetFetchedRowsQuery).
+	unique_ptr<PDX::SAQQuery> CreateSAQQuery(const float *preprocessed_query_embedding,
+	                                         const float *normalized_query) const {
 		const auto saq_model = vss_wrapper->GetSAQModel();
-		return saq_model ? make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model) : nullptr;
+		if (!saq_model) {
+			return nullptr;
+		}
+		auto saq_query = make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model);
+		if (vss_wrapper->lean_source) {
+			saq_query->SetFetchedRowsQuery(vss_wrapper->lean_source->RotateQuery(normalized_query));
+		}
+		return saq_query;
 	}
 
 	/******************************************************************

@@ -48,7 +48,7 @@ public:
 		index->PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
 		ranking_query = index->EncodeQueryForRanking(preprocessed_query_embedding.get());
 		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
-		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get());
+		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get(), bind_data.query_embedding.get());
 
 		auto n_probe = index->GetEffectiveNProbe(client);
 		// The cluster count varies per row group, but the iteration loop uses a single value across all row groups. We
