@@ -81,6 +81,28 @@ query II nosort lean
 SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
 
+# The index's cluster order holds every indexed row once, and a table can be sorted by it
+query II
+SELECT count(*), count(DISTINCT row_id) FROM duckir_lean_cluster_order('ls');
+----
+12288	12288
+
+statement ok
+CREATE TABLE l.sorted AS SELECT t.* FROM l.ts t JOIN duckir_lean_cluster_order('ls') o ON t.rowid = o.row_id ORDER BY o.sort_key;
+
+query I
+SELECT count(*) FROM l.sorted;
+----
+12288
+
+statement ok
+DROP TABLE l.sorted;
+
+statement error
+SELECT * FROM duckir_lean_cluster_order('no_such_index');
+----
+DuckIR VSS index 'no_such_index' not found
+
 # A build that DuckDB splits over several tasks appends to a lean row group after it was paged, which rebuilds the
 # row group from the table: the same rows
 statement ok

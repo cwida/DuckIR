@@ -35,6 +35,7 @@ Types of changes:
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
 - Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension in PDX's LVQ8 encoding, with casts from and to `FLOAT[N]`, `duckir_quantize`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
+- Added the prototype index option `lean` (u4 on a `QVEC8(N)` column, with cluster paging): the index keeps a quarter of the dimensions and ranks the rows that survive them on the table's `QVEC8` values, at about 60% of a u4 index's size. `duckir_lean_cluster_order` gives a cluster order to sort a table by.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

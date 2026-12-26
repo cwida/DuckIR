@@ -7,7 +7,6 @@
 
 #include <cmath>
 #include <memory>
-#include <vector>
 
 namespace duckdb {
 
@@ -69,8 +68,6 @@ class QVec8Rotation {
 public:
 	//! Whether QVEC8(num_dimensions) is rotated
 	static bool IsRotated(idx_t num_dimensions);
-	//! The rotation's packed FHT signs, for an index that rotates like QVEC8(num_dimensions)
-	static std::vector<uint8_t> GetSigns(idx_t num_dimensions);
 	//! Null if QVEC8(num_dimensions) is not rotated
 	static unique_ptr<QVec8Rotation> Create(idx_t num_dimensions);
 	~QVec8Rotation();
@@ -123,7 +120,7 @@ private:
 	const int32_t *code_sums;
 	const uint8_t *codes;
 	const ValidityMask &code_validity;
-	mutable unique_ptr<QVec8Rotation> rotation;
+	unique_ptr<QVec8Rotation> rotation;
 };
 
 } // namespace duckdb

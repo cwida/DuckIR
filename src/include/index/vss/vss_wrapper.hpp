@@ -13,7 +13,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <ostream>
 #include <vector>
 
@@ -27,7 +26,6 @@
 #include "index/vss/vss_index_options.hpp"
 #include "index/vss/vss_index_utils.hpp"
 #include "index/vss/vss_lean.hpp"
-#include "index/vss/vss_qvec8.hpp"
 #include "index/vss/vss_storage.hpp"
 
 namespace duckdb {
@@ -220,32 +218,10 @@ private:
 	// chunks; searches fetch the rest of the rows that survive them from the table.
 	void WriteIndex(PDXRowGroup &row_group, std::ostream &out) {
 		if (lean_source && !dynamic_cast<PDX::FlatIndex *>(row_group.index.get())) {
-			row_group.index->SetSavedSAQChunks(row_group.is_closed ? VSSLeanSource::GetNumStoredChunks(GetNumDimensions())
-			                                                       : 0);
+			row_group.index->SetSavedSAQChunks(
+			    row_group.is_closed ? VSSLeanSource::GetNumStoredChunks(GetNumDimensions()) : 0);
 		}
 		row_group.index->SaveToStream(out);
-	}
-
-	void SortRowsByValue(row_t *row_ids, float *embeddings, const idx_t num_embeddings) const {
-		const idx_t n = GetNumDimensions();
-		std::vector<std::pair<uint64_t, idx_t>> keys(num_embeddings);
-		for (idx_t i = 0; i < num_embeddings; i++) {
-			uint64_t hash = 0xcbf29ce484222325ULL;
-			const auto bytes = reinterpret_cast<const uint8_t *>(embeddings + i * n);
-			for (idx_t b = 0; b < n * sizeof(float); b++) {
-				hash = (hash ^ bytes[b]) * 0x100000001b3ULL;
-			}
-			keys[i] = {hash, i};
-		}
-		std::sort(keys.begin(), keys.end());
-		std::vector<row_t> sorted_row_ids(num_embeddings);
-		std::vector<float> sorted_embeddings(num_embeddings * n);
-		for (idx_t i = 0; i < num_embeddings; i++) {
-			sorted_row_ids[i] = row_ids[keys[i].second];
-			memcpy(sorted_embeddings.data() + i * n, embeddings + keys[i].second * n, n * sizeof(float));
-		}
-		memcpy(row_ids, sorted_row_ids.data(), num_embeddings * sizeof(row_t));
-		memcpy(embeddings, sorted_embeddings.data(), num_embeddings * n * sizeof(float));
 	}
 
 public:
@@ -413,11 +389,6 @@ public:
 					memcpy(block.get(), block_rows, block_size * num_dimensions * sizeof(float));
 					pruner->PreprocessEmbeddings(block.get(), block_rows, block_size, executor);
 				}
-			}
-			if (lean_source) {
-				// Lean mode: the build sees the rows in an order set by their values, so a table sorted by cluster
-				// (duckir_lean_cluster_order) clusters the same way and its survivors share pages
-				SortRowsByValue(const_cast<row_t *>(row_ids), embeddings, num_embeddings);
 			}
 			row_group->index = BuildRowGroupIndex(*row_group, row_ids, embeddings, num_embeddings, executor);
 			// The executor ends with the build: later appends and deletes run serially.

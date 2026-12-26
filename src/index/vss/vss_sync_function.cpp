@@ -1,10 +1,7 @@
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/data_table.hpp"
 
+#include "index/vss/search/vss_search_guard.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_module.hpp"
 
@@ -35,40 +32,6 @@ static unique_ptr<FunctionData> VSSSyncIndexBind(ClientContext &context, TableFu
 static unique_ptr<GlobalTableFunctionState> VSSSyncIndexInitGlobal(ClientContext &context,
                                                                    TableFunctionInitInput &input) {
 	return make_uniq<VSSSyncIndexGlobalState>();
-}
-
-static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const string &index_name,
-                                               optional_ptr<DataTable> &table) {
-	optional_ptr<IndexCatalogEntry> index_entry;
-	for (auto &schema : Catalog::GetAllSchemas(context)) {
-		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
-			auto &candidate = entry.Cast<IndexCatalogEntry>();
-			if (candidate.index_type == VSSIndex::TYPE_NAME && candidate.name == index_name) {
-				index_entry = &candidate;
-			}
-		});
-	}
-	if (!index_entry) {
-		throw BinderException("DuckIR VSS index '%s' not found", index_name);
-	}
-
-	auto &table_entry = Catalog::GetEntry<TableCatalogEntry>(
-	    context, QualifiedName(index_entry->schema.catalog.GetName(), index_entry->GetSchemaName(),
-	                           index_entry->GetTableName()));
-	table = &table_entry.GetStorage();
-	auto &table_info = *table_entry.GetStorage().GetDataTableInfo();
-	table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
-	for (auto entry : table_info.GetIndexes().IndexEntries()) {
-		if (entry->GetBindState() == IndexBindState::BOUND && entry->GetIndexType() == VSSIndex::TYPE_NAME &&
-		    entry->GetName() == index_name) {
-			// Pinned under the list's lock, like AcquireSearchGuard does: DROP INDEX removes the entry under it before
-			// it retires the index, and waits for the pin before it destroys the index.
-			auto index = entry->GetReadHandle<VSSIndex>();
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			return make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
-		}
-	}
-	throw BinderException("DuckIR VSS index '%s' is not bound", index_name);
 }
 
 static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {

@@ -69,7 +69,7 @@ bool QVec8Rotation::IsRotated(const idx_t num_dimensions) {
 }
 
 // The rotation's signs: splitmix64 from a fixed seed. Stored codes depend on them, so this must never change.
-std::vector<uint8_t> QVec8Rotation::GetSigns(const idx_t num_dimensions) {
+static std::vector<uint8_t> QVec8RotationSigns(const idx_t num_dimensions) {
 	std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(static_cast<uint32_t>(num_dimensions)));
 	uint64_t state = 0x5145564338ULL; // "QVEC8"
 	for (auto &byte : signs) {
@@ -83,7 +83,8 @@ std::vector<uint8_t> QVec8Rotation::GetSigns(const idx_t num_dimensions) {
 }
 
 QVec8Rotation::QVec8Rotation(const idx_t num_dimensions)
-    : rotator(new Rotator {skmeans::FhtBlockRotator(static_cast<uint32_t>(num_dimensions), GetSigns(num_dimensions))}) {
+    : rotator(new Rotator {
+          skmeans::FhtBlockRotator(static_cast<uint32_t>(num_dimensions), QVec8RotationSigns(num_dimensions))}) {
 }
 
 QVec8Rotation::~QVec8Rotation() = default;
@@ -123,6 +124,7 @@ QVec8VectorReader::QVec8VectorReader(Vector &vector)
 	squared_norms = UnifiedVectorFormat::GetData<float>(squared_norm_format);
 	code_sums = UnifiedVectorFormat::GetData<int32_t>(code_sum_format);
 	codes = FlatVector::GetData<uint8_t>(ArrayVector::GetChild(entries[QVec8Type::CODES_INDEX]));
+	rotation = QVec8Rotation::Create(num_dimensions);
 }
 
 bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
@@ -131,10 +133,6 @@ bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
 		return false;
 	}
 	DequantizeCodes(qvec8_row.base, qvec8_row.step, qvec8_row.codes, num_dimensions, output);
-	// Created on first use: readers that only read codes do not pay for it
-	if (!rotation && QVec8Rotation::IsRotated(num_dimensions)) {
-		rotation = QVec8Rotation::Create(num_dimensions);
-	}
 	if (rotation) {
 		rotation->Unrotate(output, output);
 	}

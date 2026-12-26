@@ -7,6 +7,7 @@
 
 namespace duckdb {
 
+class DataTable;
 class DuckTableEntry;
 class VSSIndex;
 
@@ -44,6 +45,11 @@ public:
 // The running query's guard on the index with this oid, synced with the table: the first operator that asks creates it.
 // Throws a TransactionException when a concurrent transaction dropped the index.
 shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableEntry &table, idx_t index_oid);
+
+// A pin on the VSS index named index_name, without the search lock, and its table. Throws a BinderException if there is
+// no such index.
+unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const string &index_name,
+                                        optional_ptr<DataTable> &table);
 
 // Whether the running query holds a guard, and so the shared search lock, on this index.
 bool HasSearchGuard(const ClientContext &context, const VSSIndex &index);
