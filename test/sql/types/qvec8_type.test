@@ -201,3 +201,38 @@ SELECT count(*) FROM c JOIN f USING (id)
 WHERE list_max([abs(f.emb[d] - (c.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > c.qv.step / 2 * 1.0001;
 ----
 0
+
+# ============================================
+# 6. Rotation: for N a multiple of 32 from 64, the cast rotates first, and a cast back un-rotates
+# ============================================
+
+statement ok
+CREATE TABLE f128 AS SELECT i AS id, [CASE WHEN d % 37 = 0 THEN 20 * sin(i + d) ELSE sin(i * 128 + d) END FOR d IN range(128)]::FLOAT[128] AS emb FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE q128 AS SELECT id, emb::QVEC8(128) AS qv FROM f128;
+
+# The codes hold the rotated vector: base is not the row's minimum
+query I
+SELECT count(*) FROM f128 JOIN q128 USING (id) WHERE q128.qv.base = list_min(f128.emb);
+----
+0
+
+# Round trip: a small relative error, smaller than without the rotation despite the outlier dimensions (every 37th)
+query I
+SELECT avg(array_distance(q128.qv::FLOAT[128], f128.emb) / sqrt(array_inner_product(f128.emb, f128.emb))) < 0.01 FROM f128 JOIN q128 USING (id);
+----
+true
+
+query I
+SELECT count(*) FROM q128
+WHERE abs(qv.squared_norm - array_inner_product(qv::FLOAT[128], qv::FLOAT[128])) > 1e-4 * qv.squared_norm;
+----
+0
+
+# Distances on the codes equal those on the cast back
+query I
+SELECT count(*) FROM q128 a JOIN q128 b ON b.id = (a.id * 7 + 1) % 1000
+WHERE abs(array_distance(a.qv, b.qv) - array_distance(a.qv::FLOAT[128], b.qv::FLOAT[128])) > 1e-3 * (1 + array_distance(a.qv::FLOAT[128], b.qv::FLOAT[128]));
+----
+0

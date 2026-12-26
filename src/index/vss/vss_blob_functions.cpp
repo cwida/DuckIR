@@ -398,8 +398,17 @@ struct QVec8DistanceKernel {
 	// overflow, and QVEC8 queries take the float kernel on their dequantized values
 	static constexpr idx_t MAX_INT8_DIMENSIONS = 65536;
 
-	// A query: its float values (dequantized for a QVEC8 query), Σq and ‖q‖², and for a QVEC8 query its LVQ8 form
+	// A query: its float values in the rows' space (rotated like the rows for a float query, the codes' own values for
+	// a QVEC8 query), Σq and ‖q‖², and for a QVEC8 query its LVQ8 form
 	struct Query {
+		explicit Query(const idx_t n) : rotation(QVec8Rotation::Create(n)) {
+			if (rotation) {
+				rotated = make_unsafe_uniq_array<float>(n);
+			}
+		}
+
+		unique_ptr<QVec8Rotation> rotation;
+		unsafe_unique_array<float> rotated;
 		const float *values = nullptr;
 		float sum = 0;
 		float squared_norm = 0;
@@ -412,7 +421,16 @@ struct QVec8DistanceKernel {
 		idx_t padded_size = 0;
 		int32_t shifted_code_sum = 0;
 
+		// A float query, rotated like the rows
 		void Prepare(const float *query, const idx_t n) {
+			if (rotation) {
+				rotation->Rotate(query, rotated.get());
+				query = rotated.get();
+			}
+			SetValues(query, n);
+		}
+
+		void SetValues(const float *query, const idx_t n) {
 			values = query;
 			has_codes = false;
 			sum = squared_norm = 0;
@@ -422,9 +440,9 @@ struct QVec8DistanceKernel {
 			}
 		}
 
-		// dequantized: the query's values, which the float fallbacks use
+		// dequantized: the values of the query's codes (rotated, like the rows'), which the float fallbacks use
 		void PrepareCodes(const QVec8Row &query, const float *dequantized, const idx_t n) {
-			Prepare(dequantized, n);
+			SetValues(dequantized, n);
 			squared_norm = query.squared_norm;
 			if (n > MAX_INT8_DIMENSIONS) {
 				return;
@@ -531,7 +549,7 @@ static void QVec8DistanceExecute(DataChunk &args, ExpressionState &state, Vector
 	auto res_data = FlatVector::GetDataMutable<float>(result);
 	typename KERNEL::Buffers buffers(num_dimensions);
 	auto decoded = make_unsafe_uniq_array<float>(num_dimensions);
-	typename KERNEL::Query query;
+	typename KERNEL::Query query(num_dimensions);
 	// The query row prepared last: a constant query is prepared once
 	bool has_prepared = false;
 	idx_t prepared_idx = 0;

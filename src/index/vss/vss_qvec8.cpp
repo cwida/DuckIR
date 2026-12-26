@@ -14,6 +14,7 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "pdx/quantizers/lvq.hpp"
+#include "superkmeans/pdx/fht_block_rotator.h"
 
 #include <limits>
 
@@ -54,6 +55,59 @@ static const ValidityMask &QVec8Validity(Vector &vector) {
 	return FlatVector::Validity(vector);
 }
 
+//------------------------------------------------------------------------------
+// Rotation
+//------------------------------------------------------------------------------
+
+struct QVec8Rotation::Rotator {
+	skmeans::FhtBlockRotator fht;
+};
+
+bool QVec8Rotation::IsRotated(const idx_t num_dimensions) {
+	return num_dimensions >= skmeans::FHT_BLOCK_MIN_DIMS && num_dimensions <= skmeans::FHT_BLOCK_MAX_DIMS &&
+	       num_dimensions % skmeans::FHT_BLOCK_DIM_MULTIPLE == 0;
+}
+
+// The rotation's signs: splitmix64 from a fixed seed. Stored codes depend on them, so this must never change.
+static std::vector<uint8_t> QVec8RotationSigns(const idx_t num_dimensions) {
+	std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(static_cast<uint32_t>(num_dimensions)));
+	uint64_t state = 0x5145564338ULL; // "QVEC8"
+	for (auto &byte : signs) {
+		state += 0x9E3779B97F4A7C15ULL;
+		uint64_t z = state;
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		byte = static_cast<uint8_t>(z ^ (z >> 31));
+	}
+	return signs;
+}
+
+QVec8Rotation::QVec8Rotation(const idx_t num_dimensions)
+    : rotator(new Rotator {
+          skmeans::FhtBlockRotator(static_cast<uint32_t>(num_dimensions), QVec8RotationSigns(num_dimensions))}) {
+}
+
+QVec8Rotation::~QVec8Rotation() = default;
+
+unique_ptr<QVec8Rotation> QVec8Rotation::Create(const idx_t num_dimensions) {
+	if (!IsRotated(num_dimensions)) {
+		return nullptr;
+	}
+	return unique_ptr<QVec8Rotation>(new QVec8Rotation(num_dimensions));
+}
+
+void QVec8Rotation::Rotate(const float *input, float *output) const {
+	rotator->fht.Rotate(input, output, 1);
+}
+
+void QVec8Rotation::Unrotate(const float *input, float *output) const {
+	rotator->fht.Unrotate(input, output, 1);
+}
+
+//------------------------------------------------------------------------------
+// Reader
+//------------------------------------------------------------------------------
+
 QVec8VectorReader::QVec8VectorReader(Vector &vector)
     : num_dimensions(QVec8Type::GetNumDimensions(vector.GetType())), validity(QVec8Validity(vector)),
       is_constant(vector.GetVectorType() == VectorType::CONSTANT_VECTOR),
@@ -70,6 +124,7 @@ QVec8VectorReader::QVec8VectorReader(Vector &vector)
 	squared_norms = UnifiedVectorFormat::GetData<float>(squared_norm_format);
 	code_sums = UnifiedVectorFormat::GetData<int32_t>(code_sum_format);
 	codes = FlatVector::GetData<uint8_t>(ArrayVector::GetChild(entries[QVec8Type::CODES_INDEX]));
+	rotation = QVec8Rotation::Create(num_dimensions);
 }
 
 bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
@@ -78,6 +133,9 @@ bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
 		return false;
 	}
 	DequantizeCodes(qvec8_row.base, qvec8_row.step, qvec8_row.codes, num_dimensions, output);
+	if (rotation) {
+		rotation->Unrotate(output, output);
+	}
 	return true;
 }
 
@@ -215,6 +273,8 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 
 	// Every row gets its own parameters, as in PDX's LVQ8: base the minimum, step the range / 255
 	const PDX::LVQQuantizer<8> quantizer(num_dimensions);
+	const auto rotation = QVec8Rotation::Create(num_dimensions);
+	auto rotated = make_unsafe_uniq_array<float>(rotation ? num_dimensions : 1);
 	for (idx_t i = 0; i < count; i++) {
 		const auto idx = input_format.sel->get_index(i);
 		if (!input_format.validity.RowIsValid(idx)) {
@@ -229,7 +289,12 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 			all_ok = false;
 			continue;
 		}
-		const auto params = quantizer.QuantizeEmbedding(row_values, codes + i * num_dimensions);
+		const float *quantized_values = row_values;
+		if (rotation) {
+			rotation->Rotate(row_values, rotated.get());
+			quantized_values = rotated.get();
+		}
+		const auto params = quantizer.QuantizeEmbedding(quantized_values, codes + i * num_dimensions);
 		if (!std::isfinite(params.quantization_step)) {
 			HandleCastError::AssignError(
 			    StringUtil::Format("Cannot cast to %s: the range of the values is too large for FLOAT",
@@ -339,6 +404,8 @@ static void QuantizeFunction(DataChunk &args, ExpressionState &state, Vector &re
 	auto code_sums = FlatVector::GetDataMutable<int32_t>(entries[QVec8Type::CODE_SUM_INDEX]);
 	auto codes = FlatVector::GetDataMutable<uint8_t>(ArrayVector::GetChildMutable(entries[QVec8Type::CODES_INDEX]));
 
+	const auto rotation = QVec8Rotation::Create(num_dimensions);
+	auto rotated = make_unsafe_uniq_array<float>(rotation ? num_dimensions : 1);
 	for (idx_t i = 0; i < count; i++) {
 		const auto idx = array_format.sel->get_index(i);
 		const auto base_idx = base_format.sel->get_index(i);
@@ -358,10 +425,15 @@ static void QuantizeFunction(DataChunk &args, ExpressionState &state, Vector &re
 		if (!CheckRow(row_values, child_validity, idx * num_dimensions, num_dimensions, error)) {
 			throw InvalidInputException(error);
 		}
+		const float *quantized_values = row_values;
+		if (rotation) {
+			rotation->Rotate(row_values, rotated.get());
+			quantized_values = rotated.get();
+		}
 		const float inverse_step = InverseStep(step);
 		auto row_codes = codes + i * num_dimensions;
 		for (idx_t d = 0; d < num_dimensions; d++) {
-			row_codes[d] = QuantizeToCode(row_values[d], base, inverse_step);
+			row_codes[d] = QuantizeToCode(quantized_values[d], base, inverse_step);
 		}
 		bases[i] = base;
 		steps[i] = step;

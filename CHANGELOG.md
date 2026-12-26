@@ -33,7 +33,7 @@ Types of changes:
 - [BREAKING CHANGE] Renamed (`WITH ...`) index option `cluster_sketches` to `enable_cluster_sketches` [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
-- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension in PDX's LVQ8 encoding, with casts from and to `FLOAT[N]`, `duckir_quantize`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns.
+- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension in PDX's LVQ8 encoding, with casts from and to `FLOAT[N]`, `duckir_quantize`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

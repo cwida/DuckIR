@@ -913,6 +913,9 @@ public:
 			}
 			DequantizeCodes(base.GetValue<float>(), step.GetValue<float>(), code_bytes.get(), num_dimensions,
 			                query_embedding.get());
+			if (const auto rotation = QVec8Rotation::Create(num_dimensions)) {
+				rotation->Unrotate(query_embedding.get(), query_embedding.get());
+			}
 		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);

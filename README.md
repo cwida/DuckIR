@@ -185,12 +185,19 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 ```
 
 - Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each
-  row gets its own `base` (its minimum) and `step` (its range / 255), so every value is within `step / 2` of the
-  original, and a vector always gets the same codes.
+  row gets its own `base` (its minimum) and `step` (its range / 255), and a vector always gets the same codes.
+- Rotation: when N is a multiple of 32 from 64 to 65,536, the cast first applies a fixed random rotation (a fast
+  Walsh-Hadamard block rotation, SuperKMeans' `FhtBlockRotator`, about 1.3 µs per row at 768 dimensions), and the codes
+  hold the rotated vector; the cast back un-rotates. Real embeddings often have a few outlier dimensions that make a
+  row's range, and so its `step`, much larger than the other dimensions need; the rotation spreads them over all
+  dimensions. On Cohere's 768-dimension embeddings it cuts the reconstruction error to a third and lifts brute-force
+  top-10 recall from 0.982 to 0.997. Other N are stored unrotated. The rotation is the same on every platform and never
+  changes, since stored codes depend on it.
 - `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
 - `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]`, BLOB or `QVEC8(N)`
   query. They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels, from the codes and `squared_norm`, without
-  dequantizing, so they match the distance on the dequantized embeddings up to float rounding. With a `QVEC8(N)` query,
+  dequantizing, so they match the distance on the dequantized embeddings up to float rounding (a `FLOAT[N]` query is
+  rotated once per query; distances do not change under a rotation). With a `QVEC8(N)` query,
   such as `q::QVEC8(N)`, the dot product is an integer dot product of the two rows' codes, about four times faster
   than with a `FLOAT[N]` query, at the cost of quantizing the query. `embedding.base`, `.step`, `.squared_norm`,
   `.code_sum` and `.codes` read its fields.

@@ -6,6 +6,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include <cmath>
+#include <memory>
 
 namespace duckdb {
 
@@ -13,8 +14,11 @@ namespace duckdb {
 // storage type is STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, code_sum INTEGER, codes UTINYINT[N]); dimension i
 // holds base + step * codes[i], squared_norm is the squared norm of those values, and code_sum the sum of the codes. A
 // cast gives every row its own base and step (the minimum and the range / 255 of its values), so a vector always gets
-// the same codes. Distances take the norms from squared_norm and compute only a dot product with the codes; code_sum
-// makes the dot product of two QVEC8 vectors an integer dot product of their codes.
+// the same codes. When N is a multiple of 32 in [64, 65536], the cast first rotates the vector with a fixed random
+// rotation (QVec8Rotation), which spreads outlier dimensions over all of them, and the codes hold the rotated vector; a
+// cast back un-rotates. Distances do not change under the rotation, so they rotate the query instead. Distances take
+// the norms from squared_norm and compute only a dot product with the codes; code_sum makes the dot product of two
+// QVEC8 vectors an integer dot product of their codes.
 struct QVec8Type {
 	static constexpr const char *NAME = "QVEC8";
 	static constexpr idx_t BASE_INDEX = 0;
@@ -57,6 +61,27 @@ inline idx_t GetEmbeddingDimensions(const LogicalType &type) {
 	return QVec8Type::Is(type) ? QVec8Type::GetNumDimensions(type) : ArrayType::GetSize(type);
 }
 
+// The fixed random rotation of QVEC8(N), for N a multiple of 32 in [64, 65536]: a fast Walsh-Hadamard block rotation
+// (SuperKMeans' FhtBlockRotator), O(N log N) per vector. Stored codes depend on it, so its signs come from a fixed
+// generator here, the same on every platform, and must never change.
+class QVec8Rotation {
+public:
+	//! Whether QVEC8(num_dimensions) is rotated
+	static bool IsRotated(idx_t num_dimensions);
+	//! Null if QVEC8(num_dimensions) is not rotated
+	static unique_ptr<QVec8Rotation> Create(idx_t num_dimensions);
+	~QVec8Rotation();
+
+	//! input and output are the same buffer or do not overlap
+	void Rotate(const float *input, float *output) const;
+	void Unrotate(const float *input, float *output) const;
+
+private:
+	explicit QVec8Rotation(idx_t num_dimensions);
+	struct Rotator;
+	std::unique_ptr<Rotator> rotator;
+};
+
 // One QVEC8 row: dimension i is base + step * codes[i], squared_norm the squared norm of those values, and code_sum the
 // sum of the codes
 struct QVec8Row {
@@ -73,7 +98,8 @@ class QVec8VectorReader {
 public:
 	explicit QVec8VectorReader(Vector &vector);
 
-	//! Writes row `row`'s N floats to `output`. False if the row, its base, step or codes, or one of its codes is NULL.
+	//! Writes row `row`'s N floats to `output`, un-rotated. False if the row, one of its fields, or one of its codes is
+	//! NULL.
 	bool Dequantize(idx_t row, float *output) const;
 	//! Points `output` at row `row`'s fields. False if the row, one of its fields, or one of its codes is NULL.
 	bool GetRow(idx_t row, QVec8Row &output) const;
@@ -94,6 +120,7 @@ private:
 	const int32_t *code_sums;
 	const uint8_t *codes;
 	const ValidityMask &code_validity;
+	unique_ptr<QVec8Rotation> rotation;
 };
 
 } // namespace duckdb
