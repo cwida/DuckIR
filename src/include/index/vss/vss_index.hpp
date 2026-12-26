@@ -71,7 +71,8 @@ class TableRangeScanner {
 public:
 	TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids,
 	                  const vector<LogicalType> &types, const TransactionData &transaction,
-	                  const std::vector<VSSRowRange> &row_id_ranges);
+	                  const std::vector<VSSRowRange> &row_id_ranges,
+	                  DeletedScanType delete_type = DeletedScanType::STANDARD);
 
 	// Per range, NULL values included.
 	std::vector<idx_t> rows_returned;
@@ -86,7 +87,7 @@ public:
 
 private:
 	DataTable &table;
-	const ScanOptions scan_options;
+	ScanOptions scan_options;
 	const vector<StorageIndex> column_ids;
 	// The current TableScanState reads row_id_ranges[current_ranges.start, current_ranges.end); start moves to the
 	// range the last row matched.

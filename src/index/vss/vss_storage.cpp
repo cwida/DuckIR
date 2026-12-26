@@ -281,13 +281,35 @@ idx_t VSSClusterCache::GetIdsOffset(const idx_t offset) const {
 	return lean_layout ? offset / (index->GetNumDimensions() + sizeof(uint32_t)) * sizeof(uint32_t) : offset;
 }
 
-void VSSClusterCache::SetLeanLayout() {
+void VSSClusterCache::WriteLeanTail(std::ostream &out, const VSSLeanSource::QuantizationParams &params) {
+	char tail[LEAN_TAIL_SIZE];
+	memcpy(tail, &params.base, sizeof(float));
+	memcpy(tail + sizeof(float), &params.scale, sizeof(float));
+	const uint32_t marker = LEAN_TAIL_MARKER;
+	memcpy(tail + 2 * sizeof(float), &marker, sizeof(uint32_t));
+	out.write(tail, static_cast<std::streamsize>(LEAN_TAIL_SIZE));
+}
+
+void VSSClusterCache::SetLeanLayout(const idx_t home_bytes) {
+	D_ASSERT(lean_source);
 	lean_layout = true;
+	lean_home_bytes = home_bytes;
 	idx_t cluster_bytes = 0;
 	for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
 		cluster_bytes += index->GetClusterDataRange(cluster).second;
 	}
 	lean_omitted_bytes = cluster_bytes / (index->GetNumDimensions() + sizeof(uint32_t)) * index->GetNumDimensions();
+	char tail[LEAN_TAIL_SIZE];
+	ReadFromHome(home_bytes - LEAN_TAIL_SIZE - cluster_data_start, LEAN_TAIL_SIZE, tail);
+	uint32_t marker;
+	memcpy(&marker, tail + 2 * sizeof(float), sizeof(uint32_t));
+	if (marker != LEAN_TAIL_MARKER) {
+		throw IOException("DuckIR VSS: a lean row group's storage does not end with its quantization parameters");
+	}
+	VSSLeanSource::QuantizationParams params;
+	memcpy(&params.base, tail, sizeof(float));
+	memcpy(&params.scale, tail + sizeof(float), sizeof(float));
+	lean_source->SetParams(lean_row_start, params);
 }
 
 void VSSClusterCache::WriteFullIndex(const PDX::IPDXIndex &resident_index, std::ostream &out) {
@@ -313,7 +335,7 @@ void VSSClusterCache::WriteFullIndex(const PDX::IPDXIndex &resident_index, std::
 		Release(entry.second);
 		cluster_bytes += size;
 	}
-	const idx_t home_bytes = temporary_chain ? temporary_chain->num_bytes : chain->num_bytes;
+	const idx_t home_bytes = lean_home_bytes - LEAN_TAIL_SIZE;
 	const idx_t sketch_start = cluster_data_start + cluster_bytes - lean_omitted_bytes;
 	if (home_bytes > sketch_start) {
 		std::string sketches(home_bytes - sketch_start, '\0');
@@ -413,7 +435,7 @@ const char *VSSClusterCache::Acquire(const uint32_t cluster_id) {
 			}
 			auto new_block = buffer_manager.Allocate(MemoryTag::EXTENSION, range.second, /*can_destroy=*/true);
 			SetEvictionQueue(cluster, new_block);
-			if (lean_source) {
+			if (lean_layout) {
 				// The row ids from the index, the codes from the table (u8 clusters: N + 4 bytes per row)
 				const idx_t num_embeddings = range.second / (index->GetNumDimensions() + sizeof(uint32_t));
 				ReadFromHome(GetIdsOffset(range.first), num_embeddings * sizeof(uint32_t),

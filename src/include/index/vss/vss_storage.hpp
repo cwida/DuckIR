@@ -1,5 +1,6 @@
 #pragma once
 
+#include "index/vss/vss_lean.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -18,8 +19,6 @@
 #include "pdx/indexes/ivf_vanilla.hpp"
 
 namespace duckdb {
-
-class VSSLeanSource;
 
 // One serialized object (the directory, the rotation, a row group's PDX index) in a chain of allocator segments. Each
 // segment starts with the IndexPointer of the next one.
@@ -194,8 +193,13 @@ public:
 
 	// Lean mode prototype: a miss fills the cluster from the table rows [row_start, row_start + row_count)
 	void SetLeanSource(VSSLeanSource &source, row_t row_start, idx_t row_count);
-	// The home holds each cluster's row ids only, not its codes (VSSWrapperParallel::WriteIndex)
-	void SetLeanLayout();
+	// The home holds each cluster's row ids only, not its codes (VSSWrapperParallel::WriteIndex), and ends with the
+	// lean tail. Gives the tail's parameters to the lean source.
+	void SetLeanLayout(idx_t home_bytes);
+	// The u8 base and scale a lean home ends with, and a marker
+	static void WriteLeanTail(std::ostream &out, const VSSLeanSource::QuantizationParams &params);
+	static constexpr uint32_t LEAN_TAIL_MARKER = 0x4E41454C; // "LEAN"
+	static constexpr idx_t LEAN_TAIL_SIZE = 2 * sizeof(float) + sizeof(uint32_t);
 	bool IsLeanLayout() const {
 		return lean_layout;
 	}
@@ -206,6 +210,7 @@ public:
 private:
 	optional_ptr<VSSLeanSource> lean_source;
 	bool lean_layout = false;
+	idx_t lean_home_bytes = 0;
 	// The codes the home leaves out, before the sketch data
 	idx_t lean_omitted_bytes = 0;
 	// Where a cluster's row ids are in the home, from the start of the cluster data

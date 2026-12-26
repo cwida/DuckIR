@@ -52,10 +52,8 @@ VSSLeanSource::VSSLeanSource(Allocator &allocator_p, StorageIndex column_p, cons
 
 std::atomic<bool> VSSLeanSource::drop_clusters {false};
 
-void VSSLeanSource::SetTable(DataTable &table_p, const TransactionData &snapshot_p) {
-	lock_guard<mutex> guard(lock);
+void VSSLeanSource::SetTable(DataTable &table_p) {
 	table = &table_p;
-	snapshot = make_uniq<TransactionData>(snapshot_p);
 }
 
 // The factor that normalizes a row whose dequantized values have squared norm squared_norm (1 without normalization)
@@ -63,18 +61,28 @@ static float NormalizeFactor(const bool is_normalized, const float squared_norm)
 	return is_normalized && squared_norm > 0 ? 1.0f / std::sqrt(squared_norm) : 1.0f;
 }
 
-VSSLeanSource::QuantizationParams VSSLeanSource::GetParams(const row_t row_start, const idx_t row_count) {
-	{
-		lock_guard<mutex> guard(lock);
-		auto it = params.find(row_start);
-		if (it != params.end()) {
-			return it->second;
+// Lean reads see every committed row and every deleted one: a QVEC8 value never changes in place (an UPDATE of it is
+// a delete and an insert, since it holds an array), and a filled cluster serves every transaction, also those that
+// still see a row another one deleted. Searches apply each reader's snapshot before ranking.
+static TableRangeScanner MakeLeanScanner(DataTable &table, Allocator &allocator, const StorageIndex &column,
+                                         const idx_t num_dimensions, const std::vector<VSSRowRange> &ranges) {
+	return TableRangeScanner(table, allocator, {column, StorageIndex()},
+	                         {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE},
+	                         TransactionData(MAX_TRANSACTION_ID, VisibilityBound::AllCommitted()), ranges,
+	                         DeletedScanType::INCLUDE_ALL_DELETED);
+}
+
+VSSLeanSource::QuantizationParams VSSLeanSource::ComputeParams(const std::vector<uint32_t> &row_ids) {
+	std::vector<VSSRowRange> ranges;
+	for (const auto row_id : row_ids) {
+		if (!ranges.empty() && ranges.back().end == static_cast<row_t>(row_id)) {
+			ranges.back().end++;
+		} else {
+			ranges.push_back({static_cast<row_t>(row_id), static_cast<row_t>(row_id) + 1});
 		}
 	}
 	// Every row's codes span 0 to 255 (QVEC8's step is its range / 255), so its values span base to base + 255 * step
-	const std::vector<VSSRowRange> ranges {{row_start, row_start + static_cast<row_t>(row_count)}};
-	TableRangeScanner scanner(*table, allocator, {column, StorageIndex()},
-	                          {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE}, *snapshot, ranges);
+	auto scanner = MakeLeanScanner(*table.load(), allocator, column, num_dimensions, ranges);
 	float lo = NumericLimits<float>::Maximum();
 	float hi = NumericLimits<float>::Minimum();
 	while (scanner.Next()) {
@@ -90,15 +98,25 @@ VSSLeanSource::QuantizationParams VSSLeanSource::GetParams(const row_t row_start
 		}
 	}
 	const float range = hi - lo;
-	const QuantizationParams result {lo, range > 0 ? 255.0f / range : 1.0f};
+	return {lo, range > 0 ? 255.0f / range : 1.0f};
+}
+
+void VSSLeanSource::SetParams(const row_t row_start, const QuantizationParams params_p) {
 	lock_guard<mutex> guard(lock);
-	params[row_start] = result;
-	return result;
+	params[row_start] = params_p;
 }
 
 void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, const idx_t num_embeddings,
                                 char *const dst) {
-	const auto quantization = GetParams(row_start, row_count);
+	QuantizationParams quantization;
+	{
+		lock_guard<mutex> guard(lock);
+		const auto it = params.find(row_start);
+		if (it == params.end()) {
+			throw InternalException("DuckIR VSS: a lean row group has no quantization parameters");
+		}
+		quantization = it->second;
+	}
 	const idx_t n = num_dimensions;
 	const auto row_ids = reinterpret_cast<const uint32_t *>(dst);
 	// The cluster's rows in row id order (usually already), as row ranges
@@ -132,8 +150,7 @@ void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, co
 	uint8_t *const horizontal = data + num_embeddings * vertical;
 	std::vector<bool> filled(num_embeddings, false);
 	auto row_codes = make_unsafe_uniq_array_uninitialized<uint8_t>(n);
-	TableRangeScanner scanner(*table, allocator, {column, StorageIndex()},
-	                          {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE}, *snapshot, ranges);
+	auto scanner = MakeLeanScanner(*table.load(), allocator, column, num_dimensions, ranges);
 	idx_t next = 0;
 	while (scanner.Next()) {
 		const QVec8VectorReader reader(scanner.chunk.data[0]);
@@ -171,7 +188,8 @@ void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, co
 			filled[r] = true;
 		}
 	}
-	// Rows the snapshot does not hold (deleted) get zero codes: the index skips them
+	// Rows the table no longer holds (a checkpoint dropped them once no transaction could see them) get zero codes:
+	// no search ranks them
 	for (idx_t r = 0; r < num_embeddings; r++) {
 		if (filled[r]) {
 			continue;

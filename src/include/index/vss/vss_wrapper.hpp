@@ -229,7 +229,8 @@ private:
 	// are row ranges of the table (on average at most two per cluster) without the clusters' codes, which searches
 	// fill from the table; it returns the bytes before the cluster data then.
 	optional_idx WriteIndex(PDXRowGroup &row_group, std::ostream &out) {
-		if (!lean_source || !row_group.is_closed || dynamic_cast<PDX::FlatIndex *>(row_group.index.get())) {
+		if (!lean_source || !lean_source->HasTable() || !row_group.is_closed ||
+		    dynamic_cast<PDX::FlatIndex *>(row_group.index.get())) {
 			row_group.index->SaveToStream(out);
 			return optional_idx();
 		}
@@ -253,6 +254,7 @@ private:
 		std::sort(ranges.begin(), ranges.end());
 		idx_t cluster_bytes = 0;
 		idx_t num_row_ranges = 0;
+		std::vector<uint32_t> all_ids;
 		for (const auto &range : ranges) {
 			const idx_t num_rows = range.second / row_bytes;
 			std::vector<uint32_t> ids(num_rows);
@@ -261,12 +263,17 @@ private:
 			for (idx_t i = 0; i < num_rows; i++) {
 				num_row_ranges += i == 0 || ids[i] != ids[i - 1] + 1;
 			}
+			all_ids.insert(all_ids.end(), ids.begin(), ids.end());
 			cluster_bytes += range.second;
 		}
 		if (num_row_ranges > 2 * num_live_clusters || resident_bytes + cluster_bytes > bytes.size()) {
 			out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 			return optional_idx(resident_bytes);
 		}
+		// The rows the index holds give its own base and scale. They are stored, since later deletes and checkpoints
+		// can take rows from the table.
+		std::sort(all_ids.begin(), all_ids.end());
+		const auto params = lean_source->ComputeParams(all_ids);
 		out.write(bytes.data(), static_cast<std::streamsize>(resident_bytes));
 		for (const auto &range : ranges) {
 			out.write(bytes.data() + resident_bytes + range.first,
@@ -274,6 +281,7 @@ private:
 		}
 		out.write(bytes.data() + resident_bytes + cluster_bytes,
 		          static_cast<std::streamsize>(bytes.size() - resident_bytes - cluster_bytes));
+		VSSClusterCache::WriteLeanTail(out, params);
 		return optional_idx(resident_bytes);
 	}
 
@@ -1082,7 +1090,7 @@ private:
 			const idx_t chain_bytes = row_group.temporary_chain.blocks.empty() ? row_group.persisted_chain.num_bytes
 			                                                                   : row_group.temporary_chain.num_bytes;
 			if (chain_bytes < cluster_cache->GetClusterDataStart() + index->GetPagedDataSizeInBytes()) {
-				cluster_cache->SetLeanLayout();
+				cluster_cache->SetLeanLayout(chain_bytes);
 			}
 		}
 		// The old index points to the old cache: it goes first.
