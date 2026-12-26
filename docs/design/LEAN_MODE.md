@@ -4,11 +4,20 @@ Status: proposal, not implemented.
 
 ## Summary
 
-Lean mode keeps only the vertical 25% of each vector in the index (SAQ u4) and re-ranks survivors from the table's QVEC8 column. This removes the horizontal 75% that today duplicates the table. It works well only when each cluster's rows are contiguous in the table, so row groups are written in cluster order at ingest.
+Lean mode keeps only the vertical part of each vector in the index and re-ranks survivors from the table's QVEC8 column. This removes the horizontal part that today duplicates the table.
+
+PDX's layouts have a switchpoint between a vertical and a horizontal part:
+
+- **u8 (and f32):** the first 25% of the rotated dimensions are vertical (`PROPORTION_HORIZONTAL_DIM = 0.75` in `GetPDXDimensionSplit`): 192 of 768, 256 of 1024. Lean keeps these 192 bytes per row instead of 768.
+- **u4 (SAQ):** from 640 dimensions (`SAQ_PDX_U8_HEAD_MIN_DIMENSIONS`), a 64-dimension 8-bit head in PCA order is vertical, and the tail chunks are per-row records.
+
+Measured on Cohere (below), the u8 vertical part prunes well and the SAQ head does not, so lean mode builds on the u8 layout.
+
+It works well only when each cluster's rows are contiguous in the table, so row groups are written in cluster order at ingest.
 
 The recommended design has three parts:
 
-- **Search:** prune with the index's partial u4 distance, then compute the full distance of survivors from the table with an 8-bit integer kernel. One distance source fills the top-k heap.
+- **Search:** prune with the index's partial u8 distance on its vertical part, then compute the full distance of survivors from the table with an 8-bit integer kernel. One distance source fills the top-k heap.
 - **Ingest:** a DuckIR operator buffers a row group's worth of rows, clusters them, and emits them in cluster order. The index clusters each row group again with the same order-independent clustering and derives each cluster's row range.
 - **Per row group:** a row group is lean only if it was written sorted. Other row groups keep full index storage, so trickle inserts and updates degrade gracefully.
 
@@ -19,7 +28,7 @@ Lean mode is opt-in per index, allows one lean index per table, and works alongs
 A lean row group answers a query in four steps, and the top-k heap only ever holds full distances computed from the table.
 
 1. **Rank clusters** by centroid distance, as today.
-2. **Prune** each probed cluster with the index's u4 partial distance on the first 25% of rotated dimensions, using PDX's existing bound against the current k-th distance.
+2. **Prune** each probed cluster with the index's u8 partial distance on its vertical 25% of rotated dimensions, with PDX's ADSampling test against the current k-th distance.
 3. **Fetch survivors** from the table. A cluster is one contiguous row range, so survivors are read with one range scan of the QVEC8 column (about one 256 KB block per cluster at 768 dims), not with per-row fetches.
 4. **Re-rank** survivors with the full distance from their QVEC8 codes, and update the heap and threshold.
 
@@ -41,6 +50,24 @@ q·x (QVEC8 query, q_i = b_q + s_q·d_i) = N·b·b_q + b·s_q·Σd + b_q·s·Σc
 - **Per row:** one SIMD dot product over the codes, then a few scalar operations with b, s, ‖x‖² and Σc, all read from the row.
 - **Precision:** with a QVEC8 query the distance is exact on the dequantized query and row, up to float cancellation when the distance is tiny compared with the norms. The only extra error is the query's own 8-bit quantization (top-10 overlap 0.94 with the float query's on hard synthetic data); a FLOAT query avoids it at about 1.5× the cost.
 - **Speed** (200k rows × 768 dims, one thread, M2): 16 ms with a QVEC8 query, 23 ms with a FLOAT query, against 170 ms for DuckDB's `array_distance` on FLOAT[768].
+
+## Measurement (phase 2, standalone)
+
+Cohere wikipedia 768-d, the first 245,760 rows (two row groups of 122,880, 480 clusters each), 100 test queries, cosine (normalized, L2), top-10 recall against exact float. A standalone prototype in C++ (not DuckIR): k-means per row group, the vertical part quantized to 8 bits per dimension, survivors re-ranked from QVEC8 rows stored in cluster order.
+
+| Vertical part kept | Pruning | n_probe | Recall | Rows probed | Survivors re-ranked |
+| --- | --- | --- | --- | --- | --- |
+| none: exact float on all probed rows | - | 24 | 0.941 | 18,891 | - |
+| u8, first 25% (192 dims, random rotation) | ADSampling | 24 | 0.931 | 18,891 | 1,373 (7%) |
+| SAQ head (64 PCA dims, 51% of the variance) | variance-scaled | 24 | 0.931 | 18,891 | 8,607 (46%) |
+| none: exact float on all probed rows | - | 48 | 0.980 | 36,682 | - |
+| u8, first 25% | ADSampling | 48 | 0.965 | 36,682 | 1,737 (5%) |
+| SAQ head | variance-scaled | 48 | 0.965 | 36,682 | 13,003 (35%) |
+
+- Pruning on the u8 vertical part loses no recall against re-ranking every probed row; the remaining loss against float is QVEC8's own (next point).
+- **QVEC8's error on Cohere:** brute-force top-10 recall is 0.980 with a FLOAT query and 0.978 with a QVEC8 query. Cohere rows have outlier dimensions: their 10 extreme values span 77% of a row's range, so the per-row step is about four times coarser than the rest needs. LVQ8 after a random rotation reaches 0.994 (FLOAT query) and 0.996 (LVQ8 query), and per-dimension 8-bit 0.995. A rotated QVEC8 is an open design choice.
+- Today's DuckIR indexes on the same data (index join, 100 queries, one thread): u8 0.907 / 0.951 and u4 0.916 / 0.963 recall at n_probe 24 / 48, about 0.4 to 0.7 ms per query. Their clustering differs from the prototype's, so recall compares only loosely.
+- Latency of lean search is not measured: the prototype's loops are scalar. A survivor costs about 150 ns to re-rank in memory, so 1,400 to 1,700 survivors add about 0.2 to 0.3 ms per query. Out of core is not measured.
 
 ## Sorting on ingest
 
@@ -79,7 +106,7 @@ Each row group records whether it is lean, and a lean row group stores row range
 | Lean flag and storage version | row group | a few bytes |
 | Centroids (rotated, f32) | cluster | ~370 KB |
 | Row range [start, end) of the main run | cluster | 16 bytes |
-| Vertical 25% of dims, SAQ u4, in PDX layout | row | 96 bytes per row, ~11.8 MB |
+| Vertical 25% of dims, u8, in PDX layout | row | 192 bytes per row, ~23.6 MB |
 | Exceptions: row id and full index storage | stray row | as today, per row |
 
 - **Exceptions:** rows of a cluster outside its main run, from boundary cuts or mismatched assignments. They are searched as today, from the index, and merged into the same heap.
@@ -120,7 +147,7 @@ Each phase ends with a measurement that decides whether the next one is worth bu
 
 - **Vacuum and row ids:** does DuckDB v2.0.1 ever merge or rewrite row groups of a table with indexes, changing row ids? If yes, lean mode needs to detect it per row group.
 - **Order-independent clustering:** float summation order may move borderline rows between clusters. How many exceptions this causes decides between it and the cluster-id column.
-- **Survivor count:** lean pays per survivor fetched. If u4 pruning on 25% of dimensions leaves too many survivors, fetch cost dominates. Phase 2 measures this.
+- **Survivor count:** lean pays per survivor fetched. On Cohere, u8 pruning on 25% of dimensions leaves 5 to 7% of probed rows (see Measurement); out of core is still to measure.
 - **Out of core:** today PDX reads index pages; lean reads table blocks instead. Both go through the buffer manager, but the cache now competes with ordinary table scans.
 - **Batch insert conditions:** inserts with `RETURNING`, `ON CONFLICT` or `preserve_insertion_order = false` lose row-group alignment and fall back to exceptions or full storage.
 - **Memory on ingest:** each thread buffers one row group (about 96 MB at 768 dims for QVEC8, 4× for FLOAT input) before it can emit.
