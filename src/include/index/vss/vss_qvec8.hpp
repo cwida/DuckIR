@@ -123,7 +123,7 @@ private:
 	const int32_t *code_sums;
 	const uint8_t *codes;
 	const ValidityMask &code_validity;
-	unique_ptr<QVec8Rotation> rotation;
+	mutable unique_ptr<QVec8Rotation> rotation;
 };
 
 } // namespace duckdb

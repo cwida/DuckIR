@@ -48,19 +48,28 @@ The `lean` index option (`WITH (lean = true)`, u8 on a rotated QVEC8 column, wit
 - The index rotates with QVEC8's FHT signs (`ADSamplingPruner` from packed signs).
 - On a cluster cache miss, `VSSClusterCache` reads the cluster's row ids from the index's own storage and fills the codes from the table (`VSSLeanSource::FillCluster`): a committed-snapshot range scan of the QVEC8 column (`TableRangeScanner`), the affine code map, and PDX's compact u8 layout. The u8 base and scale are recomputed per row group from the QVEC8 rows' base and step. Deleted rows are left as zeros: the index already holds them as tombstones.
 - The build sees each row group's rows in an order set by their values, so its clustering does not depend on row order. `duckir_lean_cluster_order('idx')` gives each row's position in the index's cluster storage order (PDX's nearest-centroid chain), to sort a table by.
-- Not yet: the index still writes the cluster data (so its size is not reduced), and no persistence or maintenance rules for lean row groups. The hidden setting `duckir_vss_lean_drop_clusters` drops each filled cluster on release, to measure misses.
+- Storage: when a closed row group's clusters are row ranges of the table (on average at most two ranges per cluster), the index writes it without the clusters' codes: resident data, each cluster's row ids, the sketches. A miss then reads only the row ids from the home. Other row groups (unsorted, open, or appended to) keep full storage. A lean row group takes deletes as tombstones and keeps them across checkpoints in its unwritten-delete chain; an append materializes it from the table into a full index.
+- Not yet: the build does not sort the table itself, and a lean row group whose table rows are updated is not detected (an update moves rows, so their ids leave the cluster's ranges). The hidden setting `duckir_vss_lean_drop_clusters` makes every paged index drop each cluster on release, to measure misses.
 
-Measured on Cohere 768-d, 245,760 rows, cosine, n_probe 24, 100 queries through the index join, one thread, with the table and the index in the OS page cache (cold here means DuckDB's buffer pool is empty):
+Measured on Cohere 768-d, 245,760 rows (two row groups, 960 clusters), cosine, n_probe 24 (52 clusters probed per query), 100 queries through the index join, one thread, the table and the index in memory. Cold means a fresh process: DuckDB's buffer pool is empty, the OS page cache is not. Per query, best of five runs on a shared machine:
 
-| | Recall | Cold (first run) | Warm (cluster cache hits) | Every probe misses |
+| | Recall | Cold | Warm (cluster cache hits) | Every probe misses |
 | --- | --- | --- | --- | --- |
-| Today's u8 index on the FLOAT column, paged | 0.907 | 2.9 ms/query | 0.4 to 0.7 ms/query | - |
-| Lean, table sorted by `duckir_lean_cluster_order` | 0.910 | 4.5 ms/query | 0.5 to 0.8 ms/query (one run 1.7) | 5.5 to 7.5 ms/query |
-| Lean, table in id order (unsorted) | 0.910 | - | - | 98 ms/query |
+| Today's u8 index on the FLOAT column, paged | 0.907 | 1.2 ms | 0.32 to 0.36 ms | 0.43 to 0.48 ms |
+| Lean, table sorted by `duckir_lean_cluster_order` | 0.910 | 1.6 ms | 0.35 to 0.40 ms | 1.83 to 1.95 ms |
+| Lean, table in id order (unsorted) | 0.910 | - | - | 98 ms (before the faster fill) |
+
+Index size on disk (DuckDB blocks used by the index):
+
+| | With cluster sketches (default) | Without |
+| --- | --- | --- |
+| Today's u8 index | 210 MB | 182 MB |
+| Lean, sorted table | 30 MB | 2.8 MB |
 
 - Sorting works: rebuilding the lean index on the sorted table gives exactly one row range per cluster (960 ranges for 960 clusters); in id order, 245,150.
-- A fill costs about 0.3 ms per cluster, slower than the standalone estimate (0.09 ms to read, 0.04 ms to convert): the range scan's per-chunk work and the struct reader dominate. That is the first thing to profile.
-- Unsorted row groups cost about 5.6 ms per cluster, since every cluster spans most of the row group. They must keep full index storage.
+- The sketches (14 MB per row group) are most of what a lean index keeps; the resident data is 0.9 MB and the row ids 0.5 MB per row group.
+- A fill costs about 27 µs per cluster against about 2 µs to copy a cluster from DuckDB's buffer pool. Converting straight into PDX's layout (no intermediate row-major buffer or 4-byte copies) and not building the QVEC8 rotation for every scanned chunk cut it from about 110 µs. What is left is DuckDB's range scan of the struct column (the codes, plus three ALP-RD and one bit-packed field) and the conversion.
+- Unsorted row groups cost about 5.6 ms per cluster, since every cluster spans most of the row group: they keep full index storage.
 
 ### Earlier variant: keep the vertical part and re-rank survivors
 

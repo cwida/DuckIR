@@ -194,9 +194,22 @@ public:
 
 	// Lean mode prototype: a miss fills the cluster from the table rows [row_start, row_start + row_count)
 	void SetLeanSource(VSSLeanSource &source, row_t row_start, idx_t row_count);
+	// The home holds each cluster's row ids only, not its codes (VSSWrapperParallel::WriteIndex)
+	void SetLeanLayout();
+	bool IsLeanLayout() const {
+		return lean_layout;
+	}
+	// Writes the stream the index would have written: the resident data, each cluster filled from the table, the
+	// sketches
+	void WriteFullIndex(const PDX::IPDXIndex &resident_index, std::ostream &out);
 
 private:
 	optional_ptr<VSSLeanSource> lean_source;
+	bool lean_layout = false;
+	// The codes the home leaves out, before the sketch data
+	idx_t lean_omitted_bytes = 0;
+	// Where a cluster's row ids are in the home, from the start of the cluster data
+	idx_t GetIdsOffset(idx_t offset) const;
 	row_t lean_row_start = 0;
 	idx_t lean_row_count = 0;
 

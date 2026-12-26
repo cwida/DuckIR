@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
+#include <atomic>
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/storage/storage_index.hpp"
@@ -19,14 +20,15 @@ public:
 	VSSLeanSource(Allocator &allocator, StorageIndex column, idx_t num_dimensions, bool is_normalized);
 
 	// Set at the start of each search, under the index's search lock: the table and the committed snapshot to read.
-	void SetTable(DataTable &table, const TransactionData &snapshot, bool drop_clusters);
+	void SetTable(DataTable &table, const TransactionData &snapshot);
 
 	// dst holds the cluster's num_embeddings row ids (as the index stored them), and receives after them the cluster's
 	// u8 codes in PDX's compact layout, as SaveClusterData writes them. row_start: the row group's first row.
 	void FillCluster(row_t row_start, idx_t row_count, idx_t num_embeddings, char *dst);
 
-	// Whether a cluster's filled bytes are dropped on release (duckir_vss_lean_drop_clusters), to measure misses.
-	bool drop_clusters = false;
+	// Whether every paged index, lean or not, drops a cluster on release (duckir_vss_lean_drop_clusters), to measure
+	// misses. Set by each search.
+	static std::atomic<bool> drop_clusters;
 
 	static constexpr const char *DROP_CLUSTERS_SETTING = "duckir_vss_lean_drop_clusters";
 

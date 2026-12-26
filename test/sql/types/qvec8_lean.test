@@ -1,8 +1,16 @@
 # name: test/sql/types/qvec8_lean.test
-# description: Lean mode prototype: an index with lean = true fills probed clusters from the table's QVEC8 rows and returns the rows a full u8 index returns
+# description: Lean mode prototype: an index with lean = true fills probed clusters from the table's QVEC8 rows, keeps no codes for a row group sorted by cluster, and returns the same rows after checkpoints, restarts, deletes and inserts
 # group: [types]
 
 require duckir
+
+load {TEST_DIR}/qvec8_lean_main.db
+
+statement ok
+ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
+
+statement ok
+SET checkpoint_threshold = '10GB';
 
 statement ok
 SET duckir_vss_enable_cluster_paging = true;
@@ -13,45 +21,106 @@ SET duckir_vss_n_probe = 0;
 statement ok
 SET duckir_vss_cluster_sketch_check_mode = 'never';
 
+# Three closed row groups (IVF)
 statement ok
-CREATE TABLE t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.11 * d) FOR d IN range(64)]::QVEC8(64) AS qv FROM range(6000) t(i);
+CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(64)]::QVEC8(64) AS qv FROM range(12288) t(i);
 
 statement ok
-CREATE TABLE q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(64)]::FLOAT[64] AS emb FROM range(5) t(id);
+CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(64)]::FLOAT[64] AS emb FROM range(5) t(id);
 
-# Lean needs u8 on a rotated QVEC8 column
 statement error
-CREATE INDEX bad ON t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'f32');
+CREATE INDEX bad ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'f32');
 ----
 needs quantization 'u8'
 
 statement ok
-CREATE INDEX lidx ON t USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+CREATE INDEX l0 ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
 
 statement ok
-CREATE TABLE lean_result AS SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
+CREATE TABLE l.ts AS SELECT t.* FROM l.t t JOIN duckir_lean_cluster_order('l0') o ON t.rowid = o.row_id ORDER BY o.sort_key, o.row_id;
 
-# Every probe reads the table
+statement ok
+CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+
+# The clustering does not depend on row order: each cluster of the sorted table is one row range
+query I
+SELECT count(*) FILTER (WHERE sort_key IS DISTINCT FROM prev) = count(DISTINCT sort_key) FROM (SELECT sort_key, lag(sort_key) OVER (ORDER BY row_id) AS prev FROM duckir_lean_cluster_order('ls'));
+----
+true
+
+query I
+SELECT avg(len(list_intersect(r.ids, b.ids))) >= 9 FROM
+(SELECT qid, list(id) AS ids FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN
+(SELECT qid, list(id) AS ids FROM (SELECT qid, id, array_distance(qv, emb) AS d FROM l.q q, l.ts QUALIFY row_number() OVER (PARTITION BY qid ORDER BY d) <= 10) GROUP BY qid) b USING (qid);
+----
+true
+
+query II nosort lean
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+----
+
+# Every probe reads the table: the same rows
 statement ok
 SET duckir_vss_lean_drop_clusters = true;
 
-query I
-SELECT count(*) FROM (SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN lean_result USING (qid) WHERE r.ids != lean_result.ids;
+query II nosort lean
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
-0
 
 statement ok
 SET duckir_vss_lean_drop_clusters = false;
 
 statement ok
-DROP INDEX lidx;
+CHECKPOINT l;
+
+restart
 
 statement ok
-CREATE INDEX fidx ON t USING DUCKIR_VSS (qv) WITH (seed = 1);
+ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
-# The same clusters searched with the index's own codes: at most a few rows differ (the codes round the same values
-# from different rotations)
-query I
-SELECT avg(len(list_intersect(r.ids, lean_result.ids))) >= 9 FROM (SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN lean_result USING (qid);
+statement ok
+SET checkpoint_threshold = '10GB';
+
+query II nosort lean
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
-true
+
+# Deletes: the deleted rows are gone, also after a checkpoint and a restart
+statement ok
+CREATE TABLE l.deleted AS SELECT DISTINCT id FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 3);
+
+statement ok
+DELETE FROM l.ts WHERE id IN (SELECT id FROM l.deleted);
+
+query I
+SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) WHERE id IN (SELECT id FROM l.deleted);
+----
+0
+
+query II nosort after_delete
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+----
+
+statement ok
+CHECKPOINT l;
+
+restart
+
+statement ok
+ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
+
+query II nosort after_delete
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+----
+
+# Inserts land in a new row group, which keeps full storage
+statement ok
+INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(64) FROM l.q;
+
+query I
+SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 1) WHERE id = 100000 + qid;
+----
+5
+
+statement ok
+CHECKPOINT l;

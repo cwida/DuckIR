@@ -277,6 +277,51 @@ void VSSClusterCache::SetLeanSource(VSSLeanSource &source, const row_t row_start
 	lean_row_count = row_count;
 }
 
+idx_t VSSClusterCache::GetIdsOffset(const idx_t offset) const {
+	return lean_layout ? offset / (index->GetNumDimensions() + sizeof(uint32_t)) * sizeof(uint32_t) : offset;
+}
+
+void VSSClusterCache::SetLeanLayout() {
+	lean_layout = true;
+	idx_t cluster_bytes = 0;
+	for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
+		cluster_bytes += index->GetClusterDataRange(cluster).second;
+	}
+	lean_omitted_bytes = cluster_bytes / (index->GetNumDimensions() + sizeof(uint32_t)) * index->GetNumDimensions();
+}
+
+void VSSClusterCache::WriteFullIndex(const PDX::IPDXIndex &resident_index, std::ostream &out) {
+	std::string buffer(cluster_data_start, '\0');
+	if (temporary_chain) {
+		temporary_chain->ReadRange(buffer_manager, 0, cluster_data_start, &buffer[0]);
+	} else {
+		reader.ReadRange(*chain, 0, cluster_data_start, &buffer[0]);
+	}
+	out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+	std::vector<std::pair<uint64_t, uint32_t>> order;
+	for (uint32_t cluster = 0; cluster < num_clusters; cluster++) {
+		if (resident_index.GetClusterDataRange(cluster).second > 0) {
+			order.emplace_back(resident_index.GetClusterDataRange(cluster).first, cluster);
+		}
+	}
+	std::sort(order.begin(), order.end());
+	idx_t cluster_bytes = 0;
+	for (const auto &entry : order) {
+		const auto size = resident_index.GetClusterDataRange(entry.second).second;
+		const char *data = Acquire(entry.second);
+		out.write(data, static_cast<std::streamsize>(size));
+		Release(entry.second);
+		cluster_bytes += size;
+	}
+	const idx_t home_bytes = temporary_chain ? temporary_chain->num_bytes : chain->num_bytes;
+	const idx_t sketch_start = cluster_data_start + cluster_bytes - lean_omitted_bytes;
+	if (home_bytes > sketch_start) {
+		std::string sketches(home_bytes - sketch_start, '\0');
+		ReadFromHome(cluster_bytes - lean_omitted_bytes, sketches.size(), &sketches[0]);
+		out.write(sketches.data(), static_cast<std::streamsize>(sketches.size()));
+	}
+}
+
 void VSSClusterCache::BindIndex(const PDX::IPDXIndex &index_p, const idx_t cluster_data_start_p) {
 	index = &index_p;
 	cluster_data_start = cluster_data_start_p;
@@ -371,7 +416,8 @@ const char *VSSClusterCache::Acquire(const uint32_t cluster_id) {
 			if (lean_source) {
 				// The row ids from the index, the codes from the table (u8 clusters: N + 4 bytes per row)
 				const idx_t num_embeddings = range.second / (index->GetNumDimensions() + sizeof(uint32_t));
-				ReadFromHome(range.first, num_embeddings * sizeof(uint32_t), char_ptr_cast(new_block.GetDataMutable()));
+				ReadFromHome(GetIdsOffset(range.first), num_embeddings * sizeof(uint32_t),
+				             char_ptr_cast(new_block.GetDataMutable()));
 				lean_source->FillCluster(lean_row_start, lean_row_count, num_embeddings,
 				                         char_ptr_cast(new_block.GetDataMutable()));
 			} else {
@@ -391,7 +437,7 @@ void VSSClusterCache::Release(const uint32_t cluster_id) {
 	cluster.pin_count--;
 	if (cluster.pin_count == 0) {
 		cluster.pinned_block.Destroy();
-		if (lean_source && lean_source->drop_clusters) {
+		if (VSSLeanSource::drop_clusters) {
 			cluster.block.reset();
 		}
 	}
@@ -425,7 +471,8 @@ const char *VSSClusterCache::AcquireSketch(const uint32_t cluster_id) {
 			}
 			auto new_block = buffer_manager.Allocate(MemoryTag::EXTENSION, range.second, /*can_destroy=*/true);
 			SetSketchEvictionQueue(cluster, new_block);
-			ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
+			ReadFromHome(lean_layout ? range.first - lean_omitted_bytes : range.first, range.second,
+			             char_ptr_cast(new_block.GetDataMutable()));
 			cluster.sketch_block = new_block.GetBlockHandle();
 			cluster.pinned_sketch_block = std::move(new_block);
 		}

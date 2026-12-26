@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <ostream>
 #include <vector>
 
@@ -214,6 +215,67 @@ private:
 	std::mutex row_groups_mutex;
 	// The persisted chains of removed row groups, freed at the next checkpoint.
 	std::vector<VSSBlockChain> orphaned_chains;
+
+	// Gives a lean index's resident load something to point to: it never acquires a cluster.
+	struct NoClusterSource : public PDX::IClusterSource {
+		const char *Acquire(uint32_t) override {
+			throw InternalException("DuckIR VSS: a resident index load acquired a cluster");
+		}
+		void Release(uint32_t) override {
+		}
+	};
+
+	// Writes the row group's index to `out`. Lean mode prototype: a lean index writes a closed row group whose clusters
+	// are row ranges of the table (on average at most two per cluster) without the clusters' codes, which searches
+	// fill from the table; it returns the bytes before the cluster data then.
+	optional_idx WriteIndex(PDXRowGroup &row_group, std::ostream &out) {
+		if (!lean_source || !row_group.is_closed || dynamic_cast<PDX::FlatIndex *>(row_group.index.get())) {
+			row_group.index->SaveToStream(out);
+			return optional_idx();
+		}
+		std::stringstream full_stream;
+		row_group.index->SaveToStream(full_stream);
+		const std::string bytes = full_stream.str();
+		std::istringstream in(bytes);
+		NoClusterSource no_source;
+		auto resident_index = PDX::LoadPDXIndexFromStream(in, *pruner, &no_source, &memory_allocator);
+		const auto resident_bytes = static_cast<idx_t>(in.tellg());
+		const idx_t row_bytes = GetNumDimensions() + sizeof(uint32_t);
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		idx_t num_live_clusters = 0;
+		for (uint32_t cluster = 0; cluster < resident_index->GetNumClusters(); cluster++) {
+			const auto range = resident_index->GetClusterDataRange(cluster);
+			if (range.second > 0) {
+				ranges.push_back(range);
+				num_live_clusters++;
+			}
+		}
+		std::sort(ranges.begin(), ranges.end());
+		idx_t cluster_bytes = 0;
+		idx_t num_row_ranges = 0;
+		for (const auto &range : ranges) {
+			const idx_t num_rows = range.second / row_bytes;
+			std::vector<uint32_t> ids(num_rows);
+			memcpy(ids.data(), bytes.data() + resident_bytes + range.first, num_rows * sizeof(uint32_t));
+			std::sort(ids.begin(), ids.end());
+			for (idx_t i = 0; i < num_rows; i++) {
+				num_row_ranges += i == 0 || ids[i] != ids[i - 1] + 1;
+			}
+			cluster_bytes += range.second;
+		}
+		if (num_row_ranges > 2 * num_live_clusters || resident_bytes + cluster_bytes > bytes.size()) {
+			out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+			return optional_idx(resident_bytes);
+		}
+		out.write(bytes.data(), static_cast<std::streamsize>(resident_bytes));
+		for (const auto &range : ranges) {
+			out.write(bytes.data() + resident_bytes + range.first,
+			          static_cast<std::streamsize>(range.second / row_bytes * sizeof(uint32_t)));
+		}
+		out.write(bytes.data() + resident_bytes + cluster_bytes,
+		          static_cast<std::streamsize>(bytes.size() - resident_bytes - cluster_bytes));
+		return optional_idx(resident_bytes);
+	}
 
 	void SortRowsByValue(row_t *row_ids, float *embeddings, const idx_t num_embeddings) const {
 		const idx_t n = GetNumDimensions();
@@ -697,6 +759,15 @@ public:
 			// keeps its home and its tombstones (paging it again would drop them) and stays dirty.
 			bool persist_with_unwritten_deletes = false;
 			// Before its chain is freed: the full index is read from it.
+			// Lean mode prototype: a lean row group only takes deletes, which it keeps as tombstones until the next
+			// load reconciles them with the table, as when its materialization runs out of memory
+			if (row_group->cluster_cache && row_group->cluster_cache->IsLeanLayout() && !copy_temporary_chain) {
+				if (row_group->temporary_chain.blocks.empty()) {
+					continue;
+				}
+				copy_temporary_chain = true;
+				persist_with_unwritten_deletes = true;
+			}
 			if (row_group->cluster_cache && !copy_temporary_chain) {
 				try {
 					MaterializeRowGroup(*row_group, *reader, buffer_manager);
@@ -724,12 +795,13 @@ public:
 			}
 			VSSBlockChainWriter writer(allocator);
 			VSSChainOutputStream out(writer);
+			optional_idx lean_resident_bytes;
 			try {
 				row_group->persisted_chain.Free(allocator);
 				if (copy_temporary_chain) {
 					row_group->temporary_chain.CopyTo(buffer_manager, out);
 				} else {
-					row_group->index->SaveToStream(out);
+					lean_resident_bytes = WriteIndex(*row_group, out);
 				}
 			} catch (std::exception &ex) {
 				if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
@@ -747,6 +819,8 @@ public:
 			// unless the write ran out of memory (an empty chain, which the directory leaves out).
 			if (copy_temporary_chain && row_group->cluster_cache) {
 				row_group->persisted_resident_bytes = row_group->cluster_cache->GetClusterDataStart();
+			} else if (lean_resident_bytes.IsValid()) {
+				row_group->persisted_resident_bytes = lean_resident_bytes.GetIndex();
 			} else {
 				const auto chain_bytes = row_group->persisted_chain.num_bytes;
 				const auto paged_bytes = row_group->index->GetPagedDataSizeInBytes();
@@ -966,7 +1040,7 @@ private:
 		}
 		VSSTemporaryChainWriter writer(buffer_manager);
 		VSSChainOutputStream out(writer);
-		row_group.index->SaveToStream(out);
+		WriteIndex(row_group, out);
 		row_group.temporary_chain = writer.Finish();
 		row_group.num_unwritten_deletes = 0;
 		PageRowGroup(row_group, reader, buffer_manager);
@@ -1004,6 +1078,12 @@ private:
 		if (cluster_cache && lean_source) {
 			cluster_cache->SetLeanSource(*lean_source, row_group.row_start,
 			                             static_cast<idx_t>(row_group.row_end - row_group.row_start));
+			// A chain shorter than its resident data and paged data holds no codes (WriteIndex)
+			const idx_t chain_bytes = row_group.temporary_chain.blocks.empty() ? row_group.persisted_chain.num_bytes
+			                                                                   : row_group.temporary_chain.num_bytes;
+			if (chain_bytes < cluster_cache->GetClusterDataStart() + index->GetPagedDataSizeInBytes()) {
+				cluster_cache->SetLeanLayout();
+			}
 		}
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
@@ -1016,7 +1096,12 @@ private:
 		auto resident_cache = std::move(row_group.cluster_cache);
 		auto resident_index = std::move(row_group.index);
 		try {
-			if (!row_group.temporary_chain.blocks.empty()) {
+			if (resident_cache && resident_cache->IsLeanLayout()) {
+				// Lean mode prototype: the chain has no codes, so the full index is rebuilt with the table's
+				std::stringstream full;
+				resident_cache->WriteFullIndex(*resident_index, full);
+				row_group.index = PDX::LoadPDXIndexFromStream(full, *pruner, nullptr, &memory_allocator);
+			} else if (!row_group.temporary_chain.blocks.empty()) {
 				VSSTemporaryChainReader temporary_reader(buffer_manager, row_group.temporary_chain);
 				VSSChainInputStream in(temporary_reader);
 				row_group.index = PDX::LoadPDXIndexFromStream(in, *pruner, nullptr, &memory_allocator);

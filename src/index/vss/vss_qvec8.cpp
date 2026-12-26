@@ -123,7 +123,6 @@ QVec8VectorReader::QVec8VectorReader(Vector &vector)
 	squared_norms = UnifiedVectorFormat::GetData<float>(squared_norm_format);
 	code_sums = UnifiedVectorFormat::GetData<int32_t>(code_sum_format);
 	codes = FlatVector::GetData<uint8_t>(ArrayVector::GetChild(entries[QVec8Type::CODES_INDEX]));
-	rotation = QVec8Rotation::Create(num_dimensions);
 }
 
 bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
@@ -132,6 +131,10 @@ bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
 		return false;
 	}
 	DequantizeCodes(qvec8_row.base, qvec8_row.step, qvec8_row.codes, num_dimensions, output);
+	// Created on first use: readers that only read codes do not pay for it
+	if (!rotation && QVec8Rotation::IsRotated(num_dimensions)) {
+		rotation = QVec8Rotation::Create(num_dimensions);
+	}
 	if (rotation) {
 		rotation->Unrotate(output, output);
 	}

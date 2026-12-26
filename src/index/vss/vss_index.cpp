@@ -95,6 +95,9 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		throw InternalException("Unsupported quantization: %s", index_options.quantization);
 	}
 	if (index_options.lean) {
+		if (!enable_cluster_paging) {
+			throw InvalidInputException("DuckIR VSS index option 'lean' needs duckir_vss_enable_cluster_paging");
+		}
 		vss_wrapper->lean_source = make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]),
 		                                                    num_dimensions, vss_wrapper->IsNormalized());
 	}
@@ -173,18 +176,17 @@ unique_ptr<StorageLockKey> VSSIndex::SyncAndLockForSearch(ClientContext &context
 		auto _lock = rwlock.GetSharedLock();
 		in_sync = IsInSyncWithTable(table);
 	}
+	Value drop_clusters;
+	VSSLeanSource::drop_clusters = context.TryGetCurrentSetting(VSSLeanSource::DROP_CLUSTERS_SETTING, drop_clusters) &&
+	                               !drop_clusters.IsNull() && drop_clusters.GetValue<bool>();
+	// Before a sync, which may rebuild a lean row group from the table
+	if (vss_wrapper->lean_source) {
+		vss_wrapper->lean_source->SetTable(table, GetCommittedSnapshot(/*all_committed=*/true));
+	}
 	if (!in_sync) {
 		SyncWithTable(context, table);
 	}
-	auto lock = rwlock.GetSharedLock();
-	if (vss_wrapper->lean_source) {
-		Value drop_clusters;
-		vss_wrapper->lean_source->SetTable(
-		    table, GetCommittedSnapshot(),
-		    context.TryGetCurrentSetting(VSSLeanSource::DROP_CLUSTERS_SETTING, drop_clusters) &&
-		        !drop_clusters.IsNull() && drop_clusters.GetValue<bool>());
-	}
-	return lock;
+	return rwlock.GetSharedLock();
 }
 
 idx_t VSSIndex::GetRowGroupSize() const {

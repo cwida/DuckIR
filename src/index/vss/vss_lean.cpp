@@ -50,11 +50,12 @@ VSSLeanSource::VSSLeanSource(Allocator &allocator_p, StorageIndex column_p, cons
       is_normalized(is_normalized_p) {
 }
 
-void VSSLeanSource::SetTable(DataTable &table_p, const TransactionData &snapshot_p, const bool drop_clusters_p) {
+std::atomic<bool> VSSLeanSource::drop_clusters {false};
+
+void VSSLeanSource::SetTable(DataTable &table_p, const TransactionData &snapshot_p) {
 	lock_guard<mutex> guard(lock);
 	table = &table_p;
 	snapshot = make_uniq<TransactionData>(snapshot_p);
-	drop_clusters = drop_clusters_p;
 }
 
 // The factor that normalizes a row whose dequantized values have squared norm squared_norm (1 without normalization)
@@ -100,10 +101,19 @@ void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, co
 	const auto quantization = GetParams(row_start, row_count);
 	const idx_t n = num_dimensions;
 	const auto row_ids = reinterpret_cast<const uint32_t *>(dst);
-	// The cluster's rows in row id order, as row ranges
+	// The cluster's rows in row id order (usually already), as row ranges
 	std::vector<uint32_t> order(num_embeddings);
 	std::iota(order.begin(), order.end(), 0);
-	std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return row_ids[a] < row_ids[b]; });
+	if (!std::is_sorted(row_ids, row_ids + num_embeddings)) {
+		std::vector<uint64_t> keys(num_embeddings);
+		for (idx_t i = 0; i < num_embeddings; i++) {
+			keys[i] = (static_cast<uint64_t>(row_ids[i]) << 32) | i;
+		}
+		std::sort(keys.begin(), keys.end());
+		for (idx_t i = 0; i < num_embeddings; i++) {
+			order[i] = static_cast<uint32_t>(keys[i]);
+		}
+	}
 	std::vector<VSSRowRange> ranges;
 	for (const auto position : order) {
 		const auto row_id = static_cast<row_t>(row_ids[position]);
@@ -113,9 +123,15 @@ void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, co
 			ranges.push_back({row_id, row_id + 1});
 		}
 	}
-	// Codes, row-major in cluster order; rows the snapshot does not hold (deleted) stay 0, the index skips them
-	auto codes = make_unsafe_uniq_array_uninitialized<uint8_t>(num_embeddings * n);
-	memset(codes.get(), 0, num_embeddings * n);
+	// Each row's codes go straight to PDX's compact u8 layout: the vertical dimensions in groups of
+	// U8_INTERLEAVE_SIZE, each group's rows one after the other, then the horizontal dimensions in blocks of H_DIM_SIZE
+	const auto split = PDX::GetPDXDimensionSplit(static_cast<uint32_t>(n));
+	const idx_t vertical = split.vertical_dimensions;
+	D_ASSERT(vertical % PDX::U8_INTERLEAVE_SIZE == 0 && (n - vertical) % PDX::H_DIM_SIZE == 0);
+	uint8_t *const data = reinterpret_cast<uint8_t *>(dst) + num_embeddings * sizeof(uint32_t);
+	uint8_t *const horizontal = data + num_embeddings * vertical;
+	std::vector<bool> filled(num_embeddings, false);
+	auto row_codes = make_unsafe_uniq_array_uninitialized<uint8_t>(n);
 	TableRangeScanner scanner(*table, allocator, {column, StorageIndex()},
 	                          {QVec8Type::Get(num_dimensions), LogicalType::ROW_TYPE}, *snapshot, ranges);
 	idx_t next = 0;
@@ -139,30 +155,33 @@ void VSSLeanSource::FillCluster(const row_t row_start, const idx_t row_count, co
 			const float factor = NormalizeFactor(is_normalized, row.squared_norm);
 			const float a = (row.base * factor - quantization.base) * quantization.scale + 0.5f;
 			const float b = row.step * factor * quantization.scale;
-			uint8_t *out = codes.get() + order[next] * n;
+			uint8_t *__restrict const codes = row_codes.get();
+			const uint8_t *__restrict const source = row.codes;
 			for (idx_t d = 0; d < n; d++) {
-				const float v = a + b * static_cast<float>(row.codes[d]);
-				out[d] = static_cast<uint8_t>(v <= 0 ? 0 : (v >= 255 ? 255 : static_cast<int>(v)));
+				const float v = std::min(std::max(a + b * static_cast<float>(source[d]), 0.0f), 255.0f);
+				codes[d] = static_cast<uint8_t>(static_cast<int32_t>(v));
 			}
+			const idx_t r = order[next];
+			for (idx_t d = 0; d < vertical; d += PDX::U8_INTERLEAVE_SIZE) {
+				memcpy(data + d * num_embeddings + r * PDX::U8_INTERLEAVE_SIZE, codes + d, PDX::U8_INTERLEAVE_SIZE);
+			}
+			for (idx_t d = vertical; d < n; d += PDX::H_DIM_SIZE) {
+				memcpy(horizontal + (d - vertical) * num_embeddings + r * PDX::H_DIM_SIZE, codes + d, PDX::H_DIM_SIZE);
+			}
+			filled[r] = true;
 		}
 	}
-	// PDX's compact u8 layout: the vertical dimensions in groups of U8_INTERLEAVE_SIZE, each group's rows one after
-	// the other, then the horizontal dimensions in blocks of H_DIM_SIZE
-	const auto split = PDX::GetPDXDimensionSplit(static_cast<uint32_t>(n));
-	uint8_t *out = reinterpret_cast<uint8_t *>(dst) + num_embeddings * sizeof(uint32_t);
-	idx_t d = 0;
-	for (; d < split.vertical_dimensions; d += PDX::U8_INTERLEAVE_SIZE) {
-		const idx_t width = std::min<idx_t>(PDX::U8_INTERLEAVE_SIZE, split.vertical_dimensions - d);
-		for (idx_t r = 0; r < num_embeddings; r++) {
-			memcpy(out + r * width, codes.get() + r * n + d, width);
+	// Rows the snapshot does not hold (deleted) get zero codes: the index skips them
+	for (idx_t r = 0; r < num_embeddings; r++) {
+		if (filled[r]) {
+			continue;
 		}
-		out += num_embeddings * width;
-	}
-	for (; d < n; d += PDX::H_DIM_SIZE) {
-		for (idx_t r = 0; r < num_embeddings; r++) {
-			memcpy(out + r * PDX::H_DIM_SIZE, codes.get() + r * n + d, PDX::H_DIM_SIZE);
+		for (idx_t d = 0; d < vertical; d += PDX::U8_INTERLEAVE_SIZE) {
+			memset(data + d * num_embeddings + r * PDX::U8_INTERLEAVE_SIZE, 0, PDX::U8_INTERLEAVE_SIZE);
 		}
-		out += num_embeddings * PDX::H_DIM_SIZE;
+		for (idx_t d = vertical; d < n; d += PDX::H_DIM_SIZE) {
+			memset(horizontal + (d - vertical) * num_embeddings + r * PDX::H_DIM_SIZE, 0, PDX::H_DIM_SIZE);
+		}
 	}
 }
 
@@ -273,10 +292,10 @@ static void LeanReadBenchmarkExecute(ClientContext &context, TableFunctionInput 
 		}
 	}
 	const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
-	output.SetValue(0, 0, Value::DOUBLE(us));
-	output.SetValue(1, 0, Value::UBIGINT(rows_read));
-	output.SetValue(2, 0, Value::UBIGINT(checksum));
-	output.SetCardinality(1);
+	output.data[0].Append(Value::DOUBLE(us));
+	output.data[1].Append(Value::UBIGINT(rows_read));
+	output.data[2].Append(Value::UBIGINT(checksum));
+	output.CheckCardinality(1);
 	state.done = true;
 }
 
@@ -353,7 +372,7 @@ static void LeanClusterOrderExecute(ClientContext &context, TableFunctionInput &
 		state.offset++;
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 void VSSModule::RegisterLeanPrototype(ExtensionLoader &loader) {
