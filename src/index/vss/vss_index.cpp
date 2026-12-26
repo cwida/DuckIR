@@ -20,6 +20,7 @@
 #include "index/vss/vss_settings.hpp"
 
 #include "index/vss/vss_module.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -36,12 +37,12 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		throw NotImplementedException("DuckIR VSS indexes do not support unique or primary key constraints");
 	}
 
-	// We only support one ARRAY column
+	// We only support one FLOAT[N] or QVEC8(N) column
 	D_ASSERT(logical_types.size() == 1);
 	const auto &embedding_type = logical_types[0];
-	D_ASSERT(embedding_type.id() == LogicalTypeId::ARRAY);
+	D_ASSERT(embedding_type.id() == LogicalTypeId::ARRAY || QVec8Type::Is(embedding_type));
 
-	const auto num_dimensions = ArrayType::GetSize(embedding_type);
+	const auto num_dimensions = GetEmbeddingDimensions(embedding_type);
 
 	// The VSSIndex constructor is called in two scenarios: 1) on CREATE INDEX and 2) when loading a persisted index. In
 	// scenario 1, we only have index_creation_options, so we use it. In scenario 2, although the index_creation_options
@@ -77,7 +78,7 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 
 	const idx_t row_group_size = table_io_manager.GetRowGroupSize();
 	if (index_options.quantization == PDX::Quantization::F32) {
-		D_ASSERT(ArrayType::GetChildType(embedding_type).id() == LogicalTypeId::FLOAT);
+		D_ASSERT(QVec8Type::Is(embedding_type) || ArrayType::GetChildType(embedding_type).id() == LogicalTypeId::FLOAT);
 
 		vss_wrapper =
 		    make_uniq<VSSWrapperF32>(index_options, num_dimensions, max_cluster_size, cluster_sketch_check_mode,
@@ -395,11 +396,10 @@ static idx_t GetOptionalIndex(const SelectionVector &sel, const idx_t idx) {
 // todo@gropaul: the NULL part moves to RGPartitionedIndex
 // Selects the valid, finite rows of `sel` into indexable_sel, up to max_rows. Throws on a non-finite one if asked.
 template <bool HAS_SEL>
-static idx_t SelectIndexableRows(VSSIndexSinkState &state, Vector &embedding_column, const row_t *scanned_row_ids,
+static idx_t SelectIndexableRows(VSSIndexSinkState &state, const ValidityMask &validity,
+                                 const float *scanned_embeddings, const row_t *scanned_row_ids,
                                  const idx_t num_dimensions, const SelectionVector &sel, const idx_t count) {
-	const auto &validity = FlatVector::Validity(embedding_column);
 	const bool cannot_have_null = validity.CannotHaveNull();
-	const auto scanned_embeddings = FlatVector::GetData<float>(ArrayVector::GetChild(embedding_column));
 	idx_t indexable_count = 0;
 	optional_idx first_non_finite;
 	for (idx_t sel_idx = 0; sel_idx < count && state.count + indexable_count < state.max_rows; sel_idx++) {
@@ -430,6 +430,24 @@ static idx_t SelectIndexableRows(VSSIndexSinkState &state, Vector &embedding_col
 	return indexable_count;
 }
 
+// Dequantizes the `count` rows `sel` selects of a QVEC8 column, at their positions in the chunk. A row that does not
+// dequantize (NULL codes) becomes NULL, so that it is not indexed.
+static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_column, const idx_t num_dimensions,
+                                   const SelectionVector &sel, const idx_t count) {
+	if (!state.dequantized_embeddings) {
+		state.dequantized_embeddings = make_uniq_array_uninitialized<float>(STANDARD_VECTOR_SIZE * num_dimensions);
+	}
+	float *const output = state.dequantized_embeddings.get();
+	const QVec8VectorReader reader(embedding_column);
+	for (idx_t sel_idx = 0; sel_idx < count; sel_idx++) {
+		const idx_t i = sel.IsSet() ? sel.get_index_unsafe(sel_idx) : sel_idx;
+		if (!reader.Dequantize(i, output + i * num_dimensions)) {
+			FlatVector::SetNull(embedding_column, i, true);
+		}
+	}
+	return output;
+}
+
 // The `count` rows `sel` selects, one after the other. Rows to rotate stay in the chunk (the scan copied its array
 // data) if none were dropped, else they are copied into raw_embeddings. Without a rotation they go into the output.
 template <bool HAS_SEL>
@@ -457,11 +475,9 @@ static void GatherRowIds(const row_t *row_ids, const SelectionVector &sel, const
 }
 
 template <bool HAS_SEL>
-SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, const idx_t indexable_count) {
-	auto &embeddings_v = chunk.data[0];
-	D_ASSERT(embeddings_v.GetVectorType() == VectorType::FLAT_VECTOR);
+SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *const scanned_embeddings,
+                                      const idx_t indexable_count) {
 	const auto num_dimensions = GetNumDimensions();
-	const auto scanned_embeddings = FlatVector::GetDataMutable<float>(ArrayVector::GetChildMutable(embeddings_v));
 	float *const output_embeddings = state.embeddings + state.count * num_dimensions;
 	float *const indexable_embeddings = GatherEmbeddings<HAS_SEL>(state, scanned_embeddings, state.indexable_sel,
 	                                                              indexable_count, num_dimensions, output_embeddings);
@@ -490,18 +506,24 @@ SinkResultType VSSIndex::Sink(IndexSinkState &sink_state, DataChunk &chunk, cons
 	const auto num_dimensions = GetNumDimensions();
 	auto &embedding_column = chunk.data[0];
 	embedding_column.Flatten();
+	const auto scanned_embeddings =
+	    QVec8Type::Is(embedding_column.GetType())
+	        ? DequantizeEmbeddings(state, embedding_column, num_dimensions, sel, count)
+	        : FlatVector::GetDataMutable<float>(ArrayVector::GetChildMutable(embedding_column));
+	const auto &validity = FlatVector::Validity(embedding_column);
 	const auto scanned_row_ids = FlatVector::GetData<row_t>(chunk.data[1]);
-	const idx_t indexable_count =
-	    sel.IsSet() ? SelectIndexableRows<true>(state, embedding_column, scanned_row_ids, num_dimensions, sel, count)
-	                : SelectIndexableRows<false>(state, embedding_column, scanned_row_ids, num_dimensions, sel, count);
+	const idx_t indexable_count = sel.IsSet() ? SelectIndexableRows<true>(state, validity, scanned_embeddings,
+	                                                                      scanned_row_ids, num_dimensions, sel, count)
+	                                          : SelectIndexableRows<false>(state, validity, scanned_embeddings,
+	                                                                       scanned_row_ids, num_dimensions, sel, count);
 	if (indexable_count == 0) {
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 	// Without a scan selection and with every row indexable, the rows are read in place.
 	if (sel.IsSet() || indexable_count < count) {
-		return SinkInternal<true>(state, chunk, indexable_count);
+		return SinkInternal<true>(state, chunk, scanned_embeddings, indexable_count);
 	}
-	return SinkInternal<false>(state, chunk, indexable_count);
+	return SinkInternal<false>(state, chunk, scanned_embeddings, indexable_count);
 }
 
 VSSIndexSinkState::VSSIndexSinkState(ClientContext &context, const IndexSinkInput &input, float *const embeddings,
@@ -1459,14 +1481,16 @@ unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vs
 	matcher->expr_type = make_uniq<SpecificExpressionTypeMatcher>(ExpressionType::BOUND_FUNCTION);
 	matcher->policy = SetMatcher::Policy::UNORDERED;
 
-	auto array_type = LogicalType::ARRAY(LogicalType::FLOAT, vss_wrapper.GetNumDimensions());
+	// The column is a FLOAT[N] or QVEC8(N), the query a FLOAT[N] or BLOB
+	const vector<LogicalType> argument_types {LogicalType::ARRAY(LogicalType::FLOAT, vss_wrapper.GetNumDimensions()),
+	                                          QVec8Type::Get(vss_wrapper.GetNumDimensions()), LogicalType::BLOB};
 
 	auto lhs_matcher = make_uniq<ExpressionMatcher>();
-	lhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB}));
+	lhs_matcher->type = make_uniq<SetTypesMatcher>(argument_types);
 	matcher->matchers.push_back(std::move(lhs_matcher));
 
 	auto rhs_matcher = make_uniq<ExpressionMatcher>();
-	rhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB}));
+	rhs_matcher->type = make_uniq<SetTypesMatcher>(argument_types);
 	matcher->matchers.push_back(std::move(rhs_matcher));
 
 	return std::move(matcher);

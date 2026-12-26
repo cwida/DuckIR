@@ -169,6 +169,40 @@ Available index options:
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
   - `true` (*default*) or `false`.
 
+### Quantized Embedding Columns
+
+A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
+brute-force scans and index builds read ~4x less. It is PDX's LVQ8 encoding, stored as a
+`STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, code_sum INTEGER, codes UTINYINT[N])`: dimension `i` is
+`base + step * codes[i]`, `squared_norm` is the squared norm of those values and `code_sum` the sum of the codes. These
+fields add 16 bytes per row (2% at 768 dimensions).
+
+```sql
+CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
+INSERT INTO t2 SELECT id, embedding FROM t1;  -- FLOAT[1536] values are quantized on insert
+CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (embedding);
+SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
+```
+
+- Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each
+  row gets its own `base` (its minimum) and `step` (its range / 255), and a vector always gets the same codes.
+- Rotation: when N is a multiple of 32 from 64 to 65,536, the cast first applies a fixed random rotation (a fast
+  Walsh-Hadamard block rotation, SuperKMeans' `FhtBlockRotator`, about 1.3 µs per row at 768 dimensions), and the codes
+  hold the rotated vector; the cast back un-rotates. Real embeddings often have a few outlier dimensions that make a
+  row's range, and so its `step`, much larger than the other dimensions need; the rotation spreads them over all
+  dimensions. On Cohere's 768-dimension embeddings it cuts the reconstruction error to a third and lifts brute-force
+  top-10 recall from 0.982 to 0.997. Other N are stored unrotated. The rotation is the same on every platform and never
+  changes, since stored codes depend on it.
+- `duckir_quantize(vec FLOAT[N], base FLOAT, step FLOAT)` quantizes with fixed parameters, clamping codes to [0, 255].
+- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]`, BLOB or `QVEC8(N)`
+  query. They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels, from the codes and `squared_norm`, without
+  dequantizing, so they match the distance on the dequantized embeddings up to float rounding (a `FLOAT[N]` query is
+  rotated once per query; distances do not change under a rotation). With a `QVEC8(N)` query,
+  such as `q::QVEC8(N)`, the dot product is an integer dot product of the two rows' codes, about four times faster
+  than with a `FLOAT[N]` query, at the cost of quantizing the query. `embedding.base`, `.step`, `.squared_norm`,
+  `.code_sum` and `.codes` read its fields.
+- An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
+
 ### Vector Search
 
 The index is used for queries of the form:

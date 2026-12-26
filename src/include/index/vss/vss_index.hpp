@@ -157,6 +157,8 @@ struct VSSIndexSinkState : public IndexSinkState {
 	const idx_t max_rows;
 	// A chunk's selected embeddings before the rotation, allocated by the first chunk that needs it.
 	unique_array<float> raw_embeddings;
+	// A chunk's QVEC8 embeddings as floats, at their positions in the chunk, allocated by the first QVEC8 chunk.
+	unique_array<float> dequantized_embeddings;
 	// Set by InitializeIndexSinkState, which owns the buffer of a row group build.
 	BufferHandle embeddings_buffer;
 };
@@ -273,7 +275,8 @@ private:
 	// Indexes the `indexable_count` rows the state's indexable_sel selects in the flattened `chunk`, or its first ones
 	// without HAS_SEL.
 	template <bool HAS_SEL>
-	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, idx_t indexable_count);
+	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *scanned_embeddings,
+	                            idx_t indexable_count);
 	// As of the last published commit, or with `all_committed` of every commit, published or not.
 	TransactionData GetCommittedSnapshot(bool all_committed = false) const;
 	// The columns a TableRangeScanner of the indexed rows reads: the indexed column and the row ids.

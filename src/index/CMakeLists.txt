@@ -17,4 +17,5 @@ set(EXTENSION_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/search/vss_search_guard.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/search/duckir_scan_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_blob_functions.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_qvec8.cpp
     PARENT_SCOPE)

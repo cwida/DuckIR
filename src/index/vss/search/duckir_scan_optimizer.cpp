@@ -29,6 +29,7 @@
 #include "duckdb/storage/data_table.hpp"
 
 #include "index/vss/vss_blob_codec.hpp"
+#include "index/vss/vss_qvec8.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "index/vss/vss_module.hpp"
@@ -889,12 +890,33 @@ public:
 		return true;
 	}
 
-	// Copies a constant query vector (a FLOAT array, or a BLOB of our encoding) into a float array of the index's
-	// dimension. nullptr when the BLOB's dimension differs from the index's.
+	// Copies a constant query vector (a FLOAT array, a QVEC8, or a BLOB of our encoding) into a float array of the
+	// index's dimension. nullptr when the BLOB's dimension differs from the index's, or a QVEC8 has a NULL field.
 	static unsafe_unique_array<float> TryDecodeConstantQuery(const idx_t num_dimensions, const Value &query) {
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
-		if (query.type().id() == LogicalTypeId::BLOB) {
+		if (QVec8Type::Is(query.type())) {
+			auto &fields = StructValue::GetChildren(query);
+			auto &base = fields[QVec8Type::BASE_INDEX];
+			auto &step = fields[QVec8Type::STEP_INDEX];
+			auto &codes = fields[QVec8Type::CODES_INDEX];
+			if (base.IsNull() || step.IsNull() || codes.IsNull()) {
+				return nullptr;
+			}
+			auto &code_values = ArrayValue::GetChildren(codes);
+			auto code_bytes = make_unsafe_uniq_array<uint8_t>(num_dimensions);
+			for (idx_t i = 0; i < num_dimensions; i++) {
+				if (code_values[i].IsNull()) {
+					return nullptr;
+				}
+				code_bytes[i] = code_values[i].GetValue<uint8_t>();
+			}
+			DequantizeCodes(base.GetValue<float>(), step.GetValue<float>(), code_bytes.get(), num_dimensions,
+			                query_embedding.get());
+			if (const auto rotation = QVec8Rotation::Create(num_dimensions)) {
+				rotation->Unrotate(query_embedding.get(), query_embedding.get());
+			}
+		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);
 			if (blob.size() != num_dimensions * sizeof(float)) {

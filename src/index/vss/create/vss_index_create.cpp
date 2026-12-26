@@ -1,4 +1,5 @@
 #include "index/vss/create/vss_index_create.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -34,7 +35,7 @@ public:
 	    : global_index(make_uniq<VSSIndex>(op.info->GetIndexName(), op.info->constraint_type, op.storage_ids,
 	                                       TableIOManager::Get(op.table.GetStorage()), op.unbound_expressions,
 	                                       op.table.GetStorage().db, op.info->options, IndexStorageInfo())),
-	      num_dimensions(ArrayType::GetSize(op.unbound_expressions[0]->GetReturnType())) {
+	      num_dimensions(GetEmbeddingDimensions(op.unbound_expressions[0]->GetReturnType())) {
 		global_index->Cast<VSSIndex>().FitSAQModelForCreate(context, op.table.GetStorage());
 		const auto &index = global_index->Cast<VSSIndex>();
 		const idx_t row_group_size = index.GetRowGroupSize();
@@ -113,8 +114,7 @@ SinkResultType PhysicalCreateVSSIndex::Sink(ExecutionContext &context, DataChunk
 	D_ASSERT(input_chunk.ColumnCount() == 2);
 	auto &embedding_column = input_chunk.data[0];
 	auto &row_id_column = input_chunk.data[1];
-	D_ASSERT(embedding_column.GetType().id() == LogicalTypeId::ARRAY);
-	D_ASSERT(ArrayType::GetSize(embedding_column.GetType()) == g_sink.num_dimensions);
+	D_ASSERT(GetEmbeddingDimensions(embedding_column.GetType()) == g_sink.num_dimensions);
 	D_ASSERT(row_id_column.GetType() == LogicalType::ROW_TYPE);
 
 	// Chunks arrive with a selection vector when the scan skipped deleted rows or the filter dropped NULL embeddings.
