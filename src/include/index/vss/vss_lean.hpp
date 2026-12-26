@@ -35,7 +35,7 @@ public:
 	// The rows row_ids as floats, un-rotated: to rebuild a lean row group's index, which cannot be loaded fully
 	void ReadEmbeddings(const row_t *row_ids, idx_t count, float *out);
 
-	// The query in QVEC8's rotation, as PDX ranks fetched rows (TopKHeap::fetched_rows_query). normalized_query:
+	// The query in QVEC8's rotation, as PDX ranks fetched rows (SAQQuery::SetFetchedRowsQuery). normalized_query:
 	// normalized if the index normalizes.
 	unique_ptr<float[]> RotateQuery(const float *normalized_query) const;
 

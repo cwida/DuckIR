@@ -399,12 +399,6 @@ public:
 		vss_wrapper->GetClusterOrder(result);
 	}
 
-	// Of a lean index, the query in the rotation of the rows its searches fetch (PDX::TopKHeap::fetched_rows_query),
-	// from the query PreprocessEmbeddings normalized in place; null otherwise
-	unique_ptr<float[]> CreateLeanQuery(const float *normalized_query) const {
-		return vss_wrapper->lean_source ? vss_wrapper->lean_source->RotateQuery(normalized_query) : nullptr;
-	}
-
 	bool HasUnindexedRows() const {
 		return has_unindexed_rows;
 	}
@@ -456,19 +450,43 @@ public:
 	// !`passing_row_ids` are size_t because they go straight into PDX's IPDXIndex::BeginIterativeSearch.
 	// `clusters_access_order`: the row group's GetClustersAccessOrderForRowGroup for this query (nullptr: rank).
 	// `ranking_query`: the query's EncodeQueryForRanking. `sketch_query_table`: its CreateSketchQueryTable.
-	unique_ptr<PDX::IIterativeSearch> BeginSearchForRowGroup(
-	    idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit, PDX::TopKHeap &top_k_heap,
-	    const std::vector<size_t> *passing_row_ids, const std::vector<uint32_t> *clusters_access_order,
-	    const PDX::CentroidRankingQuery *ranking_query, const PDX::ClusterSketchQueryTable *sketch_query_table);
-	std::vector<uint32_t> GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
-	                                                        const float *preprocessed_query_embedding,
-	                                                        const PDX::CentroidRankingQuery *ranking_query);
-	// The transformed query encoded once for the centroids of every index it ranks.
+	// `saq_query`: its CreateSAQQuery.
+	unique_ptr<PDX::IIterativeSearch>
+	BeginSearchForRowGroup(idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit,
+	                       PDX::TopKHeap &top_k_heap, const std::vector<size_t> *passing_row_ids,
+	                       const PDX::ClustersAccessOrder *clusters_access_order,
+	                       const PDX::CentroidRankingQuery *ranking_query,
+	                       const PDX::ClusterSketchQueryTable *sketch_query_table, const PDX::SAQQuery *saq_query);
+	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
+	                                                           const float *preprocessed_query_embedding,
+	                                                           const PDX::CentroidRankingQuery *ranking_query);
+	// The transformed query encoded once for the centroids of every index it ranks. Null before the u4 fit, while
+	// every mirror is Flat.
 	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding) const {
+		if (vss_wrapper->NeedsSAQFit()) {
+			return nullptr;
+		}
+		const auto saq_model = vss_wrapper->GetSAQModel();
 		return make_uniq<PDX::CentroidRankingQuery>(preprocessed_query_embedding, GetNumDimensions(),
-		                                            VSSWrapper::CENTROID_QUANTIZATION);
+		                                            vss_wrapper->GetCentroidQuantization(),
+		                                            saq_model ? saq_model->rotated_mean.get() : nullptr);
 	}
 	unique_ptr<PDX::ClusterSketchQueryTable> CreateSketchQueryTable(const float *preprocessed_query_embedding) const;
+	// The transformed query encoded once for the scans of every u4 mirror (null for f32 and u8, and before the fit).
+	// `normalized_query`: the query PreprocessEmbeddings normalized in place, which a lean index rotates as the rows
+	// its searches fetch (PDX::SAQQuery::SetFetchedRowsQuery).
+	unique_ptr<PDX::SAQQuery> CreateSAQQuery(const float *preprocessed_query_embedding,
+	                                         const float *normalized_query) const {
+		const auto saq_model = vss_wrapper->GetSAQModel();
+		if (!saq_model) {
+			return nullptr;
+		}
+		auto saq_query = make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model);
+		if (vss_wrapper->lean_source) {
+			saq_query->SetFetchedRowsQuery(vss_wrapper->lean_source->RotateQuery(normalized_query));
+		}
+		return saq_query;
+	}
 
 	/******************************************************************
 	 * Index maintenance
