@@ -116,8 +116,13 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				    "DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: %s), not %s",
 				    DEFAULT_ENABLE_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
 			}
+		} else if (StringUtil::CIEquals(k, LEAN)) {
+			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
+				throw BinderException("DuckIR VSS index 'lean' must be a boolean (default: false), not %s",
+				                      v.ToSQLString());
+			}
 		} else {
-			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES};
+			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES, LEAN};
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'%s", k,
 			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
@@ -170,7 +175,13 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
 	}
 
-	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches);
+	bool lean = false;
+	const auto lean_opt = options.find(LEAN);
+	if (lean_opt != options.end()) {
+		lean = lean_opt->second.GetValue<bool>();
+	}
+
+	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean);
 }
 
 void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {
@@ -179,6 +190,9 @@ void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const
 	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
 	info.options.emplace(SEED, Value::INTEGER(seed));
 	info.options.emplace(ENABLE_CLUSTER_SKETCHES, Value::BOOLEAN(enable_cluster_sketches));
+	if (lean) {
+		info.options.emplace(LEAN, Value::BOOLEAN(lean));
+	}
 }
 
 } // namespace duckdb

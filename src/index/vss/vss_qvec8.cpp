@@ -69,7 +69,7 @@ bool QVec8Rotation::IsRotated(const idx_t num_dimensions) {
 }
 
 // The rotation's signs: splitmix64 from a fixed seed. Stored codes depend on them, so this must never change.
-static std::vector<uint8_t> QVec8RotationSigns(const idx_t num_dimensions) {
+std::vector<uint8_t> QVec8Rotation::GetSigns(const idx_t num_dimensions) {
 	std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(static_cast<uint32_t>(num_dimensions)));
 	uint64_t state = 0x5145564338ULL; // "QVEC8"
 	for (auto &byte : signs) {
@@ -83,8 +83,7 @@ static std::vector<uint8_t> QVec8RotationSigns(const idx_t num_dimensions) {
 }
 
 QVec8Rotation::QVec8Rotation(const idx_t num_dimensions)
-    : rotator(new Rotator {
-          skmeans::FhtBlockRotator(static_cast<uint32_t>(num_dimensions), QVec8RotationSigns(num_dimensions))}) {
+    : rotator(new Rotator {skmeans::FhtBlockRotator(static_cast<uint32_t>(num_dimensions), GetSigns(num_dimensions))}) {
 }
 
 QVec8Rotation::~QVec8Rotation() = default;

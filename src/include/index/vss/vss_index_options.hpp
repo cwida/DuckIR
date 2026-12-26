@@ -16,6 +16,8 @@ struct VSSIndexOptions {
 	static constexpr const char *N_PROBE = "n_probe";
 	static constexpr const char *SEED = "seed";
 	static constexpr const char *ENABLE_CLUSTER_SKETCHES = "enable_cluster_sketches";
+	// Prototype: fill probed clusters from the table's QVEC8 rows (VSSLeanSource)
+	static constexpr const char *LEAN = "lean";
 
 	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;
 	static constexpr PDX::Quantization DEFAULT_QUANTIZATION = PDX::Quantization::U8;
@@ -41,6 +43,7 @@ struct VSSIndexOptions {
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool enable_cluster_sketches;
+	const bool lean;
 
 	static string DistanceMetricToString(PDX::DistanceMetric metric);
 	static string QuantizationToString(PDX::Quantization quantization);
@@ -56,9 +59,9 @@ struct VSSIndexOptions {
 
 private:
 	VSSIndexOptions(PDX::DistanceMetric metric, PDX::Quantization quantization, int32_t n_probe, int32_t seed,
-	                bool enable_cluster_sketches)
+	                bool enable_cluster_sketches, bool lean = false)
 	    : metric(metric), quantization(quantization), n_probe(n_probe), seed(seed),
-	      enable_cluster_sketches(enable_cluster_sketches) {
+	      enable_cluster_sketches(enable_cluster_sketches), lean(lean) {
 	}
 };
 

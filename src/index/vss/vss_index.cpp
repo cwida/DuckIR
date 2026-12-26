@@ -94,6 +94,10 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	} else {
 		throw InternalException("Unsupported quantization: %s", index_options.quantization);
 	}
+	if (index_options.lean) {
+		vss_wrapper->lean_source = make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]),
+		                                                    num_dimensions, vss_wrapper->IsNormalized());
+	}
 	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
 	if (!persistence_info.IsValid()) {
 		vss_wrapper->CreatePruner();
@@ -172,7 +176,15 @@ unique_ptr<StorageLockKey> VSSIndex::SyncAndLockForSearch(ClientContext &context
 	if (!in_sync) {
 		SyncWithTable(context, table);
 	}
-	return rwlock.GetSharedLock();
+	auto lock = rwlock.GetSharedLock();
+	if (vss_wrapper->lean_source) {
+		Value drop_clusters;
+		vss_wrapper->lean_source->SetTable(
+		    table, GetCommittedSnapshot(),
+		    context.TryGetCurrentSetting(VSSLeanSource::DROP_CLUSTERS_SETTING, drop_clusters) &&
+		        !drop_clusters.IsNull() && drop_clusters.GetValue<bool>());
+	}
+	return lock;
 }
 
 idx_t VSSIndex::GetRowGroupSize() const {

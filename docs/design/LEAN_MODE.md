@@ -41,6 +41,27 @@ Cohere 768-d, 245,760 rows (two row groups, 480 clusters each, about 256 rows pe
 - **Unsorted table, or rows appended later:** a cluster's 256 rows then fall in most of the row group's ~360 blocks of codes, so a probe reads nearly the whole row group (the 23 ms scan above for two row groups, on every miss). Such row groups must keep full index storage, which is the per-row-group rule above.
 - **Cold reads** (from disk, with an empty buffer pool) are not measured: macOS needs root to drop the page cache.
 
+### Prototype in DuckIR
+
+The `lean` index option (`WITH (lean = true)`, u8 on a rotated QVEC8 column, with `duckir_vss_enable_cluster_paging`) is a prototype of this design:
+
+- The index rotates with QVEC8's FHT signs (`ADSamplingPruner` from packed signs).
+- On a cluster cache miss, `VSSClusterCache` reads the cluster's row ids from the index's own storage and fills the codes from the table (`VSSLeanSource::FillCluster`): a committed-snapshot range scan of the QVEC8 column (`TableRangeScanner`), the affine code map, and PDX's compact u8 layout. The u8 base and scale are recomputed per row group from the QVEC8 rows' base and step. Deleted rows are left as zeros: the index already holds them as tombstones.
+- The build sees each row group's rows in an order set by their values, so its clustering does not depend on row order. `duckir_lean_cluster_order('idx')` gives each row's position in the index's cluster storage order (PDX's nearest-centroid chain), to sort a table by.
+- Not yet: the index still writes the cluster data (so its size is not reduced), and no persistence or maintenance rules for lean row groups. The hidden setting `duckir_vss_lean_drop_clusters` drops each filled cluster on release, to measure misses.
+
+Measured on Cohere 768-d, 245,760 rows, cosine, n_probe 24, 100 queries through the index join, one thread, with the table and the index in the OS page cache (cold here means DuckDB's buffer pool is empty):
+
+| | Recall | Cold (first run) | Warm (cluster cache hits) | Every probe misses |
+| --- | --- | --- | --- | --- |
+| Today's u8 index on the FLOAT column, paged | 0.907 | 2.9 ms/query | 0.4 to 0.7 ms/query | - |
+| Lean, table sorted by `duckir_lean_cluster_order` | 0.910 | 4.5 ms/query | 0.5 to 0.8 ms/query (one run 1.7) | 5.5 to 7.5 ms/query |
+| Lean, table in id order (unsorted) | 0.910 | - | - | 98 ms/query |
+
+- Sorting works: rebuilding the lean index on the sorted table gives exactly one row range per cluster (960 ranges for 960 clusters); in id order, 245,150.
+- A fill costs about 0.3 ms per cluster, slower than the standalone estimate (0.09 ms to read, 0.04 ms to convert): the range scan's per-chunk work and the struct reader dominate. That is the first thing to profile.
+- Unsorted row groups cost about 5.6 ms per cluster, since every cluster spans most of the row group. They must keep full index storage.
+
 ### Earlier variant: keep the vertical part and re-rank survivors
 
 The first prototype kept the u8 index's vertical 25% (192 bytes per row) in the index, pruned with it, and re-ranked survivors from the table. It pruned well (5 to 7% of probed rows survived, with no recall loss against re-ranking every probed row), but it needs a PDX change to stop the search at the switchpoint, and it saves no I/O against fetching whole clusters from a sorted table. The measurements below are from that variant.

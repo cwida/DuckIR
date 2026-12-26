@@ -26,6 +26,7 @@ duckir_vss_join_flat_search_max_passing_rows
 duckir_vss_join_flat_search_max_passing_rows_per_cluster
 duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query
 duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index
+duckir_vss_lean_drop_clusters
 duckir_vss_max_cluster_size
 
 # Descriptions are full sentences (capitalized start after any [TAG] prefix, trailing period)

@@ -1,0 +1,57 @@
+# name: test/sql/types/qvec8_lean.test
+# description: Lean mode prototype: an index with lean = true fills probed clusters from the table's QVEC8 rows and returns the rows a full u8 index returns
+# group: [types]
+
+require duckir
+
+statement ok
+SET duckir_vss_enable_cluster_paging = true;
+
+statement ok
+SET duckir_vss_n_probe = 0;
+
+statement ok
+SET duckir_vss_cluster_sketch_check_mode = 'never';
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.11 * d) FOR d IN range(64)]::QVEC8(64) AS qv FROM range(6000) t(i);
+
+statement ok
+CREATE TABLE q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(64)]::FLOAT[64] AS emb FROM range(5) t(id);
+
+# Lean needs u8 on a rotated QVEC8 column
+statement error
+CREATE INDEX bad ON t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'f32');
+----
+needs quantization 'u8'
+
+statement ok
+CREATE INDEX lidx ON t USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+
+statement ok
+CREATE TABLE lean_result AS SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
+
+# Every probe reads the table
+statement ok
+SET duckir_vss_lean_drop_clusters = true;
+
+query I
+SELECT count(*) FROM (SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN lean_result USING (qid) WHERE r.ids != lean_result.ids;
+----
+0
+
+statement ok
+SET duckir_vss_lean_drop_clusters = false;
+
+statement ok
+DROP INDEX lidx;
+
+statement ok
+CREATE INDEX fidx ON t USING DUCKIR_VSS (qv) WITH (seed = 1);
+
+# The same clusters searched with the index's own codes: at most a few rows differ (the codes round the same values
+# from different rotations)
+query I
+SELECT avg(len(list_intersect(r.ids, lean_result.ids))) >= 9 FROM (SELECT qid, list(id ORDER BY id) AS ids FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN lean_result USING (qid);
+----
+true

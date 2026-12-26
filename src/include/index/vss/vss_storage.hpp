@@ -19,6 +19,8 @@
 
 namespace duckdb {
 
+class VSSLeanSource;
+
 // One serialized object (the directory, the rotation, a row group's PDX index) in a chain of allocator segments. Each
 // segment starts with the IndexPointer of the next one.
 struct VSSBlockChain {
@@ -190,7 +192,14 @@ public:
 
 	uint64_t GetInMemorySizeInBytes() const;
 
+	// Lean mode prototype: a miss fills the cluster from the table rows [row_start, row_start + row_count)
+	void SetLeanSource(VSSLeanSource &source, row_t row_start, idx_t row_count);
+
 private:
+	optional_ptr<VSSLeanSource> lean_source;
+	row_t lean_row_start = 0;
+	idx_t lean_row_count = 0;
+
 	// duckir_vss_enable_cluster_cache_tiers: the access counts halve every ACQUIRES_PER_CLUSTER_BETWEEN_DECAYS acquires
 	// per cluster,
 	// and a cluster acquired at least HOT_ACCESS_FACTOR times the average when it is fetched goes to the eviction queue

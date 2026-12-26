@@ -1,4 +1,5 @@
 #include "index/vss/vss_storage.hpp"
+#include "index/vss/vss_lean.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
@@ -270,6 +271,12 @@ void VSSClusterCache::MoveHomeToPersistedChain(const VSSBlockChain &chain_p) {
 	chain = &chain_p;
 }
 
+void VSSClusterCache::SetLeanSource(VSSLeanSource &source, const row_t row_start, const idx_t row_count) {
+	lean_source = &source;
+	lean_row_start = row_start;
+	lean_row_count = row_count;
+}
+
 void VSSClusterCache::BindIndex(const PDX::IPDXIndex &index_p, const idx_t cluster_data_start_p) {
 	index = &index_p;
 	cluster_data_start = cluster_data_start_p;
@@ -361,7 +368,15 @@ const char *VSSClusterCache::Acquire(const uint32_t cluster_id) {
 			}
 			auto new_block = buffer_manager.Allocate(MemoryTag::EXTENSION, range.second, /*can_destroy=*/true);
 			SetEvictionQueue(cluster, new_block);
-			ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
+			if (lean_source) {
+				// The row ids from the index, the codes from the table (u8 clusters: N + 4 bytes per row)
+				const idx_t num_embeddings = range.second / (index->GetNumDimensions() + sizeof(uint32_t));
+				ReadFromHome(range.first, num_embeddings * sizeof(uint32_t), char_ptr_cast(new_block.GetDataMutable()));
+				lean_source->FillCluster(lean_row_start, lean_row_count, num_embeddings,
+				                         char_ptr_cast(new_block.GetDataMutable()));
+			} else {
+				ReadFromHome(range.first, range.second, char_ptr_cast(new_block.GetDataMutable()));
+			}
 			cluster.block = new_block.GetBlockHandle();
 			cluster.pinned_block = std::move(new_block);
 		}
@@ -376,6 +391,9 @@ void VSSClusterCache::Release(const uint32_t cluster_id) {
 	cluster.pin_count--;
 	if (cluster.pin_count == 0) {
 		cluster.pinned_block.Destroy();
+		if (lean_source && lean_source->drop_clusters) {
+			cluster.block.reset();
+		}
 	}
 }
 

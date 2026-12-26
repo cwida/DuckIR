@@ -25,6 +25,8 @@
 #include "pdx/quantizers/saq.hpp"
 #include "index/vss/vss_index_options.hpp"
 #include "index/vss/vss_index_utils.hpp"
+#include "index/vss/vss_lean.hpp"
+#include "index/vss/vss_qvec8.hpp"
 #include "index/vss/vss_storage.hpp"
 
 namespace duckdb {
@@ -58,6 +60,10 @@ protected:
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
+	// Lean mode prototype: fills the probed clusters of paged row groups from the table
+	unique_ptr<VSSLeanSource> lean_source;
+
+public:
 	VSSWrapper(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
 	           PDX::ClusterSketchCheck cluster_sketch_check_mode, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
@@ -76,6 +82,10 @@ public:
 			const auto identity = GenerateIdentityRotationMatrix(num_dimensions);
 			pruner =
 			    make_uniq<PDX::ADSamplingPruner>(num_dimensions, identity.get(), num_dimensions, &memory_allocator);
+		} else if (options.lean) {
+			// Lean: QVEC8's rotation, so the table's codes map to the index's without rotating
+			pruner = make_uniq<PDX::ADSamplingPruner>(num_dimensions, QVec8Rotation::GetSigns(num_dimensions),
+			                                          &memory_allocator);
 		} else {
 			pruner = make_uniq<PDX::ADSamplingPruner>(num_dimensions, options.seed, &memory_allocator);
 		}
@@ -140,6 +150,11 @@ public:
 		return config;
 	}
 
+	// Lean mode prototype: for each indexed row, the key that orders the table by cluster as the index stores its
+	// clusters (row group, then the cluster's offset in the row group's cluster data)
+	virtual void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const {
+	}
+
 	// An approximate lower bound of the index's size in memory.
 	virtual uint64_t GetInMemorySizeInBytes() const = 0;
 	// The part of it outside the memory allocator, which the index reserves.
@@ -200,7 +215,46 @@ private:
 	// The persisted chains of removed row groups, freed at the next checkpoint.
 	std::vector<VSSBlockChain> orphaned_chains;
 
+	void SortRowsByValue(row_t *row_ids, float *embeddings, const idx_t num_embeddings) const {
+		const idx_t n = GetNumDimensions();
+		std::vector<std::pair<uint64_t, idx_t>> keys(num_embeddings);
+		for (idx_t i = 0; i < num_embeddings; i++) {
+			uint64_t hash = 0xcbf29ce484222325ULL;
+			const auto bytes = reinterpret_cast<const uint8_t *>(embeddings + i * n);
+			for (idx_t b = 0; b < n * sizeof(float); b++) {
+				hash = (hash ^ bytes[b]) * 0x100000001b3ULL;
+			}
+			keys[i] = {hash, i};
+		}
+		std::sort(keys.begin(), keys.end());
+		std::vector<row_t> sorted_row_ids(num_embeddings);
+		std::vector<float> sorted_embeddings(num_embeddings * n);
+		for (idx_t i = 0; i < num_embeddings; i++) {
+			sorted_row_ids[i] = row_ids[keys[i].second];
+			memcpy(sorted_embeddings.data() + i * n, embeddings + keys[i].second * n, n * sizeof(float));
+		}
+		memcpy(row_ids, sorted_row_ids.data(), num_embeddings * sizeof(row_t));
+		memcpy(embeddings, sorted_embeddings.data(), num_embeddings * n * sizeof(float));
+	}
+
 public:
+	void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const override {
+		for (idx_t g = 0; g < row_groups.size(); g++) {
+			const auto &index = row_groups[g]->index;
+			if (!index) {
+				continue;
+			}
+			for (row_t row_id = row_groups[g]->row_start; row_id < row_groups[g]->row_end; row_id++) {
+				if (!index->Contains(static_cast<size_t>(row_id))) {
+					continue;
+				}
+				const auto cluster = index->GetRowIdMapping(static_cast<size_t>(row_id)).first;
+				result.emplace_back(row_id,
+				                    (static_cast<uint64_t>(g) << 40) | index->GetClusterDataRange(cluster).first);
+			}
+		}
+	}
+
 	// Below this many embeddings a row group is not worth clustering and gets an exact Flat index.
 	static constexpr size_t MIN_EMBEDDINGS_FOR_CLUSTERING = 2048;
 
@@ -348,6 +402,11 @@ public:
 					memcpy(block.get(), block_rows, block_size * num_dimensions * sizeof(float));
 					pruner->PreprocessEmbeddings(block.get(), block_rows, block_size, executor);
 				}
+			}
+			if (lean_source) {
+				// Lean mode prototype: the build sees the rows in an order set by their values, so a table sorted by
+				// cluster clusters the same way
+				SortRowsByValue(const_cast<row_t *>(row_ids), embeddings, num_embeddings);
 			}
 			row_group->index = BuildRowGroupIndex(*row_group, row_ids, embeddings, num_embeddings, executor);
 			// The executor ends with the build: later appends and deletes run serially.
@@ -942,6 +1001,10 @@ private:
 			}
 		}
 		index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+		if (cluster_cache && lean_source) {
+			cluster_cache->SetLeanSource(*lean_source, row_group.row_start,
+			                             static_cast<idx_t>(row_group.row_end - row_group.row_start));
+		}
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
 		row_group.cluster_cache = std::move(cluster_cache);

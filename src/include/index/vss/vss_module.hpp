@@ -19,6 +19,7 @@ public:
 		RegisterSyncIndex(loader);
 		RegisterBlobFunctions(loader);
 		RegisterQVec8(loader);
+		RegisterLeanPrototype(loader);
 	}
 
 private:
@@ -31,6 +32,7 @@ private:
 	static void RegisterSyncIndex(ExtensionLoader &loader);
 	static void RegisterBlobFunctions(ExtensionLoader &loader);
 	static void RegisterQVec8(ExtensionLoader &loader);
+	static void RegisterLeanPrototype(ExtensionLoader &loader);
 };
 
 } // namespace duckdb

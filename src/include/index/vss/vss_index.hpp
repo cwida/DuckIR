@@ -393,6 +393,11 @@ public:
 	// Syncs the index with the table if it is out of date, then returns the shared lock a search holds while it runs.
 	unique_ptr<StorageLockKey> SyncAndLockForSearch(ClientContext &context, DataTable &table);
 
+	// Lean mode prototype: see VSSWrapper::GetClusterOrder
+	void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const {
+		vss_wrapper->GetClusterOrder(result);
+	}
+
 	bool HasUnindexedRows() const {
 		return has_unindexed_rows;
 	}
