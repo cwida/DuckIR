@@ -73,7 +73,7 @@ SELECT count(*) FROM (
 
 # A row is (almost) at distance 0 from itself: only float cancellation remains
 query I
-SELECT count(*) FROM q WHERE array_distance(qv, qv) > 1e-3 * sqrt(qv.squared_norm);
+SELECT count(*) FROM q WHERE array_distance(qv, qv) > 1e-3 * sqrt(struct_extract(qv, 'squared_norm'));
 ----
 0
 

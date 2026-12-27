@@ -50,7 +50,7 @@ SELECT enable_cluster_sketches FROM duckir_vss_index_info() WHERE index_name = '
 ----
 false
 
-# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 384 dimensions the factors
+# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 384 dimensions SAQ's factors
 # and row ids weigh more than at 768), with the same clusters
 statement ok
 SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;

@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_type.test
-# description: The QVEC8(N) type (PDX's LVQ8 encoding): its casts from and to FLOAT[N], duckir_quantize, and its storage
+# description: The QVEC8(N) type (a BLOB of PDX's LVQ8 record): its casts, duckir_quantize, its fields, and its storage
 # group: [types]
 
 require duckir
@@ -67,30 +67,30 @@ QVEC8(8)
 
 query I
 SELECT count(*) FROM f JOIN q USING (id)
-WHERE list_max([abs(f.emb[d] - (q.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > q.qv.step / 2 * 1.0001;
+WHERE list_max([abs(f.emb[d] - (q.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > struct_extract(q.qv, 'step') / 2 * 1.0001;
 ----
 0
 
 query I
 SELECT count(*) FROM f JOIN q USING (id)
-WHERE q.qv.base != list_min(f.emb) OR abs(q.qv.step - (list_max(f.emb) - list_min(f.emb)) / 255) > 1e-6;
+WHERE struct_extract(q.qv, 'base') != list_min(f.emb) OR abs(struct_extract(q.qv, 'step') - (list_max(f.emb) - list_min(f.emb)) / 255) > 1e-6;
 ----
 0
 
 # Every row uses the whole byte
 query I
-SELECT count(*) FROM q WHERE list_min(qv.codes) != 0 OR list_max(qv.codes) != 255;
+SELECT count(*) FROM q WHERE list_min(struct_extract(qv, 'codes')) != 0 OR list_max(struct_extract(qv, 'codes')) != 255;
 ----
 0
 
 query I
-SELECT count(*) FROM q WHERE qv.code_sum != list_sum(qv.codes);
+SELECT count(*) FROM q WHERE struct_extract(qv, 'code_sum') != list_sum(struct_extract(qv, 'codes'));
 ----
 0
 
 query I
 SELECT count(*) FROM q
-WHERE abs(qv.squared_norm - array_inner_product(qv::FLOAT[8], qv::FLOAT[8])) > 1e-5 * qv.squared_norm;
+WHERE abs(struct_extract(qv, 'squared_norm') - array_inner_product(qv::FLOAT[8], qv::FLOAT[8])) > 1e-5 * struct_extract(qv, 'squared_norm');
 ----
 0
 
@@ -138,9 +138,18 @@ SELECT TRY_CAST(['inf', '1']::FLOAT[2] AS QVEC8(2)) IS NULL;
 ----
 true
 
+# The fields of a QVEC8, through struct_extract
+statement ok
+CREATE MACRO qvec8_fields(q) AS {'base': struct_extract(q, 'base'), 'step': struct_extract(q, 'step'), 'squared_norm': struct_extract(q, 'squared_norm'), 'code_sum': struct_extract(q, 'code_sum'), 'codes': struct_extract(q, 'codes')};
+
+statement error
+SELECT struct_extract([1, 2]::FLOAT[2]::QVEC8(2), 'scale');
+----
+QVEC8(2) has no field "scale"
+
 # A constant vector decodes to itself
 query II
-SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3);
+SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], qvec8_fields([2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3));
 ----
 [2.5, 2.5, 2.5]	{'base': 2.5, 'step': 1.0, 'squared_norm': 18.75, 'code_sum': 0, 'codes': [0, 0, 0]}
 
@@ -149,9 +158,43 @@ SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3], [2.5, 2.5, 2.5]::FLOAT[3]:
 # ============================================
 
 query I
-SELECT duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1);
+SELECT qvec8_fields(duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1));
 ----
 {'base': 0.0, 'step': 1.0, 'squared_norm': 65039.0, 'code_sum': 261, 'codes': [0, 1, 2, 3, 0, 255]}
+
+# The value is PDX's LVQ8 record: base, step and squared_norm as float32, code_sum as int32 (little-endian), then the
+# codes
+query II
+SELECT octet_length(q::BLOB), q::BLOB FROM (SELECT duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1) AS q);
+----
+22	\x00\x00\x00\x00\x00\x00\x80?\x00\x0F~G\x05\x01\x00\x00\x00\x01\x02\x03\x00\xFF
+
+# A BLOB casts to a QVEC8(N) if it has the size of one; QVEC8(M) does not cast to QVEC8(N)
+query I
+SELECT qvec8_fields(duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1)::BLOB::QVEC8(6)) = qvec8_fields(duckir_quantize([0, 1, 2.4, 2.6, -5, 1000]::FLOAT[6], 0, 1));
+----
+true
+
+statement error
+SELECT '\x00\x01'::BLOB::QVEC8(6);
+----
+Cannot cast a BLOB of 2 bytes to QVEC8(6), which holds 22
+
+query I
+SELECT TRY_CAST('\x00\x01'::BLOB AS QVEC8(6)) IS NULL;
+----
+true
+
+statement error
+SELECT [1, 2]::FLOAT[2]::QVEC8(2)::QVEC8(3);
+----
+their dimensions differ
+
+# Only explicitly: a QVEC8 is not a BLOB of float32 values to the distance functions
+statement error
+SELECT array_distance([1, 2]::FLOAT[2]::QVEC8(2)::BLOB, [1, 2]::FLOAT[2]);
+----
+does not hold the 2 float32 values
 
 query I
 SELECT typeof(duckir_quantize([0, 1]::FLOAT[2], 0, 1));
@@ -198,9 +241,48 @@ QVEC8(8)	200000
 
 query I
 SELECT count(*) FROM c JOIN f USING (id)
-WHERE list_max([abs(f.emb[d] - (c.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > c.qv.step / 2 * 1.0001;
+WHERE list_max([abs(f.emb[d] - (c.qv::FLOAT[8])[d]) FOR d IN range(1, 9)]) > struct_extract(c.qv, 'step') / 2 * 1.0001;
 ----
 0
+
+# Stored uncompressed: the column definition says so, unless the statement names a compression. A generated column is
+# not stored.
+query I
+SELECT sql FROM duckdb_tables() WHERE table_name = 'c';
+----
+CREATE TABLE c(id INTEGER, qv QVEC8(8) USING COMPRESSION Uncompressed);
+
+query II
+SELECT compression, count(*) > 0 FROM pragma_storage_info('c') WHERE column_name = 'qv' AND segment_type = 'QVEC8(8)' GROUP BY ALL;
+----
+Uncompressed	true
+
+statement ok
+CREATE TABLE c_ctas AS SELECT id, qv, qv::BLOB AS b FROM c;
+
+statement ok
+CREATE TABLE c_explicit (id INTEGER, qv QVEC8(8) USING COMPRESSION dict_fsst, g QVEC8(8) AS (qv));
+
+statement ok
+ALTER TABLE c_explicit ADD COLUMN added QVEC8(8);
+
+query II
+SELECT table_name, sql FROM duckdb_tables() WHERE table_name IN ('c_ctas', 'c_explicit') ORDER BY ALL;
+----
+c_ctas	CREATE TABLE c_ctas(id INTEGER, qv QVEC8(8) USING COMPRESSION Uncompressed, b BLOB);
+c_explicit	CREATE TABLE c_explicit(id INTEGER, qv QVEC8(8) USING COMPRESSION DICT_FSST, g QVEC8(8) GENERATED ALWAYS AS(qv), added QVEC8(8) USING COMPRESSION Uncompressed);
+
+statement ok
+INSERT INTO c_explicit (id, qv, added) SELECT id, qv, qv FROM c;
+
+statement ok
+CHECKPOINT
+
+query III
+SELECT column_name, compression, count(*) > 0 FROM pragma_storage_info('c_explicit') WHERE segment_type = 'QVEC8(8)' GROUP BY ALL ORDER BY ALL;
+----
+added	Uncompressed	true
+qv	DICT_FSST	true
 
 # ============================================
 # 6. Rotation: for N a multiple of 32 from 64, the cast rotates first, and a cast back un-rotates
@@ -214,7 +296,7 @@ CREATE TABLE q128 AS SELECT id, emb::QVEC8(128) AS qv FROM f128;
 
 # The codes hold the rotated vector: base is not the row's minimum
 query I
-SELECT count(*) FROM f128 JOIN q128 USING (id) WHERE q128.qv.base = list_min(f128.emb);
+SELECT count(*) FROM f128 JOIN q128 USING (id) WHERE struct_extract(q128.qv, 'base') = list_min(f128.emb);
 ----
 0
 
@@ -226,7 +308,7 @@ true
 
 query I
 SELECT count(*) FROM q128
-WHERE abs(qv.squared_norm - array_inner_product(qv::FLOAT[128], qv::FLOAT[128])) > 1e-4 * qv.squared_norm;
+WHERE abs(struct_extract(qv, 'squared_norm') - array_inner_product(qv::FLOAT[128], qv::FLOAT[128])) > 1e-4 * struct_extract(qv, 'squared_norm');
 ----
 0
 

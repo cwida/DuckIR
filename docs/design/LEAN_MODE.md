@@ -1,32 +1,32 @@
 # Lean mode
 
-Status: prototype (`WITH (lean = true)`). It needs PDX's stored SAQ prefix (cwida/PDX#56).
+Status: prototype (`WITH (lean = true)`). It needs PDX's stored SAQ prefix (cwida/PDX#56), on PDX's LVQ8 record (cwida/PDX#57).
 
 ## Summary
 
-A lean index is an SAQ (u4) index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions: 6, 4, 2 and 1 bits on a sixth of them each, in chunks of 64 (the first three shares rounded down, the last up), and stores none of the rest. The codes then take about 2.17 bits per dimension. On Cohere's 768 dimensions the plan is 6, 4, 2 and 1 bits on 128 dimensions each and nothing on the last 256. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. PDX prunes with the prefix after each chunk, as it does today. The rows that survive it are fetched from the table's QVEC8 column, and PDX computes their distances on the QVEC8 codes with its LVQ8 kernel. DuckIR does the fetching and PDX does the distances.
+A lean index is an SAQ (u4) index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions: 6, 4, 2 and 1 bits on a sixth of them each, in chunks of 64 (the first three shares rounded down, the last up), and stores none of the rest. The codes then take about 2.17 bits per dimension. On Cohere's 768 dimensions the plan is 6, 4, 2 and 1 bits on 128 dimensions each and nothing on the last 256. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. PDX prunes with the prefix after each chunk, as it does today. The rows that survive it are fetched from the table's QVEC8 column, which holds PDX's LVQ8 record of each row, and PDX computes their distances on the records with its LVQ8 kernel. DuckIR does the fetching and PDX does the distances.
 
-Besides the prefix, the index stores each row's QVEC8 base, step and squared norm (12 bytes per row), so that a search fetches only the survivors' codes from the table. It has no sketches and no full codes. Every row group, open or closed, is stored the same way, and every search fetches its survivors.
+The index stores only the prefix: no sketches, no full codes and no QVEC8 factors, which come with each fetched record. Every row group, open or closed, is stored the same way, and every search fetches its survivors.
 
 ## Search
 
 1. **Rank clusters** by centroid distance, as today.
 2. **Prune** a probed cluster with the coded prefix, in SAQ's own chunk loop with its own bounds (`SAQPrune`). The loop stops at the last stored chunk.
-3. **Fetch the survivors** through `PDX::IRowSource::FetchRows(row_ids, count, LVQ8Rows&)`, which each row group's `VSSLeanRows` implements. DuckIR sets it on the row group's index after a build or a load (`PrepareForSearches`). PDX computes each survivor's distance with `LVQQuantizer<8>::ComputeL2SQ`, the kernel the QVEC8 distance functions use, and merges it into the heap with the merge every other path uses.
+3. **Fetch the survivors** through `PDX::IRowSource::FetchRows(row_ids, count, LVQ8Rows&)`, which `VSSLeanSource` implements. DuckIR sets it on each row group's index after a build or a load (`PrepareForSearches`). PDX computes each survivor's distance with `LVQQuantizer<8>::ComputeL2SQ`, the kernel the QVEC8 distance functions use, and merges it into the heap with the merge every other path uses.
 4. **Heap not yet full:** every row survives the +inf threshold. PDX then fetches the k rows with the best estimates first, which fills the heap, and keeps only the others below its k-th distance plus the last stored chunk's margin.
 
 The query for the fetched rows is the query in QVEC8's rotation, normalized for cosine. It lives on PDX's shared `SAQQuery` (`SetFetchedRowsQuery`), which DuckIR builds once per query for every row group (`VSSIndex::CreateSAQQuery`).
 
-## Reading rows (`VSSLeanRows`, `VSSLeanSource`)
+## Reading rows (`VSSLeanSource`)
 
-- **Codes:** DuckDB's `RowGroupCollection::Fetch` of only the struct's codes field (a pushdown extract), with `FORCE_FETCH` as of all committed transactions: deleted rows included, in the order asked. When all rows come back in one fetch of at most 2,048 rows, PDX reads the codes in place.
-- **Base, step and squared norm** come from the index. The sink keeps them as it indexes a QVEC8 value, the row group holds them by row id, and its chain stores them ahead of PDX's stream; a paged row group keeps them resident. Fetching them from the table per row would decode a whole ALP-RD vector of each field per row.
+- **Records:** DuckDB's `RowGroupCollection::Fetch` of the QVEC8 column, with `FORCE_FETCH` as of all committed transactions: deleted rows included, in the order asked. PDX reads each record in place, through the pointers `LVQ8Rows` holds.
+- **Uncompressed:** DuckIR stores QVEC8 columns uncompressed (see the QVEC8 type), so a fetched row is a copy of its record. Fetching a row of the earlier STRUCT layout decoded a whole ALP-RD vector of each float field per row; a microbenchmark fetched an uncompressed 784-byte BLOB in 340 to 610 ns per row, against 820 to 990 ns for the STRUCT's codes alone and 790 to 840 ns for a BLOB under DuckDB's default DICT_FSST.
 - **Row fetch, not range scan:** on Cohere a fetch of 320 rows costs 0.16 ms, about 0.5 µs per row. A range scan of the vectors that hold them costs 25 to 30 µs per touched vector of 2,048 rows: 3.5 ms on the unsorted table, 0.5 ms on one sorted by cluster.
-- **Why this is safe:** a QVEC8 value never changes in place. An UPDATE of it is a delete and an insert, since the type holds an array, and a checkpoint keeps row ids while the table has an index that is not an ART (`VacuumIndexStrategy::KEEP_ROW_IDS`). The index serves every transaction, also those that still see a row another one deleted, and searches apply each reader's snapshot before ranking.
+- **Why this is safe:** an indexed QVEC8 value never changes in place. DuckDB makes an UPDATE of an indexed column a delete and an insert, and a checkpoint keeps row ids while the table has an index that is not an ART (`VacuumIndexStrategy::KEEP_ROW_IDS`). The index serves every transaction, also those that still see a row another one deleted, and searches apply each reader's snapshot before ranking.
 
 ## Storage and maintenance
 
-- A row group's chain holds its factors, then PDX's stream. PDX writes only the coded prefix of each cluster. The uncoded tail exists only in memory, to calibrate the last stored chunk's pruning margin.
+- A row group's chain holds PDX's stream. PDX writes only the coded prefix of each cluster. The uncoded tail exists only in memory, to calibrate the last stored chunk's pruning margin.
 - A paged lean row group takes deletes as tombstones and keeps them across checkpoints in its unwritten-delete chain.
 - An append to a paged lean row group rebuilds its index from the table's rows (`RebuildFromTable`), since its home cannot be loaded fully.
 - Below 384 dimensions (one chunk per sixth) PDX plans no prefix: the index is a plain 2-bit SAQ index and fetches nothing.
@@ -42,6 +42,18 @@ Cohere 768-d, 245,760 rows (two row groups, 960 clusters), cosine, n_probe 24, 1
 | Lean (4 bits on the first 384 dimensions), factors from the table | 52 MB | 0.923 | 1.0 ms | 0.42 ms | about 41 |
 | Lean, factors in the index | 54.75 MB | 0.923 | 0.88 ms | 0.36 ms | about 41 |
 | Lean, 6/4/2/1 bits on 128 dimensions each | 59.75 MB | 0.919 (0.904 to 0.928 over seeds) | not measured | 0.36 ms | about 37 |
+| Lean, 6/4/2/1, QVEC8 as an uncompressed LVQ8 record | 57 MB | 0.914 | not measured | see below | about 37 |
+
+On the record layout, 6,000 queries (the table above's 100, 60 times, one process each run, best of three) took per query:
+
+| | Instructions | Cycles | Recall |
+| --- | --- | --- | --- |
+| u8 on FLOAT[768] | 3.77 M | 1.16 M | 0.907 |
+| u4 on FLOAT[768] | 3.30 M | 1.10 M | 0.907 |
+| Lean on the STRUCT layout (earlier run) | 4.49 M | 1.32 M | 0.919 |
+| Lean on the LVQ8 record | 3.47 M | 1.02 M | 0.914 |
+
+Instruction counts repeat within 1% across runs; cycles move with the machine's load (u8 took 1.25 M cycles in the earlier run), so compare cycles only within one run.
 
 Other plans, measured on the way to this one:
 
@@ -57,7 +69,7 @@ Over seeds 0 to 2, 4 bits on 384 dimensions reached 0.921 recall at 0.38 ms. Its
 
 The exact distances on the fetched rows take about 2.5 µs per query (60 ns per row), against about 110 µs for the table fetches (about 10 calls of 4 rows per query): pruning them in steps of dimensions would save little.
 
-At 6/4/2/1 bits on 768 dimensions the codes are 208 bytes per row; SAQ's factors, the QVEC8 factors and the row ids are the rest.
+At 6/4/2/1 bits on 768 dimensions the codes are 208 bytes per row; SAQ's factors and the row ids are the rest.
 
 ## Distances on QVEC8 (done in the QVEC8 PR)
 

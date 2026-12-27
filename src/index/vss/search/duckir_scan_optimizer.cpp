@@ -891,28 +891,15 @@ public:
 	}
 
 	// Copies a constant query vector (a FLOAT array, a QVEC8, or a BLOB of our encoding) into a float array of the
-	// index's dimension. nullptr when the BLOB's dimension differs from the index's, or a QVEC8 has a NULL field.
+	// index's dimension. nullptr when the BLOB's dimension differs from the index's.
 	static unsafe_unique_array<float> TryDecodeConstantQuery(const idx_t num_dimensions, const Value &query) {
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
 		if (QVec8Type::Is(query.type())) {
-			auto &fields = StructValue::GetChildren(query);
-			auto &base = fields[QVec8Type::BASE_INDEX];
-			auto &step = fields[QVec8Type::STEP_INDEX];
-			auto &codes = fields[QVec8Type::CODES_INDEX];
-			if (base.IsNull() || step.IsNull() || codes.IsNull()) {
-				return nullptr;
-			}
-			auto &code_values = ArrayValue::GetChildren(codes);
-			auto code_bytes = make_unsafe_uniq_array<uint8_t>(num_dimensions);
-			for (idx_t i = 0; i < num_dimensions; i++) {
-				if (code_values[i].IsNull()) {
-					return nullptr;
-				}
-				code_bytes[i] = code_values[i].GetValue<uint8_t>();
-			}
-			DequantizeCodes(base.GetValue<float>(), step.GetValue<float>(), code_bytes.get(), num_dimensions,
-			                query_embedding.get());
+			const auto &record = StringValue::Get(query);
+			const auto row =
+			    QVec8Row::Read(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions);
+			DequantizeCodes(row.base, row.step, row.codes, num_dimensions, query_embedding.get());
 			if (const auto rotation = QVec8Rotation::Create(num_dimensions)) {
 				rotation->Unrotate(query_embedding.get(), query_embedding.get());
 			}
