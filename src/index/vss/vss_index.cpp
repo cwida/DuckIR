@@ -278,10 +278,11 @@ std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &t
 }
 
 void VSSIndex::AppendRows(const idx_t row_group_idx, const row_t *const row_ids, float *const transformed_embeddings,
-                          const idx_t count, PDX::ParallelExecutor *const executor) {
+                          const LVQ8Factors *const lean_factors, const idx_t count,
+                          PDX::ParallelExecutor *const executor) {
 	DispatchWrapper([&](auto &wrapper) {
-		wrapper.AppendRows(row_group_idx, row_ids, transformed_embeddings, count, storage_reader.get(), buffer_manager,
-		                   executor);
+		wrapper.AppendRows(row_group_idx, row_ids, transformed_embeddings, lean_factors, count, storage_reader.get(),
+		                   buffer_manager, executor);
 	});
 }
 
@@ -326,10 +327,9 @@ vector<LogicalType> VSSIndex::GetScanTypes() const {
 
 TableRangeScanner::TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids_p,
                                      const vector<LogicalType> &types, const TransactionData &transaction,
-                                     const std::vector<VSSRowRange> &row_id_ranges, const DeletedScanType delete_type)
+                                     const std::vector<VSSRowRange> &row_id_ranges)
     : rows_returned(row_id_ranges.size(), 0), table(table), scan_options(transaction),
       column_ids(std::move(column_ids_p)), row_id_ranges(row_id_ranges) {
-	scan_options.delete_type = delete_type;
 	chunk.Initialize(allocator, types);
 }
 
@@ -443,11 +443,15 @@ static idx_t SelectIndexableRows(VSSIndexSinkState &state, const ValidityMask &v
 }
 
 // Dequantizes the `count` rows `sel` selects of a QVEC8 column, at their positions in the chunk. A row that does not
-// dequantize (NULL codes) becomes NULL, so that it is not indexed.
+// dequantize (NULL codes) becomes NULL, so that it is not indexed. With keep_factors (lean mode), their factors go to
+// state.chunk_factors at the same positions.
 static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_column, const idx_t num_dimensions,
-                                   const SelectionVector &sel, const idx_t count) {
+                                   const SelectionVector &sel, const idx_t count, const bool keep_factors) {
 	if (!state.dequantized_embeddings) {
 		state.dequantized_embeddings = make_uniq_array_uninitialized<float>(STANDARD_VECTOR_SIZE * num_dimensions);
+	}
+	if (keep_factors) {
+		state.chunk_factors.resize(STANDARD_VECTOR_SIZE);
 	}
 	float *const output = state.dequantized_embeddings.get();
 	const QVec8VectorReader reader(embedding_column);
@@ -455,6 +459,12 @@ static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_c
 		const idx_t i = sel.IsSet() ? sel.get_index_unsafe(sel_idx) : sel_idx;
 		if (!reader.Dequantize(i, output + i * num_dimensions)) {
 			FlatVector::SetNull(embedding_column, i, true);
+			continue;
+		}
+		if (keep_factors) {
+			QVec8Row row;
+			reader.GetRow(i, row);
+			state.chunk_factors[i] = {row.base, row.step, row.squared_norm};
 		}
 	}
 	return output;
@@ -499,6 +509,11 @@ SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk
 	const auto scanned_row_ids = FlatVector::GetData<row_t>(row_ids_v);
 	if (state.row_ids) {
 		GatherRowIds<HAS_SEL>(scanned_row_ids, state.indexable_sel, indexable_count, state.row_ids.get() + state.count);
+		if (!state.chunk_factors.empty()) {
+			for (idx_t i = 0; i < indexable_count; i++) {
+				state.factors.push_back(state.chunk_factors[GetOptionalIndex<HAS_SEL>(state.indexable_sel, i)]);
+			}
+		}
 	}
 	if (state.rotate) {
 		vss_wrapper->PreprocessEmbeddings(indexable_embeddings, output_embeddings, indexable_count,
@@ -520,7 +535,8 @@ SinkResultType VSSIndex::Sink(IndexSinkState &sink_state, DataChunk &chunk, cons
 	embedding_column.Flatten();
 	const auto scanned_embeddings =
 	    QVec8Type::Is(embedding_column.GetType())
-	        ? DequantizeEmbeddings(state, embedding_column, num_dimensions, sel, count)
+	        ? DequantizeEmbeddings(state, embedding_column, num_dimensions, sel, count,
+	                               vss_wrapper->lean_source && state.row_ids)
 	        : FlatVector::GetDataMutable<float>(ArrayVector::GetChildMutable(embedding_column));
 	const auto &validity = FlatVector::Validity(embedding_column);
 	const auto scanned_row_ids = FlatVector::GetData<row_t>(chunk.data[1]);
@@ -788,6 +804,12 @@ unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &con
 	return std::move(state);
 }
 
+// The factors the sink kept of the rows it wrote: null unless the index is lean
+static const LVQ8Factors *LeanFactorsOrNull(const VSSIndexSinkState &state) {
+	D_ASSERT(state.factors.empty() || state.factors.size() == state.count);
+	return state.factors.empty() ? nullptr : state.factors.data();
+}
+
 void VSSIndex::BuildRowGroupIndex(IndexSinkState &sink_state, DataTable &table) {
 	if (vss_wrapper->lean_source) {
 		vss_wrapper->lean_source->SetTable(table);
@@ -797,8 +819,9 @@ void VSSIndex::BuildRowGroupIndex(IndexSinkState &sink_state, DataTable &table) 
 		return;
 	}
 	const auto &input = state.input;
-	SetUpIndexForRowGroup(state.row_ids.get(), state.embeddings, state.count, input.row_group.row_start,
-	                      input.row_group.count, IsClosedRowGroup(table, input.row_group), state.executor.get());
+	SetUpIndexForRowGroup(state.row_ids.get(), state.embeddings, LeanFactorsOrNull(state), state.count,
+	                      input.row_group.row_start, input.row_group.count, IsClosedRowGroup(table, input.row_group),
+	                      state.executor.get());
 }
 
 void VSSIndex::AppendToRowGroupIndex(IndexSinkState &sink_state, const idx_t row_group_idx) {
@@ -806,7 +829,8 @@ void VSSIndex::AppendToRowGroupIndex(IndexSinkState &sink_state, const idx_t row
 	if (state.count == 0) {
 		return;
 	}
-	AppendRows(row_group_idx, state.row_ids.get(), state.embeddings, state.count, state.executor.get());
+	AppendRows(row_group_idx, state.row_ids.get(), state.embeddings, LeanFactorsOrNull(state), state.count,
+	           state.executor.get());
 }
 
 void VSSIndex::FitSAQModelForCreate(ClientContext &context, DataTable &table) {
@@ -847,14 +871,15 @@ void VSSIndex::FitSAQModelForCreate(ClientContext &context, DataTable &table) {
 
 // Called by CREATE INDEX's threads in parallel: each reserves the self-managed memory its row group grew by. PDX's
 // buffers are charged as it allocates them.
-void VSSIndex::SetUpIndexForRowGroup(const row_t *const row_ids, float *const vectors, const idx_t num_vectors,
+void VSSIndex::SetUpIndexForRowGroup(const row_t *const row_ids, float *const vectors,
+                                     const LVQ8Factors *const lean_factors, const idx_t num_vectors,
                                      const row_t row_start, const idx_t count, const bool is_closed,
                                      PDX::ParallelExecutor *const executor) {
 	// Without paging, the row groups stay in memory.
 	const auto reader = enable_cluster_paging ? storage_reader.get() : nullptr;
 	const int64_t self_managed_growth_bytes = DispatchWrapper([&](auto &wrapper) {
-		return wrapper.SetUpIndexForRowGroup(row_ids, vectors, num_vectors, row_start, count, is_closed, executor,
-		                                     reader, buffer_manager);
+		return wrapper.SetUpIndexForRowGroup(row_ids, vectors, lean_factors, num_vectors, row_start, count, is_closed,
+		                                     executor, reader, buffer_manager);
 	});
 	UpdateReservedMemory(self_managed_growth_bytes);
 }

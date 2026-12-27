@@ -60,7 +60,7 @@ protected:
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
-	// Lean mode: the table's QVEC8 values, on which searches rank the rows that survive the coded prefix
+	// Lean mode: the table's QVEC8 codes, on which searches rank the rows that survive the coded prefix
 	unique_ptr<VSSLeanSource> lean_source;
 
 public:
@@ -168,6 +168,8 @@ struct PDXRowGroup {
 	// Null when the index holds its clusters: paging is off, the index is Flat, or the row group is being built or
 	// changed. Declared before the index, which points to it, to outlive it.
 	unique_ptr<VSSClusterCache> cluster_cache;
+	// Lean mode: the rows the index ranks its survivors on. Declared before the index, which points to it.
+	unique_ptr<VSSLeanRows> lean_rows;
 	std::unique_ptr<PDX::IPDXIndex> index;
 	// Held while the index is built, so that rows of this row group arriving in a later batch wait for it.
 	std::mutex mutex;
@@ -186,11 +188,12 @@ struct PDXRowGroup {
 
 	uint64_t GetInMemorySizeInBytes() const {
 		return sizeof(*this) + (cluster_cache ? cluster_cache->GetInMemorySizeInBytes() : 0) +
-		       (index ? index->GetInMemorySizeInBytes() : 0);
+		       (lean_rows ? lean_rows->GetInMemorySizeInBytes() : 0) + (index ? index->GetInMemorySizeInBytes() : 0);
 	}
 
 	uint64_t GetSelfManagedMemorySizeInBytes() const {
 		return sizeof(*this) + (cluster_cache ? cluster_cache->GetInMemorySizeInBytes() : 0) +
+		       (lean_rows ? lean_rows->GetInMemorySizeInBytes() : 0) +
 		       (index ? index->GetSelfManagedMemorySizeInBytes() : 0);
 	}
 };
@@ -314,7 +317,8 @@ public:
 	// (null: serial). With a reader (duckir_vss_enable_cluster_paging), the index then moves to a temporary chain.
 	// Returns how
 	// many bytes the row group's self-managed memory grew by.
-	int64_t SetUpIndexForRowGroup(const row_t *const row_ids, float *const embeddings, const idx_t num_embeddings,
+	int64_t SetUpIndexForRowGroup(const row_t *const row_ids, float *const embeddings,
+	                              const LVQ8Factors *const lean_factors, const idx_t num_embeddings,
 	                              const row_t row_start, const idx_t count, const bool is_closed,
 	                              PDX::ParallelExecutor *const executor, optional_ptr<VSSBlockChainReader> reader,
 	                              BufferManager &buffer_manager) {
@@ -337,6 +341,7 @@ public:
 				new_row_group->row_start = row_start;
 				new_row_group->row_end = row_start + static_cast<row_t>(count);
 				new_row_group->is_closed = is_closed;
+				new_row_group->lean_rows = MakeLeanRows(row_start);
 				row_group = new_row_group.get();
 				build_lock = std::unique_lock<std::mutex>(row_group->mutex);
 				row_groups.insert(it, std::move(new_row_group));
@@ -358,6 +363,9 @@ public:
 					pruner->PreprocessEmbeddings(block.get(), block_rows, block_size, executor);
 				}
 			}
+			if (lean_factors) {
+				row_group->lean_rows->SetFactors(row_ids, lean_factors, num_embeddings);
+			}
 			row_group->index = BuildRowGroupIndex(*row_group, row_ids, embeddings, num_embeddings, executor);
 			// The executor ends with the build: later appends and deletes run serially.
 			row_group->index->SetExecutor(nullptr);
@@ -377,6 +385,9 @@ public:
 		const auto size_before = static_cast<int64_t>(row_group->GetSelfManagedMemorySizeInBytes());
 		if (row_group->cluster_cache) {
 			MaterializeRowGroup(*row_group, *reader, buffer_manager);
+		}
+		if (lean_factors) {
+			row_group->lean_rows->SetFactors(row_ids, lean_factors, num_embeddings);
 		}
 		for (idx_t i = 0; i < num_embeddings; i++) {
 			row_group->index->Append(static_cast<size_t>(row_ids[i]), embeddings + i * GetNumDimensions());
@@ -434,8 +445,8 @@ public:
 	// after moving the ones to append to the front of row_ids' embeddings.
 	// If the rowgroup is a Flat index and it has enough embeddings, it is promoted to an IVF index.
 	void AppendRows(const idx_t row_group_idx, const row_t *const row_ids, float *const transformed_embeddings,
-	                const idx_t count, optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
-	                PDX::ParallelExecutor *const executor) {
+	                const LVQ8Factors *const lean_factors, const idx_t count, optional_ptr<VSSBlockChainReader> reader,
+	                BufferManager &buffer_manager, PDX::ParallelExecutor *const executor) {
 		auto &row_group = *row_groups[row_group_idx];
 		const idx_t num_dimensions = GetNumDimensions();
 		std::vector<size_t> ids;
@@ -463,6 +474,9 @@ public:
 		row_group.is_closed = false;
 		if (row_group.cluster_cache) {
 			MaterializeRowGroup(row_group, *reader, buffer_manager);
+		}
+		if (lean_factors) {
+			row_group.lean_rows->SetFactors(row_ids, lean_factors, count);
 		}
 		row_group.index->SetMaxClusterSize(GetMaxClusterSize());
 		// Before the append: a BulkAppend that throws may have appended part of the rows.
@@ -689,7 +703,7 @@ public:
 				if (copy_temporary_chain) {
 					row_group->temporary_chain.CopyTo(buffer_manager, out);
 				} else {
-					row_group->index->SaveToStream(out);
+					WriteRowGroup(*row_group, out);
 				}
 			} catch (std::exception &ex) {
 				if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
@@ -814,6 +828,7 @@ public:
 		row_group->row_end = entry.row_end;
 		row_group->persisted_chain = entry.chain;
 		row_group->persisted_resident_bytes = entry.resident_bytes;
+		row_group->lean_rows = MakeLeanRows(entry.row_start);
 		if (page_clusters) {
 			PageRowGroup(*row_group, reader, buffer_manager);
 		} else {
@@ -873,9 +888,29 @@ private:
 	}
 
 	// What a row group's index needs after it is built or loaded
-	void PrepareForSearches(PDX::IPDXIndex &index) const {
+	void PrepareForSearches(const PDXRowGroup &row_group, PDX::IPDXIndex &index) const {
 		index.SetClusterSketchCheck(GetClusterSketchCheckMode());
-		index.SetRowSource(lean_source.get());
+		index.SetRowSource(row_group.lean_rows.get());
+	}
+
+	unique_ptr<VSSLeanRows> MakeLeanRows(const row_t row_start) const {
+		return lean_source ? make_uniq<VSSLeanRows>(*lean_source, row_start) : nullptr;
+	}
+
+	// A row group's chain: a lean row group's factors, then its index
+	static void WriteRowGroup(const PDXRowGroup &row_group, std::ostream &out) {
+		if (row_group.lean_rows) {
+			row_group.lean_rows->Write(out);
+		}
+		row_group.index->SaveToStream(out);
+	}
+
+	std::unique_ptr<PDX::IPDXIndex> ReadRowGroup(PDXRowGroup &row_group, std::istream &in,
+	                                             PDX::IClusterSource *const cluster_source) {
+		if (row_group.lean_rows) {
+			row_group.lean_rows->Read(in);
+		}
+		return PDX::LoadPDXIndexFromStream(in, *pruner, cluster_source, &memory_allocator);
 	}
 
 	unique_ptr<PDX::PDXIndex<Q>> MakeIVFIndex(PDX::PDXIndexConfig config) const {
@@ -908,7 +943,7 @@ private:
 		}
 		auto ivf_index = MakeIVFIndex(config);
 		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings);
-		PrepareForSearches(*ivf_index);
+		PrepareForSearches(row_group, *ivf_index);
 		return std::move(ivf_index);
 	}
 
@@ -918,7 +953,7 @@ private:
 		auto ivf_index =
 		    MakeIVFIndex(MakeRowGroupIndexConfig(row_group.row_start, row_ids.size(), row_group.is_closed, executor));
 		ivf_index->BuildIndex(row_ids.data(), embeddings.get(), row_ids.size());
-		PrepareForSearches(*ivf_index);
+		PrepareForSearches(row_group, *ivf_index);
 		// The executor ends with the build: later appends and deletes run serially.
 		ivf_index->SetExecutor(nullptr);
 		row_group.index = std::move(ivf_index);
@@ -932,7 +967,7 @@ private:
 		}
 		VSSTemporaryChainWriter writer(buffer_manager);
 		VSSChainOutputStream out(writer);
-		row_group.index->SaveToStream(out);
+		WriteRowGroup(row_group, out);
 		row_group.temporary_chain = writer.Finish();
 		row_group.num_unwritten_deletes = 0;
 		PageRowGroup(row_group, reader, buffer_manager);
@@ -946,7 +981,7 @@ private:
 		if (!row_group.temporary_chain.blocks.empty()) {
 			VSSTemporaryChainReader temporary_reader(buffer_manager, row_group.temporary_chain);
 			VSSChainInputStream in(temporary_reader);
-			index = PDX::LoadPDXIndexFromStream(in, *pruner, cluster_cache.get(), &memory_allocator);
+			index = ReadRowGroup(row_group, in, cluster_cache.get());
 			if (!dynamic_cast<PDX::FlatIndex *>(index.get())) {
 				cluster_cache->Bind(*index, row_group.temporary_chain, temporary_reader.GetBytesRead());
 			} else {
@@ -955,7 +990,7 @@ private:
 		} else {
 			reader.Open(row_group.persisted_chain);
 			VSSChainInputStream in(reader);
-			index = PDX::LoadPDXIndexFromStream(in, *pruner, cluster_cache.get(), &memory_allocator);
+			index = ReadRowGroup(row_group, in, cluster_cache.get());
 			if (!dynamic_cast<PDX::FlatIndex *>(index.get())) {
 				row_group.persisted_resident_bytes = reader.GetBytesRead();
 				cluster_cache->Bind(*index, row_group.persisted_chain, row_group.persisted_resident_bytes);
@@ -966,7 +1001,7 @@ private:
 				row_group.persisted_resident_bytes = row_group.persisted_chain.num_bytes;
 			}
 		}
-		PrepareForSearches(*index);
+		PrepareForSearches(row_group, *index);
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
 		row_group.cluster_cache = std::move(cluster_cache);
@@ -983,7 +1018,7 @@ private:
 		const idx_t n = GetNumDimensions();
 		auto embeddings = make_unsafe_uniq_array_uninitialized<float>(row_ids.size() * n);
 		auto transformed = make_unsafe_uniq_array_uninitialized<float>(row_ids.size() * n);
-		lean_source->ReadEmbeddings(row_ids.data(), row_ids.size(), embeddings.get());
+		row_group.lean_rows->ReadEmbeddings(row_ids.data(), row_ids.size(), embeddings.get());
 		PreprocessEmbeddings(embeddings.get(), transformed.get(), row_ids.size(), nullptr);
 		return BuildRowGroupIndex(row_group, row_ids.data(), transformed.get(), row_ids.size(), nullptr);
 	}
@@ -1000,11 +1035,11 @@ private:
 			} else if (!row_group.temporary_chain.blocks.empty()) {
 				VSSTemporaryChainReader temporary_reader(buffer_manager, row_group.temporary_chain);
 				VSSChainInputStream in(temporary_reader);
-				row_group.index = PDX::LoadPDXIndexFromStream(in, *pruner, nullptr, &memory_allocator);
+				row_group.index = ReadRowGroup(row_group, in, nullptr);
 			} else {
 				reader.Open(row_group.persisted_chain);
 				VSSChainInputStream in(reader);
-				row_group.index = PDX::LoadPDXIndexFromStream(in, *pruner, nullptr, &memory_allocator);
+				row_group.index = ReadRowGroup(row_group, in, nullptr);
 				reader.Finish();
 			}
 			// A row group loaded with only its resident data took deletes as tombstones since its home was written.
@@ -1022,7 +1057,7 @@ private:
 			if (row_group.is_closed) {
 				row_group.index->ShrinkToFit();
 			}
-			PrepareForSearches(*row_group.index);
+			PrepareForSearches(row_group, *row_group.index);
 		} catch (...) {
 			// A failed load leaves the row group as it was: paged from its home.
 			reader.Close();

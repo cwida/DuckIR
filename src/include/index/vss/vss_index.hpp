@@ -71,8 +71,7 @@ class TableRangeScanner {
 public:
 	TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids,
 	                  const vector<LogicalType> &types, const TransactionData &transaction,
-	                  const std::vector<VSSRowRange> &row_id_ranges,
-	                  DeletedScanType delete_type = DeletedScanType::STANDARD);
+	                  const std::vector<VSSRowRange> &row_id_ranges);
 
 	// Per range, NULL values included.
 	std::vector<idx_t> rows_returned;
@@ -87,7 +86,7 @@ public:
 
 private:
 	DataTable &table;
-	ScanOptions scan_options;
+	const ScanOptions scan_options;
 	const vector<StorageIndex> column_ids;
 	// The current TableScanState reads row_id_ranges[current_ranges.start, current_ranges.end); start moves to the
 	// range the last row matched.
@@ -160,6 +159,9 @@ struct VSSIndexSinkState : public IndexSinkState {
 	unique_array<float> raw_embeddings;
 	// A chunk's QVEC8 embeddings as floats, at their positions in the chunk, allocated by the first QVEC8 chunk.
 	unique_array<float> dequantized_embeddings;
+	// Lean mode: a chunk's QVEC8 factors at their positions in the chunk, and those of the rows written so far
+	std::vector<LVQ8Factors> chunk_factors;
+	std::vector<LVQ8Factors> factors;
 	// Set by InitializeIndexSinkState, which owns the buffer of a row group build.
 	BufferHandle embeddings_buffer;
 };
@@ -249,8 +251,9 @@ private:
 	// evicted.
 	void UpdateReservedMemory(int64_t delta);
 
-	void AppendRows(idx_t row_group_idx, const row_t *row_ids, float *transformed_embeddings, idx_t count,
-	                PDX::ParallelExecutor *executor);
+	// lean_factors: of each row, in a lean index (else null)
+	void AppendRows(idx_t row_group_idx, const row_t *row_ids, float *transformed_embeddings,
+	                const LVQ8Factors *lean_factors, idx_t count, PDX::ParallelExecutor *executor);
 	void DeleteRow(row_t row_id);
 
 	// Scans the committed rows of `ranges` into `sink_state` until Sink returns FINISHED. rows_returned: per range.
@@ -436,8 +439,9 @@ public:
 	// CREATE INDEX fits a u4 index before its parallel builds when a row group could reach
 	// MIN_EMBEDDINGS_FOR_CLUSTERING rows, on committed rows sampled from every row group.
 	void FitSAQModelForCreate(ClientContext &context, DataTable &table);
-	void SetUpIndexForRowGroup(const row_t *row_ids, float *embeddings, idx_t num_embeddings, row_t row_start,
-	                           idx_t count, bool is_closed, PDX::ParallelExecutor *executor);
+	void SetUpIndexForRowGroup(const row_t *row_ids, float *embeddings, const LVQ8Factors *lean_factors,
+	                           idx_t num_embeddings, row_t row_start, idx_t count, bool is_closed,
+	                           PDX::ParallelExecutor *executor);
 	// Makes room for DuckDB's metadata for the scan of the indexed column on CREATE INDEX.
 	void ReserveTableScanMetadata(idx_t num_rows);
 	uint64_t EstimateBuildPeakBytes(idx_t num_embeddings) const;
