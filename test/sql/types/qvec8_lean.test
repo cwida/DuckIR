@@ -26,10 +26,10 @@ SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Three closed row groups (IVF)
 statement ok
-CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(256)]::QVEC8(256) AS qv FROM range(12288) t(i);
+CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(384)]::QVEC8(384) AS qv FROM range(12288) t(i);
 
 statement ok
-CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(256)]::FLOAT[256] AS emb FROM range(5) t(id);
+CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(384)]::FLOAT[384] AS emb FROM range(5) t(id);
 
 statement error
 CREATE INDEX bad ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'u8');
@@ -50,7 +50,7 @@ SELECT enable_cluster_sketches FROM duckir_vss_index_info() WHERE index_name = '
 ----
 false
 
-# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 256 dimensions the factors
+# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 384 dimensions the factors
 # and row ids weigh more than at 768), with the same clusters
 statement ok
 SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
@@ -170,7 +170,7 @@ SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER 
 
 # An UPDATE of the QVEC8 column is a delete and an insert: the row moves to a new row group, with its new value
 statement ok
-UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(256)]::QVEC8(256) WHERE id = 4242;
+UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(384)]::QVEC8(384) WHERE id = 4242;
 
 query I
 SELECT rowid >= 12288 FROM l.ts WHERE id = 4242;
@@ -178,7 +178,7 @@ SELECT rowid >= 12288 FROM l.ts WHERE id = 4242;
 true
 
 query I
-SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(256)]::FLOAT[256]) LIMIT 1;
+SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]) LIMIT 1;
 ----
 4242
 
@@ -221,7 +221,7 @@ SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER 
 
 # Inserts land in a new row group, which is built from the table's rows like the others
 statement ok
-INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(256) FROM l.q;
+INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(384) FROM l.q;
 
 query I
 SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 1) WHERE id = 100000 + qid;

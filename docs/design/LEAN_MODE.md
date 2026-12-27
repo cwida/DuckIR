@@ -4,7 +4,7 @@ Status: prototype (`WITH (lean = true)`). It needs PDX's stored SAQ prefix (cwid
 
 ## Summary
 
-A lean index is an SAQ (u4) index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. Below 3 bits, PDX's SAQ plan codes a prefix of the dimensions, in chunks of 64 at 4, 2 or 1 bits, and stores none of the rest. On Cohere's 768 dimensions the plan is 4 bits on the first 384 and nothing on the other 384. PDX prunes with the prefix after each chunk, as it does today. The rows that survive it are fetched from the table's QVEC8 column, and PDX computes their distances on the QVEC8 codes with its LVQ8 kernel. DuckIR does the fetching and PDX does the distances.
+A lean index is an SAQ (u4) index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions: 6, 4, 2 and 1 bits on a sixth of them each, in chunks of 64 (the first three shares rounded down, the last up), and stores none of the rest. The codes then take about 2.17 bits per dimension. On Cohere's 768 dimensions the plan is 6, 4, 2 and 1 bits on 128 dimensions each and nothing on the last 256. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. PDX prunes with the prefix after each chunk, as it does today. The rows that survive it are fetched from the table's QVEC8 column, and PDX computes their distances on the QVEC8 codes with its LVQ8 kernel. DuckIR does the fetching and PDX does the distances.
 
 Besides the prefix, the index stores each row's QVEC8 base, step and squared norm (12 bytes per row), so that a search fetches only the survivors' codes from the table. It has no sketches and no full codes. Every row group, open or closed, is stored the same way, and every search fetches its survivors.
 
@@ -29,7 +29,7 @@ The query for the fetched rows is the query in QVEC8's rotation, normalized for 
 - A row group's chain holds its factors, then PDX's stream. PDX writes only the coded prefix of each cluster. The uncoded tail exists only in memory, to calibrate the last stored chunk's pruning margin.
 - A paged lean row group takes deletes as tombstones and keeps them across checkpoints in its unwritten-delete chain.
 - An append to a paged lean row group rebuilds its index from the table's rows (`RebuildFromTable`), since its home cannot be loaded fully.
-- Below 256 dimensions PDX plans no prefix: the index is a plain 2-bit SAQ index and fetches nothing.
+- Below 384 dimensions (one chunk per sixth) PDX plans no prefix: the index is a plain 2-bit SAQ index and fetches nothing.
 
 ## Measurements
 
@@ -41,6 +41,7 @@ Cohere 768-d, 245,760 rows (two row groups, 960 clusters), cosine, n_probe 24, 1
 | Earlier lean (8, 6 and 6 bits on the first 192 dimensions, with sketches) | 78 MB | 0.906 | 1.2 ms | 0.64 ms | about 320 |
 | Lean (4 bits on the first 384 dimensions), factors from the table | 52 MB | 0.923 | 1.0 ms | 0.42 ms | about 41 |
 | Lean, factors in the index | 54.75 MB | 0.923 | 0.88 ms | 0.36 ms | about 41 |
+| Lean, 6/4/2/1 bits on 128 dimensions each | 59.75 MB | 0.919 (0.904 to 0.928 over seeds) | not measured | 0.36 ms | about 37 |
 
 Other plans, measured on the way to this one:
 
@@ -50,8 +51,13 @@ Other plans, measured on the way to this one:
 | 1.5 bits: 4 bits on the first 256, then 2 bits on 64 | 41 MB | 0.918 | 0.40 ms | 54 |
 | 2 bits, forced: 8 bits on 64, 4 on 128, 2 on 256 | 52.75 MB | 0.916 | 0.43 ms | 37 |
 | 2 bits, forced: 6 bits on 128, 3 on 256 | 52.25 MB | 0.908 | 0.39 ms | 41 |
+| 2 bits, forced: 6, 4 and 2 bits on 128 each | 55.75 MB | 0.922 | 0.36 ms | 40 |
 
-At 2 bits on 768 dimensions the codes are 192 bytes per row; SAQ's factors, the QVEC8 factors and the row ids are the rest.
+Over seeds 0 to 2, 4 bits on 384 dimensions reached 0.921 recall at 0.38 ms. Its 4-bit head leaves about 10,600 of the 12,800 scanned rows after the second chunk; 6, 4 and 2 bits leave about 1,400, which is why they scan faster. With the table sorted by cluster, the fetched rows of every plan span about 10 to 11 blocks of 256 KB per query; unsorted, nearly one block per row.
+
+The exact distances on the fetched rows take about 2.5 µs per query (60 ns per row), against about 110 µs for the table fetches (about 10 calls of 4 rows per query): pruning them in steps of dimensions would save little.
+
+At 6/4/2/1 bits on 768 dimensions the codes are 208 bytes per row; SAQ's factors, the QVEC8 factors and the row ids are the rest.
 
 ## Distances on QVEC8 (done in the QVEC8 PR)
 
