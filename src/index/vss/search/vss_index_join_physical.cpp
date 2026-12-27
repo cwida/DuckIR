@@ -531,7 +531,6 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 	}
 	const auto num_dimensions = state.num_dimensions;
 	if (state.query_reader) {
-		// A QVEC8 with NULL codes is searched as no query: its distances are NULL.
 		return state.query_reader->Dequantize(row, raw_query);
 	}
 	if (query_vector.GetType().id() == LogicalTypeId::BLOB) {

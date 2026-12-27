@@ -172,10 +172,14 @@ Available index options:
 ### Quantized Embedding Columns
 
 A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
-brute-force scans and index builds read ~4x less. It is PDX's LVQ8 encoding, stored as a
-`STRUCT(base FLOAT, step FLOAT, squared_norm FLOAT, code_sum INTEGER, codes UTINYINT[N])`: dimension `i` is
-`base + step * codes[i]`, `squared_norm` is the squared norm of those values and `code_sum` the sum of the codes. These
-fields add 16 bytes per row (2% at 768 dimensions).
+brute-force scans and index builds read ~4x less. It is a BLOB holding PDX's LVQ8 record of the embedding (16 + N
+bytes): `base`, `step` and `squared_norm` as float32 and `code_sum` as int32 (little-endian), then the N codes.
+Dimension `i` is `base + step * codes[i]`, `squared_norm` is the squared norm of those values and `code_sum` the sum of
+the codes. The header adds 16 bytes per row (2% at 768 dimensions). DuckIR stores `QVEC8(N)` columns uncompressed
+(DuckDB's string compressions find nothing to share between rows of codes, and fetching a compressed row decompresses
+it): `CREATE TABLE`, `CREATE TABLE ... AS` and `ALTER TABLE ... ADD COLUMN` give them `USING COMPRESSION uncompressed`,
+unless the statement names a compression. A column that `ALTER COLUMN ... TYPE QVEC8(N)` converts keeps its
+compression.
 
 ```sql
 CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
@@ -185,7 +189,8 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 ```
 
 - Casts: `FLOAT[N]` (or another array or list of length N) to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each
-  row gets its own `base` (its minimum) and `step` (its range / 255), and a vector always gets the same codes.
+  row gets its own `base` (its minimum) and `step` (its range / 255), and a vector always gets the same codes. A
+  `QVEC8(N)` casts to a BLOB as is, and a BLOB of 16 + N bytes to a `QVEC8(N)`.
 - Rotation: when N is a multiple of 32 from 64 to 65,536, the cast first applies a fixed random rotation (a fast
   Walsh-Hadamard block rotation, SuperKMeans' `FhtBlockRotator`, about 1.3 µs per row at 768 dimensions), and the codes
   hold the rotated vector; the cast back un-rotates. Real embeddings often have a few outlier dimensions that make a
@@ -199,8 +204,8 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
   dequantizing, so they match the distance on the dequantized embeddings up to float rounding (a `FLOAT[N]` query is
   rotated once per query; distances do not change under a rotation). With a `QVEC8(N)` query,
   such as `q::QVEC8(N)`, the dot product is an integer dot product of the two rows' codes, about four times faster
-  than with a `FLOAT[N]` query, at the cost of quantizing the query. `embedding.base`, `.step`, `.squared_norm`,
-  `.code_sum` and `.codes` read its fields.
+  than with a `FLOAT[N]` query, at the cost of quantizing the query. `struct_extract(embedding, 'base')` (or `'step'`,
+  `'squared_norm'`, `'code_sum'`, `'codes'`) reads a field.
 - An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
 
 ### Vector Search

@@ -430,8 +430,7 @@ static idx_t SelectIndexableRows(VSSIndexSinkState &state, const ValidityMask &v
 	return indexable_count;
 }
 
-// Dequantizes the `count` rows `sel` selects of a QVEC8 column, at their positions in the chunk. A row that does not
-// dequantize (NULL codes) becomes NULL, so that it is not indexed.
+// Dequantizes the `count` rows `sel` selects of a QVEC8 column, at their positions in the chunk.
 static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_column, const idx_t num_dimensions,
                                    const SelectionVector &sel, const idx_t count) {
 	if (!state.dequantized_embeddings) {
