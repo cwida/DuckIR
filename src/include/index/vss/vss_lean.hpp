@@ -16,34 +16,27 @@ class Allocator;
 class DataTable;
 class QVec8Rotation;
 
-// Lean mode (the `lean` index option): an SAQ index on a QVEC8 column keeps only its first chunks, a quarter of the
-// dimensions (PDX's SetSavedSAQChunks). PDX ranks the rows that survive them on their QVEC8 values, which this source
-// reads from the table (PDX's IClusterSource::FetchRows).
-class VSSLeanSource {
+// Lean mode (the `lean` index option): an SAQ index on a QVEC8 column at LEAN_SAQ_BITS_PER_DIMENSION, which codes only
+// a prefix of the dimensions. PDX ranks the rows that survive the prefix on their QVEC8 values, which this source reads
+// from the table.
+class VSSLeanSource : public PDX::IRowSource {
 public:
+	// 4 bits on the leading principal dimensions and none on the rest (PDX's prefix plan)
+	static constexpr uint32_t LEAN_SAQ_BITS_PER_DIMENSION = 2;
+
 	VSSLeanSource(Allocator &allocator, StorageIndex column, idx_t num_dimensions);
-	~VSSLeanSource();
+	~VSSLeanSource() override;
 
 	// The table to read, set before a build or a search. The index's table does not change.
 	void SetTable(DataTable &table);
 
-	// The SAQ chunks a lean index of num_dimensions keeps: a quarter of the dimensions, in whole chunks
-	static uint32_t GetNumStoredChunks(idx_t num_dimensions);
-
-	// The rows row_ids as LVQ8, as IClusterSource::FetchRows returns them
-	void FetchRows(const uint32_t *row_ids, idx_t count, PDX::LVQ8Rows &out);
+	void FetchRows(const uint32_t *row_ids, size_t count, PDX::LVQ8Rows &out) override;
 	// The rows row_ids as floats, un-rotated: to rebuild a lean row group's index, which cannot be loaded fully
 	void ReadEmbeddings(const row_t *row_ids, idx_t count, float *out);
 
 	// The query in QVEC8's rotation, as PDX ranks fetched rows (SAQQuery::SetFetchedRowsQuery). normalized_query:
 	// normalized if the index normalizes.
 	unique_ptr<float[]> RotateQuery(const float *normalized_query) const;
-
-	// Whether every paged index, lean or not, drops a cluster on release (duckir_vss_lean_drop_clusters), to measure
-	// misses. Set by each search.
-	static std::atomic<bool> drop_clusters;
-
-	static constexpr const char *DROP_CLUSTERS_SETTING = "duckir_vss_lean_drop_clusters";
 
 private:
 	// Rows per factor block

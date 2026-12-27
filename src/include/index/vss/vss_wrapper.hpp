@@ -60,7 +60,7 @@ protected:
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
-	// Lean mode: ranks the rows that survive a paged row group's stored chunks on the table's QVEC8 values
+	// Lean mode: the table's QVEC8 values, on which searches rank the rows that survive the coded prefix
 	unique_ptr<VSSLeanSource> lean_source;
 
 public:
@@ -149,11 +149,6 @@ public:
 		return config;
 	}
 
-	// Lean mode: for each indexed row, the key that orders the table by cluster as the index stores its clusters (row
-	// group, then the cluster's offset in the row group's cluster data)
-	virtual void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const {
-	}
-
 	// An approximate lower bound of the index's size in memory.
 	virtual uint64_t GetInMemorySizeInBytes() const = 0;
 	// The part of it outside the memory allocator, which the index reserves.
@@ -214,34 +209,7 @@ private:
 	// The persisted chains of removed row groups, freed at the next checkpoint.
 	std::vector<VSSBlockChain> orphaned_chains;
 
-	// Writes the row group's index to `out`. A lean index writes a closed row group's clusters with only their first
-	// chunks; searches fetch the rest of the rows that survive them from the table.
-	void WriteIndex(PDXRowGroup &row_group, std::ostream &out) {
-		if (lean_source && !dynamic_cast<PDX::FlatIndex *>(row_group.index.get())) {
-			row_group.index->SetSavedSAQChunks(
-			    row_group.is_closed ? VSSLeanSource::GetNumStoredChunks(GetNumDimensions()) : 0);
-		}
-		row_group.index->SaveToStream(out);
-	}
-
 public:
-	void GetClusterOrder(std::vector<std::pair<row_t, uint64_t>> &result) const override {
-		for (idx_t g = 0; g < row_groups.size(); g++) {
-			const auto &index = row_groups[g]->index;
-			if (!index) {
-				continue;
-			}
-			for (row_t row_id = row_groups[g]->row_start; row_id < row_groups[g]->row_end; row_id++) {
-				if (!index->Contains(static_cast<size_t>(row_id))) {
-					continue;
-				}
-				const auto cluster = index->GetRowIdMapping(static_cast<size_t>(row_id)).first;
-				result.emplace_back(row_id,
-				                    (static_cast<uint64_t>(g) << 40) | index->GetClusterDataRange(cluster).first);
-			}
-		}
-	}
-
 	// Below this many embeddings a row group is not worth clustering and gets an exact Flat index.
 	static constexpr size_t MIN_EMBEDDINGS_FOR_CLUSTERING = 2048;
 
@@ -298,9 +266,9 @@ public:
 		}
 		const uint32_t d = GetNumDimensions();
 		skmeans::SerialExecutor serial_executor;
-		auto fit =
-		    PDX::SAQQuantizer::Fit(rows, num_rows, d, SAQ_BITS_PER_DIMENSION, static_cast<uint32_t>(options.seed),
-		                           executor ? *executor : serial_executor, memory_allocator);
+		auto fit = PDX::SAQQuantizer::Fit(
+		    rows, num_rows, d, options.lean ? VSSLeanSource::LEAN_SAQ_BITS_PER_DIMENSION : SAQ_BITS_PER_DIMENSION,
+		    static_cast<uint32_t>(options.seed), executor ? *executor : serial_executor, memory_allocator);
 		auto fitted_pruner = make_uniq<PDX::ADSamplingPruner>(d, fit.rotation.get(), d, &memory_allocator);
 		std::vector<std::unique_ptr<PDX::IPDXIndex>> rotated_flat_indexes(row_groups.size());
 		for (idx_t i = 0; i < row_groups.size(); i++) {
@@ -680,10 +648,9 @@ public:
 			// keeps its home and its tombstones (paging it again would drop them) and stays dirty.
 			bool persist_with_unwritten_deletes = false;
 			// Before its chain is freed: the full index is read from it.
-			// A lean row group's home holds only the first chunks: it only takes deletes, which it keeps as
-			// tombstones until the next load reconciles them with the table, as when its materialization runs out of
-			// memory
-			if (row_group->cluster_cache && row_group->index->GetStoredSAQChunks() != 0 && !copy_temporary_chain) {
+			// A lean row group's home holds only the coded prefix: it only takes deletes, which it keeps as tombstones
+			// until the next load reconciles them with the table, as when its materialization runs out of memory
+			if (row_group->cluster_cache && lean_source && !copy_temporary_chain) {
 				if (row_group->temporary_chain.blocks.empty()) {
 					continue;
 				}
@@ -722,7 +689,7 @@ public:
 				if (copy_temporary_chain) {
 					row_group->temporary_chain.CopyTo(buffer_manager, out);
 				} else {
-					WriteIndex(*row_group, out);
+					row_group->index->SaveToStream(out);
 				}
 			} catch (std::exception &ex) {
 				if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
@@ -905,6 +872,12 @@ private:
 		return config;
 	}
 
+	// What a row group's index needs after it is built or loaded
+	void PrepareForSearches(PDX::IPDXIndex &index) const {
+		index.SetClusterSketchCheck(GetClusterSketchCheckMode());
+		index.SetRowSource(lean_source.get());
+	}
+
 	unique_ptr<PDX::PDXIndex<Q>> MakeIVFIndex(PDX::PDXIndexConfig config) const {
 		config.build_cluster_sketches = options.enable_cluster_sketches;
 		if constexpr (Q == PDX::SAQ) {
@@ -935,7 +908,7 @@ private:
 		}
 		auto ivf_index = MakeIVFIndex(config);
 		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings);
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+		PrepareForSearches(*ivf_index);
 		return std::move(ivf_index);
 	}
 
@@ -945,7 +918,7 @@ private:
 		auto ivf_index =
 		    MakeIVFIndex(MakeRowGroupIndexConfig(row_group.row_start, row_ids.size(), row_group.is_closed, executor));
 		ivf_index->BuildIndex(row_ids.data(), embeddings.get(), row_ids.size());
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+		PrepareForSearches(*ivf_index);
 		// The executor ends with the build: later appends and deletes run serially.
 		ivf_index->SetExecutor(nullptr);
 		row_group.index = std::move(ivf_index);
@@ -959,7 +932,7 @@ private:
 		}
 		VSSTemporaryChainWriter writer(buffer_manager);
 		VSSChainOutputStream out(writer);
-		WriteIndex(row_group, out);
+		row_group.index->SaveToStream(out);
 		row_group.temporary_chain = writer.Finish();
 		row_group.num_unwritten_deletes = 0;
 		PageRowGroup(row_group, reader, buffer_manager);
@@ -993,10 +966,7 @@ private:
 				row_group.persisted_resident_bytes = row_group.persisted_chain.num_bytes;
 			}
 		}
-		index->SetClusterSketchCheck(GetClusterSketchCheckMode());
-		if (cluster_cache && lean_source) {
-			cluster_cache->SetLeanSource(*lean_source);
-		}
+		PrepareForSearches(*index);
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
 		row_group.cluster_cache = std::move(cluster_cache);
@@ -1024,8 +994,8 @@ private:
 		auto resident_cache = std::move(row_group.cluster_cache);
 		auto resident_index = std::move(row_group.index);
 		try {
-			if (resident_index && resident_index->GetStoredSAQChunks() != 0) {
-				// A lean row group's home holds only the first chunks: its index is built again from the table's rows
+			if (resident_index && lean_source) {
+				// A lean row group's home holds only the coded prefix: its index is built again from the table's rows
 				row_group.index = RebuildFromTable(row_group, *resident_index);
 			} else if (!row_group.temporary_chain.blocks.empty()) {
 				VSSTemporaryChainReader temporary_reader(buffer_manager, row_group.temporary_chain);
@@ -1052,7 +1022,7 @@ private:
 			if (row_group.is_closed) {
 				row_group.index->ShrinkToFit();
 			}
-			row_group.index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+			PrepareForSearches(*row_group.index);
 		} catch (...) {
 			// A failed load leaves the row group as it was: paged from its home.
 			reader.Close();

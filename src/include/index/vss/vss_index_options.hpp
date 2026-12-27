@@ -16,8 +16,8 @@ struct VSSIndexOptions {
 	static constexpr const char *N_PROBE = "n_probe";
 	static constexpr const char *SEED = "seed";
 	static constexpr const char *ENABLE_CLUSTER_SKETCHES = "enable_cluster_sketches";
-	// Prototype: an SAQ index on a QVEC8 column that keeps a quarter of the dimensions, and ranks what survives them on
-	// the table's values (VSSLeanSource)
+	// An SAQ index on a QVEC8 column that codes a prefix of the dimensions, and ranks what survives it on the table's
+	// values (VSSLeanSource)
 	static constexpr const char *LEAN = "lean";
 
 	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;

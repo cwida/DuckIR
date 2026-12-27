@@ -169,20 +169,20 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		seed = std::uniform_int_distribution<int32_t>(MIN_SEED, MAX_SEED)(random_device);
 	}
 
-	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES;
-	const auto enable_cluster_sketches_opt = options.find(ENABLE_CLUSTER_SKETCHES);
-	if (enable_cluster_sketches_opt != options.end()) {
-		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
-	}
-
 	bool lean = false;
 	const auto lean_opt = options.find(LEAN);
 	if (lean_opt != options.end()) {
 		lean = lean_opt->second.GetValue<bool>();
 	}
-	// A lean index keeps a prefix of SAQ's chunks
+	// A lean index is an SAQ index whose coded prefix replaces the cluster sketches
 	if (lean && quantization_opt == options.end()) {
 		quantization = PDX::Quantization::SAQ;
+	}
+
+	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES && !lean;
+	const auto enable_cluster_sketches_opt = options.find(ENABLE_CLUSTER_SKETCHES);
+	if (enable_cluster_sketches_opt != options.end()) {
+		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
 	}
 
 	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean);

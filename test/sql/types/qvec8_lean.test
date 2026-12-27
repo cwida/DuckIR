@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_lean.test
-# description: Lean mode: an index with lean = true keeps a quarter of the dimensions of closed row groups, ranks the rows that survive them on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
+# description: Lean mode: an index with lean = true is a 2-bit SAQ index without cluster sketches that codes a prefix of the dimensions, ranks the rows that survive it on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
 # group: [types]
 
 require duckir
@@ -45,10 +45,13 @@ CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
 statement ok
 CREATE INDEX full_index ON l.t USING DUCKIR_VSS (qv) WITH (quantization = 'u4', seed = 1);
 
-# The lean index reads fewer bytes per probed cluster than the full one, with the same clusters
-statement ok
-SET duckir_vss_lean_drop_clusters = true;
+query I
+SELECT enable_cluster_sketches FROM duckir_vss_index_info() WHERE index_name = 'ls';
+----
+false
 
+# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 256 dimensions the factors
+# and row ids weigh more than at 768), with the same clusters
 statement ok
 SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
 
@@ -56,13 +59,10 @@ statement ok
 SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
 
 query I
-SELECT (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'ls') * 2 <
-       (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'full_index');
+SELECT (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'ls') * 5 <
+       (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'full_index') * 3;
 ----
 true
-
-statement ok
-SET duckir_vss_lean_drop_clusters = false;
 
 statement ok
 SET duckir_vss_enable_cluster_paging_counters = false;
@@ -80,28 +80,6 @@ true
 query II nosort lean
 SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
-
-# The index's cluster order holds every indexed row once, and a table can be sorted by it
-query II
-SELECT count(*), count(DISTINCT row_id) FROM duckir_lean_cluster_order('ls');
-----
-12288	12288
-
-statement ok
-CREATE TABLE l.sorted AS SELECT t.* FROM l.ts t JOIN duckir_lean_cluster_order('ls') o ON t.rowid = o.row_id ORDER BY o.sort_key;
-
-query I
-SELECT count(*) FROM l.sorted;
-----
-12288
-
-statement ok
-DROP TABLE l.sorted;
-
-statement error
-SELECT * FROM duckir_lean_cluster_order('no_such_index');
-----
-DuckIR VSS index 'no_such_index' not found
 
 # A build that DuckDB splits over several tasks appends to a lean row group after it was paged, which rebuilds the
 # row group from the table: the same rows
@@ -123,17 +101,6 @@ SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.tp ORDER 
 
 statement ok
 DROP TABLE l.tp;
-
-# Every probe reads its cluster again: the same rows
-statement ok
-SET duckir_vss_lean_drop_clusters = true;
-
-query II nosort lean
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
-----
-
-statement ok
-SET duckir_vss_lean_drop_clusters = false;
 
 statement ok
 CHECKPOINT l;
@@ -218,9 +185,6 @@ SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(256
 statement ok
 CHECKPOINT l;
 
-statement ok
-SET duckir_vss_lean_drop_clusters = true;
-
 # Deletes of most rows of two lean row groups, a checkpoint, and a restart: the same rows, none of them deleted
 statement ok
 DELETE FROM l.ts WHERE rowid < 8192 AND id % 10 != 0;
@@ -251,17 +215,11 @@ SET duckir_vss_n_probe = 0;
 statement ok
 SET duckir_vss_cluster_sketch_check_mode = 'never';
 
-statement ok
-SET duckir_vss_lean_drop_clusters = true;
-
 query II nosort mass_delete
 SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
 
-statement ok
-SET duckir_vss_lean_drop_clusters = false;
-
-# Inserts land in a new row group, which keeps full storage
+# Inserts land in a new row group, which is built from the table's rows like the others
 statement ok
 INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(256) FROM l.q;
 

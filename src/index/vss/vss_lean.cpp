@@ -1,17 +1,13 @@
-#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 
-#include "index/vss/search/vss_search_guard.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_lean.hpp"
-#include "index/vss/vss_module.hpp"
 #include "index/vss/vss_qvec8.hpp"
 
 #include <cstring>
@@ -26,15 +22,8 @@ VSSLeanSource::VSSLeanSource(Allocator &allocator_p, StorageIndex column_p, cons
 
 VSSLeanSource::~VSSLeanSource() = default;
 
-std::atomic<bool> VSSLeanSource::drop_clusters {false};
-
 void VSSLeanSource::SetTable(DataTable &table_p) {
 	table = &table_p;
-}
-
-uint32_t VSSLeanSource::GetNumStoredChunks(const idx_t num_dimensions) {
-	const idx_t kept_dimensions = (num_dimensions + 3) / 4;
-	return static_cast<uint32_t>((kept_dimensions + PDX::SAQ_CHUNK_SIZE - 1) / PDX::SAQ_CHUNK_SIZE);
 }
 
 // The base, step and squared norm of FACTOR_BLOCK_SIZE rows from a multiple of it
@@ -138,7 +127,7 @@ static void FetchQVec8Codes(DataTable &table, Allocator &allocator, const Storag
 	                                     {std::move(codes), StorageIndex()}, row_id_vector, count, fetch_state);
 }
 
-void VSSLeanSource::FetchRows(const uint32_t *row_ids, const idx_t count, PDX::LVQ8Rows &out) {
+void VSSLeanSource::FetchRows(const uint32_t *row_ids, const size_t count, PDX::LVQ8Rows &out) {
 	auto &data_table = *table.load();
 	auto buffer = std::make_shared<LVQ8RowsBuffer>(count);
 	shared_ptr<const FactorBlock> block;
@@ -215,74 +204,6 @@ unique_ptr<float[]> VSSLeanSource::RotateQuery(const float *normalized_query) co
 		memcpy(query.get(), normalized_query, num_dimensions * sizeof(float));
 	}
 	return query;
-}
-
-//------------------------------------------------------------------------------
-// duckir_lean_cluster_order(index_name): each indexed row's id and the key that orders the table by cluster as the
-// index stores its clusters. Prototype only: `CREATE TABLE sorted AS SELECT t.* FROM t JOIN
-// duckir_lean_cluster_order('idx') o ON t.rowid = o.row_id ORDER BY o.sort_key, o.row_id`.
-//------------------------------------------------------------------------------
-
-struct LeanClusterOrderBindData : public TableFunctionData {
-	string index_name;
-};
-
-struct LeanClusterOrderState : public GlobalTableFunctionState {
-	std::vector<std::pair<row_t, uint64_t>> rows;
-	bool loaded = false;
-	idx_t offset = 0;
-};
-
-static unique_ptr<FunctionData> LeanClusterOrderBind(ClientContext &, TableFunctionBindInput &input,
-                                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result = make_uniq<LeanClusterOrderBindData>();
-	result->index_name = input.inputs[0].GetValue<string>();
-	names.emplace_back("row_id");
-	return_types.push_back(LogicalType::BIGINT);
-	names.emplace_back("sort_key");
-	return_types.push_back(LogicalType::UBIGINT);
-	return std::move(result);
-}
-
-static unique_ptr<GlobalTableFunctionState> LeanClusterOrderInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<LeanClusterOrderState>();
-}
-
-static void LeanClusterOrderExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<LeanClusterOrderState>();
-	if (!state.loaded) {
-		auto &bind = data_p.bind_data->Cast<LeanClusterOrderBindData>();
-		optional_ptr<DataTable> table;
-		auto guard = FindVSSIndex(context, bind.index_name, table);
-		auto lock = guard->index.SyncAndLockForSearch(context, *table);
-		guard->index.GetClusterOrder(state.rows);
-		state.loaded = true;
-	}
-	idx_t count = 0;
-	auto row_ids = FlatVector::GetDataMutable<int64_t>(output.data[0]);
-	auto keys = FlatVector::GetDataMutable<uint64_t>(output.data[1]);
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		row_ids[count] = state.rows[state.offset].first;
-		keys[count] = state.rows[state.offset].second;
-		state.offset++;
-		count++;
-	}
-	output.SetChildCardinality(count);
-}
-
-void VSSModule::RegisterLeanPrototype(ExtensionLoader &loader) {
-	TableFunction cluster_order("duckir_lean_cluster_order",
-	                            FunctionSignature().AddPositionalOnly("index_name", LogicalType::VARCHAR),
-	                            LeanClusterOrderExecute, LeanClusterOrderBind, LeanClusterOrderInit);
-	loader.RegisterFunction(CreateTableFunctionInfo(std::move(cluster_order)));
-	ExtensionOption option(
-	    "[HIDDEN] Whether searches drop each paged cluster when they release it, so that every probe reads it "
-	    "again (default: false).",
-	    LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(false), SetScope::GLOBAL, /*is_debug_p=*/true,
-	    /*is_deprecated_p=*/false);
-	option.supports_global = true;
-	option.supports_session = false;
-	loader.GetDatabaseInstance().config.AddExtensionOption(VSSLeanSource::DROP_CLUSTERS_SETTING, std::move(option));
 }
 
 } // namespace duckdb
