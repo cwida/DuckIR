@@ -8,10 +8,10 @@ require duckir
 
 # Read when the index loads. cluster_acquires counts every probed cluster, as no sketch skips one.
 statement ok
-SET duckir_vss_paging_counters = true;
+SET duckir_vss_enable_cluster_paging_counters = true;
 
 statement ok
-SET duckir_vss_cluster_sketch_check = 'never';
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
 SET checkpoint_threshold = '10GB';
