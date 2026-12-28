@@ -769,7 +769,7 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 			continue;
 		}
 		// After a failed re-encoding, the row group can have reopened or lost all its rows
-		if (!IsClosedRowGroup(table, bounds) || IsEmptyRowGroup(row_group_idx)) {
+		if (!row_group.is_closed || !IsClosedRowGroup(table, bounds) || IsEmptyRowGroup(row_group_idx)) {
 			continue;
 		}
 		try {

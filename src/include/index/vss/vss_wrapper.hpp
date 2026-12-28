@@ -615,13 +615,13 @@ public:
 	                                         optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
 	                                         PDX::ParallelExecutor *const executor) {
 		static_assert(Q == PDX::SAQ, "Only u4 indexes code rows around their leaf centroids");
-		auto &row_group = *row_groups[row_group_idx];
-		if (row_group.cluster_cache) {
-			MaterializeRowGroup(row_group, *reader, buffer_manager);
-		}
 		std::vector<size_t> ids(count);
 		for (idx_t i = 0; i < count; i++) {
 			ids[i] = static_cast<size_t>(row_ids[i]);
+		}
+		auto &row_group = *row_groups[row_group_idx];
+		if (row_group.cluster_cache) {
+			MaterializeRowGroup(row_group, *reader, buffer_manager);
 		}
 		row_group.is_dirty = true;
 		row_group.index->SetExecutor(executor);
