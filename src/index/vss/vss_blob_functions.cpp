@@ -364,87 +364,54 @@ static void QVec8DistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
 	    QVEC8_QUERY ? query_type : LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions);
 }
 
-// A query against QVEC8 rows, scored on the rows' codes with PDX's LVQ8 kernel: ‖q - x‖² = ‖q‖² + ‖x‖² - 2·q·x, with
-// ‖x‖² stored, so only q·x runs over the dimensions. A float query is rotated like the rows. A QVEC8 query
-// (q_i = b_q + s_q·d_i) is scored on its own codes: q·x = N·b·b_q + b·s_q·Σd + b_q·s·Σc + s·s_q·Σ d_i·c_i, exact on the
-// two dequantized vectors, where Σ d_i·c_i is PDX's int8 × u8 kernel on the query's codes shifted to d_i - 128, plus
-// 128·Σc.
+// A query against QVEC8 rows, scored on the rows' codes with PDX's LVQ8 kernel (LVQQuantizer<8>::ComputeL2SQ): the
+// query in floats, rotated like the rows (a QVEC8 query decoded), and ‖q - x‖² = ‖q‖² + ‖x‖² - 2·q·x with the rows'
+// stored squared norms, so only q·x runs over the dimensions. Exact on the dequantized rows, which are never decoded.
 template <class OP>
 class QVec8Query {
 public:
-	explicit QVec8Query(const idx_t n)
-	    : codec(n), lvq(n), values(make_unsafe_uniq_array<float>(n)),
-	      shifted_codes(make_unsafe_uniq_array<int8_t>(AlignValue<idx_t, CHUNK_SIZE>(n))),
-	      padded_codes(make_unsafe_uniq_array<uint8_t>(AlignValue<idx_t, CHUNK_SIZE>(n))) {
-		memset(shifted_codes.get(), 0, AlignValue<idx_t, CHUNK_SIZE>(n));
-		memset(padded_codes.get(), 0, AlignValue<idx_t, CHUNK_SIZE>(n));
+	explicit QVec8Query(const idx_t n) : codec(n), lvq(n), values(make_unsafe_uniq_array<float>(n)) {
 	}
 
 	void SetFloats(const float *query) {
 		codec.Rotate(query, values.get());
-		has_codes = false;
-		sum = squared_norm = 0;
-		for (idx_t i = 0; i < codec.num_dimensions; i++) {
-			sum += values[i];
-			squared_norm += values[i] * values[i];
-		}
+		SetSums();
 	}
 
 	void SetRecord(const uint8_t *record) {
-		header = PDX::LVQ8RecordHeader::Read(record);
-		const auto codes = PDX::LVQ8RecordHeader::GetCodes(record);
-		// The values of the codes, in the rows' rotation, for the cosine fallback
-		lvq.DequantizeEmbedding(codes, header.params, values.get());
-		squared_norm = header.params.dequantized_squared_norm;
-		has_codes = true;
-		shifted_code_sum = 0;
-		for (idx_t i = 0; i < codec.num_dimensions; i++) {
-			shifted_codes[i] = static_cast<int8_t>(static_cast<int32_t>(codes[i]) - CODE_SHIFT);
-			shifted_code_sum += shifted_codes[i];
-		}
+		lvq.DequantizeEmbedding(QVec8Type::GetCodes(record), QVec8Type::GetParams(record), values.get());
+		SetSums();
 	}
 
 	float Distance(const uint8_t *record) {
-		const auto row = PDX::LVQ8RecordHeader::Read(record);
-		const auto codes = PDX::LVQ8RecordHeader::GetCodes(record);
-		const double dot = has_codes ? CodesDot(row, codes)
-		                             : static_cast<double>(row.params.quantization_base) * sum +
-		                                   static_cast<double>(row.params.quantization_step) *
-		                                       COMPUTER::HorizontalDotWithU8(values.get(), codes, codec.num_dimensions);
-		const double row_squared_norm = row.params.dequantized_squared_norm;
+		const auto n = codec.num_dimensions;
+		const auto params = QVec8Type::GetParams(record);
+		const double squared_distance =
+		    lvq.ComputeL2SQ(values.get(), sum, query_squared_norm, QVec8Type::GetCodes(record), params);
 		if (!COSINE) {
-			return static_cast<float>(std::sqrt(std::max(0.0, squared_norm + row_squared_norm - 2 * dot)));
+			return static_cast<float>(std::sqrt(std::max(0.0, squared_distance)));
 		}
-		const auto norm_product = row_squared_norm * squared_norm;
+		const double row_squared_norm = params.dequantized_squared_norm;
+		const auto dot = (query_squared_norm + row_squared_norm - squared_distance) / 2;
+		const auto norm_product = row_squared_norm * query_squared_norm;
 		if (!std::isfinite(dot) || !std::isfinite(norm_product) || norm_product < std::numeric_limits<float>::min()) {
 			// Overflow, underflow, zero vectors or NaN: the float function on the row's values
-			auto row_values = make_unsafe_uniq_array<float>(codec.num_dimensions);
-			lvq.DequantizeEmbedding(codes, row.params, row_values.get());
-			return OP::template Operation<float>(row_values.get(), values.get(), codec.num_dimensions);
+			auto row_values = make_unsafe_uniq_array<float>(n);
+			lvq.DequantizeEmbedding(QVec8Type::GetCodes(record), params, row_values.get());
+			return OP::template Operation<float>(row_values.get(), values.get(), n);
 		}
 		return static_cast<float>(1.0 - std::max(-1.0, std::min(dot / std::sqrt(norm_product), 1.0)));
 	}
 
 private:
-	using COMPUTER = PDX::DistanceComputer<PDX::DistanceMetric::L2SQ, PDX::F32>;
 	static constexpr bool COSINE = std::is_same<OP, BlobCosineDistanceOp>::value;
-	static constexpr idx_t CHUNK_SIZE = PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES;
-	static constexpr int32_t CODE_SHIFT = 128;
 
-	double CodesDot(const PDX::LVQ8RecordHeader &row, const uint8_t *codes) {
-		const auto n = codec.num_dimensions;
-		const auto padded_size = AlignValue<idx_t, CHUNK_SIZE>(n);
-		// The int8 kernel reads whole chunks of codes
-		if (padded_size != n) {
-			memcpy(padded_codes.get(), codes, n);
-			codes = padded_codes.get();
+	void SetSums() {
+		sum = query_squared_norm = 0;
+		for (idx_t i = 0; i < codec.num_dimensions; i++) {
+			sum += values[i];
+			query_squared_norm += values[i] * values[i];
 		}
-		const auto code_dot = static_cast<double>(COMPUTER::HorizontalDotInt8WithU8(shifted_codes.get(), codes,
-		                                                                            padded_size, shifted_code_sum)) +
-		                      CODE_SHIFT * static_cast<double>(row.codes_sum);
-		const double b = row.params.quantization_base, s = row.params.quantization_step;
-		const double bq = header.params.quantization_base, sq = header.params.quantization_step;
-		return static_cast<double>(n) * b * bq + b * sq * header.codes_sum + bq * s * row.codes_sum + s * sq * code_dot;
 	}
 
 	QVec8Codec codec;
@@ -452,13 +419,7 @@ private:
 	//! The query's values in the rows' rotation
 	unsafe_unique_array<float> values;
 	float sum = 0;
-	float squared_norm = 0;
-	bool has_codes = false;
-	PDX::LVQ8RecordHeader header {};
-	//! A QVEC8 query's codes shifted to d_i - 128, zero-padded to whole chunks
-	unsafe_unique_array<int8_t> shifted_codes;
-	int32_t shifted_code_sum = 0;
-	unsafe_unique_array<uint8_t> padded_codes;
+	float query_squared_norm = 0;
 };
 
 // Execute: (QVEC8(N), FLOAT[N] | QVEC8(N)) and its mirror -> FLOAT, a vector at a time. The query is prepared once per

@@ -172,8 +172,8 @@ Available index options:
 ### Quantized Embedding Columns
 
 A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
-brute-force scans and index builds read ~4x less. It is a BLOB holding PDX's LVQ8 record of the embedding (16 + N
-bytes): base, step and squared norm as float32 and the code sum as int32 (little-endian), then the N codes.
+brute-force scans and index builds read ~4x less. It is a BLOB holding the embedding in PDX's LVQ8 (12 + N bytes): base,
+step and squared norm as little-endian float32, then the N codes.
 Dimension `i` is `base + step * codes[i]`. DuckIR stores `QVEC8(N)` columns uncompressed
 (DuckDB's string compressions find nothing to share between rows of codes, and fetching a compressed row decompresses
 it): `CREATE TABLE`, `CREATE TABLE ... AS` and `ALTER TABLE ... ADD COLUMN` give them `USING COMPRESSION uncompressed`,
@@ -189,7 +189,7 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 
 - Casts: `FLOAT[N]` to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each row gets its own base (its minimum) and
   step (its range / 255), so a vector always gets the same codes. A `QVEC8(N)` casts to a BLOB as is, and a BLOB of
-  16 + N bytes to a `QVEC8(N)`.
+  12 + N bytes to a `QVEC8(N)`.
 - Rotation: when N is a multiple of 32 from 64 to 65,536, the cast first applies a fixed random rotation (a fast
   Walsh-Hadamard block rotation, SuperKMeans' `FhtBlockRotator`, about 1.3 µs per row at 768 dimensions), and the codes
   hold the rotated vector; the cast back un-rotates. Real embeddings often have a few outlier dimensions that make a
@@ -199,8 +199,7 @@ SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
   changes, since stored codes depend on it.
 - `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]` or `QVEC8(N)` query.
   They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels on the codes and the stored squared norm, so they match
-  the distance on the dequantized embeddings up to float rounding. With a `QVEC8(N)` query, such as `q::QVEC8(N)`, the
-  dot product is an integer dot product of the two rows' codes, about four times faster than with a `FLOAT[N]` query.
+  the distance on the dequantized embeddings up to float rounding. A `QVEC8(N)` query is decoded once.
 - An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
 
 ### Vector Search

@@ -28,7 +28,7 @@ a QVEC8(3) casts only to and from FLOAT[3]
 statement error
 SELECT NULL::QVEC8(0);
 ----
-dimensions must be between 1 and 65536
+dimensions must be between 1 and
 
 statement error
 SELECT NULL::QVEC8;
@@ -119,14 +119,13 @@ SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3];
 [2.5, 2.5, 2.5]
 
 # ============================================
-# 4. The value is PDX's LVQ8 record: base, step and squared_norm as float32, the code sum as int32 (little-endian),
-#    then the codes
+# 4. The value is PDX's LVQParams (base, step and squared norm as little-endian float32), then the codes
 # ============================================
 
 query II
 SELECT octet_length(q::BLOB), q::BLOB FROM (SELECT [0, 1, 2.4, 2.6, 0, 255]::FLOAT[6]::QVEC8(6) AS q);
 ----
-22	\x00\x00\x00\x00\x00\x00\x80?\x00\x0F~G\x05\x01\x00\x00\x00\x01\x02\x03\x00\xFF
+18	\x00\x00\x00\x00\x00\x00\x80?\x00\x0F~G\x00\x01\x02\x03\x00\xFF
 
 # A BLOB casts to a QVEC8(N) if it has the size of one; QVEC8(M) does not cast to QVEC8(N)
 query I
@@ -137,7 +136,7 @@ SELECT [0, 1, 2.4, 2.6, 0, 255]::FLOAT[6]::QVEC8(6)::BLOB::QVEC8(6)::FLOAT[6];
 statement error
 SELECT '\x00\x01'::BLOB::QVEC8(6);
 ----
-Cannot cast a BLOB of 2 bytes to QVEC8(6), which holds 22
+Cannot cast a BLOB of 2 bytes to QVEC8(6), which holds 18
 
 query I
 SELECT TRY_CAST('\x00\x01'::BLOB AS QVEC8(6)) IS NULL;

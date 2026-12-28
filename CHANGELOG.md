@@ -34,7 +34,7 @@ Types of changes:
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
-- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension as a BLOB of PDX's LVQ8 record, in columns DuckIR stores uncompressed, with casts from and to `FLOAT[N]`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
+- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension as a BLOB of its PDX LVQ8 parameters and codes, in columns DuckIR stores uncompressed, with casts from and to `FLOAT[N]`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
