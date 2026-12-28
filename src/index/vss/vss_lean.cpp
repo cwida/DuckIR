@@ -36,7 +36,8 @@ void VSSLeanSource::ForEachRecord(const ROW_ID *row_ids, const idx_t count, ROW_
 		table.load()->GetRowGroupCollection()->Fetch(
 		    TransactionData(MAX_TRANSACTION_ID, VisibilityBound::AllCommitted()), chunk, {column, StorageIndex()},
 		    row_id_vector, batch, fetch_state);
-		const QVec8VectorReader reader(chunk.data[0]);
+		const auto records = FlatVector::GetData<string_t>(chunk.data[0]);
+		const auto &validity = FlatVector::Validity(chunk.data[0]);
 		const auto fetched_row_ids = FlatVector::GetData<row_t>(chunk.data[1]);
 		// The fetch keeps the order of row_ids, leaving out rows the table does not hold
 		idx_t i = start;
@@ -44,8 +45,8 @@ void VSSLeanSource::ForEachRecord(const ROW_ID *row_ids, const idx_t count, ROW_
 			while (static_cast<row_t>(row_ids[i]) != fetched_row_ids[fetched]) {
 				i++;
 			}
-			if (const auto record = reader.GetRecord(fetched)) {
-				row(i, record);
+			if (validity.RowIsValid(fetched)) {
+				row(i, QVec8Type::GetRecord(records[fetched], codec.num_dimensions));
 			}
 		}
 	}
