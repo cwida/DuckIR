@@ -159,7 +159,7 @@ void VSSIndex::UpdateReservedMemory(const int64_t delta) {
 
 bool VSSIndex::IsInSyncWithTable(DataTable &table) const {
 	return !bind_error.HasError() && !needs_reconciliation && !has_unindexed_rows && !has_staged_deletes &&
-	       FindStaleRowGroups(table).empty();
+	       !HasDeletesToApply() && FindStaleRowGroups(table).empty();
 }
 
 unique_ptr<StorageLockKey> VSSIndex::SyncAndLockForSearch(ClientContext &context, DataTable &table) {
@@ -234,8 +234,10 @@ std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &t
                                                               const idx_t row_group_idx) const {
 	const auto &mirror =
 	    DispatchWrapper([&](auto &wrapper) -> const PDXRowGroup & { return wrapper.GetRowGroup(row_group_idx); });
-	// Sync applied committed deletes. Only newer inserts in this mirror or the reader's own deletes need filtering.
-	if (transaction.IsReadOnly() && transaction.GetSnapshotView().Sees(mirror.max_insert_commit)) {
+	// Only newer inserts in this mirror, deleted rows it retains for older transactions, or the reader's own deletes
+	// need filtering.
+	if (transaction.IsReadOnly() && !mirror.has_retained_deletes &&
+	    transaction.GetSnapshotView().Sees(mirror.max_insert_commit)) {
 		return std::nullopt;
 	}
 	const auto start = static_cast<idx_t>(mirror.row_start);
@@ -296,10 +298,11 @@ void VSSIndex::DeleteStaleRowIds(const std::vector<VSSRowRange> &ranges) {
 
 // todo@gropaul: Move to RGPartitionedIndex
 // The mirror holds committed rows. Searches apply the reader's snapshot before ranking.
-TransactionData VSSIndex::GetCommittedSnapshot(const bool all_committed) const {
-	return TransactionData(MAX_TRANSACTION_ID,
-	                       all_committed ? VisibilityBound::AllCommitted()
-	                                     : VisibilityBound::Through(DuckTransactionManager::Get(db).GetLastCommit()));
+ScanOptions VSSIndex::GetCommittedScanOptions(const DeletedScanType delete_type) const {
+	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
+	ScanOptions scan_options(TransactionData(MAX_TRANSACTION_ID, VisibilityBound::Through(last_commit)));
+	scan_options.delete_type = delete_type;
+	return scan_options;
 }
 
 // todo@gropaul: Move to RGPartitionedIndex
@@ -313,9 +316,9 @@ vector<LogicalType> VSSIndex::GetScanTypes() const {
 }
 
 TableRangeScanner::TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids_p,
-                                     const vector<LogicalType> &types, const TransactionData &transaction,
+                                     const vector<LogicalType> &types, const ScanOptions &scan_options,
                                      const std::vector<VSSRowRange> &row_id_ranges)
-    : rows_returned(row_id_ranges.size(), 0), table(table), scan_options(transaction),
+    : rows_returned(row_id_ranges.size(), 0), table(table), scan_options(scan_options),
       column_ids(std::move(column_ids_p)), row_id_ranges(row_id_ranges) {
 	chunk.Initialize(allocator, types);
 }
@@ -512,9 +515,8 @@ VSSIndexSinkState::VSSIndexSinkState(ClientContext &context, const IndexSinkInpu
 
 // todo@gropaul: Move to RGPartitionedIndex
 void VSSIndex::ScanAndSinkRows(DataTable &table, const std::vector<VSSRowRange> &ranges, IndexSinkState &sink_state,
-                               std::vector<idx_t> &rows_returned, const bool all_committed) {
-	TableRangeScanner scanner(table, Allocator::Get(db), GetScanColumnIds(), GetScanTypes(),
-	                          GetCommittedSnapshot(all_committed), ranges);
+                               std::vector<idx_t> &rows_returned, const ScanOptions &scan_options) {
+	TableRangeScanner scanner(table, Allocator::Get(db), GetScanColumnIds(), GetScanTypes(), scan_options, ranges);
 	while (scanner.Next()) {
 		// A sink can decide to stop, for example, if it only needs a sample of rows.
 		const auto sink_result = Sink(sink_state, scanner.chunk, scanner.sel, scanner.sel_count);
@@ -525,10 +527,11 @@ void VSSIndex::ScanAndSinkRows(DataTable &table, const std::vector<VSSRowRange> 
 	rows_returned = std::move(scanner.rows_returned);
 }
 
-idx_t VSSIndex::FetchCommittedRowIds(DataTable &table, const row_t start, const row_t end, row_t *const row_ids) {
-	const auto committed = GetCommittedSnapshot();
+idx_t VSSIndex::FetchRowIds(DataTable &table, const row_t start, const row_t end, const ScanOptions &scan_options,
+                            row_t *const row_ids) {
 	const std::vector<VSSRowRange> ranges {{start, end}};
-	TableRangeScanner scanner(table, Allocator::Get(db), {StorageIndex()}, {LogicalType::ROW_TYPE}, committed, ranges);
+	TableRangeScanner scanner(table, Allocator::Get(db), {StorageIndex()}, {LogicalType::ROW_TYPE}, scan_options,
+	                          ranges);
 	idx_t count = 0;
 	while (scanner.Next()) {
 		const auto scanned_row_ids = FlatVector::GetData<row_t>(scanner.chunk.data[0]);
@@ -546,7 +549,18 @@ idx_t VSSIndex::FetchCommittedRowIds(DataTable &table, const row_t start, const 
 
 // One DuckDB row group of row ids at a time
 void VSSIndex::ReconcileWithTable(DataTable &table) {
-	auto row_ids = make_uniq_array<row_t>(GetLargestRowGroupCount(table));
+	const idx_t largest_row_group_count = GetLargestRowGroupCount(table);
+	auto row_ids = make_uniq_array<row_t>(largest_row_group_count);
+	const auto live_rows = GetCommittedScanOptions(DeletedScanType::STANDARD);
+	// An older transaction can still see rows deleted before the last commit: the index gets those too, as deletes to
+	// apply later.
+	auto &transaction_manager = DuckTransactionManager::Get(db);
+	RetainedDeletes deletes;
+	deletes.previous_commit = deletes.max_commit = transaction_manager.GetLastCommit();
+	auto all_rows = live_rows;
+	all_rows.delete_type = DeletedScanType::INCLUDE_ALL_DELETED;
+	const bool retain_deletes = deletes.max_commit >= transaction_manager.LowestVisibilityBound();
+	auto all_row_ids = retain_deletes ? make_uniq_array<row_t>(largest_row_group_count) : nullptr;
 	const auto stage = [&](const row_t start, const row_t end) {
 		StageUnindexedRange(unindexed_row_ranges, {start, end});
 	};
@@ -555,8 +569,18 @@ void VSSIndex::ReconcileWithTable(DataTable &table) {
 			continue;
 		}
 		const row_t end = physical.row_start + static_cast<row_t>(physical.count);
-		const idx_t count = FetchCommittedRowIds(table, physical.row_start, end, row_ids.get());
-		ReconcileRowGroup(physical.row_start, end, row_ids.get(), count, stage);
+		const idx_t count = FetchRowIds(table, physical.row_start, end, live_rows, row_ids.get());
+		if (!retain_deletes) {
+			ReconcileRowGroup(physical.row_start, end, row_ids.get(), count, stage);
+			continue;
+		}
+		const idx_t all_count = FetchRowIds(table, physical.row_start, end, all_rows, all_row_ids.get());
+		std::set_difference(all_row_ids.get(), all_row_ids.get() + all_count, row_ids.get(), row_ids.get() + count,
+		                    std::back_inserter(deletes.row_ids));
+		ReconcileRowGroup(physical.row_start, end, all_row_ids.get(), all_count, stage);
+	}
+	if (!deletes.row_ids.empty()) {
+		retained_deletes.push_back(std::move(deletes));
 	}
 }
 
@@ -592,15 +616,18 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		try {
 			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
 			auto sink_state = InitializeIndexSinkState(context, sink_input);
-			// As of every commit: a DELETE in flight already removed some of these rows from the index. The rows of an
-			// INSERT in flight it brings are in the inbox, whose ids DeleteStaleRowIds evicts later in this sync.
-			ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned,
-			                /*all_committed=*/true);
+			// Every row an active transaction can see: the deletes of the others were applied. The rows of an INSERT in
+			// flight it brings are in the inbox, whose ids DeleteStaleRowIds evicts later in this sync.
+			ScanOptions scan_options(
+			    TransactionData(MAX_TRANSACTION_ID, DuckTransactionManager::Get(db).LowestVisibilityBound()));
+			scan_options.insert_type = InsertedScanType::ALL_ROWS;
+			scan_options.delete_type = DeletedScanType::OMIT_COMMITTED_DELETES;
+			ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned, scan_options);
 			BuildRowGroupIndex(*sink_state, table);
 		} catch (...) {
-			// A failed rebuild leaves no mirror, and its rows staged: the next sync builds them.
+			// A failed rebuild leaves no mirror: the next sync's reconcile stages its rows and builds them.
 			RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
-			StageUnindexedRange(unindexed_row_ranges, {bounds.row_start, bounds_end});
+			needs_reconciliation = true;
 			has_unindexed_rows = true;
 			throw;
 		}
@@ -617,25 +644,9 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		}
 	}
 
-	// The commits' inbox. The deletes go first: the rebuilds and the reconcile above read the table as of the last
-	// published commit, where a row deleted by a commit in flight is still there, and the new row of a reused row id is
-	// in the inbox's ranges.
-	{
-		std::vector<VSSRowRange> committed_ranges;
-		std::vector<row_t> committed_deletes;
-		{
-			const lock_guard<mutex> staging(commit_staging_lock);
-			std::swap(committed_ranges, staged_row_ranges);
-			std::swap(committed_deletes, staged_deletes);
-			has_staged_deletes = false;
-		}
-		ApplyStagedDeletes(committed_deletes.data(), committed_deletes.size());
-		for (const auto &range : committed_ranges) {
-			StageUnindexedRange(unindexed_row_ranges, range);
-		}
-		// New rows at reused ids replace the stale ones a mirror still holds
-		DeleteStaleRowIds(unindexed_row_ranges);
-	}
+	// After the reconcile, which stages rows whose deletes can be applied by now.
+	TakeStagedChanges();
+	ApplyRetainedDeletes();
 
 	// Unindexed rows, gathered per DuckDB row group: a row group without a mirror is clustered once from all of its
 	// rows. Each range is retired on its own because rows of one commit become visible together.
@@ -664,7 +675,9 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 			const IndexSinkInput sink_input(bounds, num_unindexed_rows, num_threads);
 			auto sink_state = InitializeIndexSinkState(context, sink_input);
 			// One scan for the row group's ranges, each of them retired on its own
-			ScanAndSinkRows(table, row_group_ranges, *sink_state, rows_returned);
+			// Deleted rows too: ApplyRetainedDeletes took the ones no transaction can see out of the ranges.
+			ScanAndSinkRows(table, row_group_ranges, *sink_state, rows_returned,
+			                GetCommittedScanOptions(DeletedScanType::INCLUDE_ALL_DELETED));
 			const idx_t count = sink_state->count;
 			for (idx_t i = 0; i < row_group_ranges.size(); i++) {
 				if (rows_returned[i] == 0) {
@@ -711,6 +724,10 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 			throw;
 		}
 	}
+	// A failed commit deletes the rows it staged: they never become visible.
+	for (const auto &deletes : retained_deletes) {
+		RemoveUnindexedRows(still_unindexed, deletes.row_ids.data(), deletes.row_ids.size());
+	}
 	unindexed_row_ranges = std::move(still_unindexed);
 	{
 		const lock_guard<mutex> staging(commit_staging_lock);
@@ -733,6 +750,7 @@ void VSSIndex::FinishSync(DataTable &table) {
 	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
+	MarkRetainedDeletes();
 	// Page closed mirrors without append headroom. The open one stays on the heap.
 	if (enable_cluster_paging) {
 		WriteTemporaryChains();
@@ -799,7 +817,8 @@ void VSSIndex::FitSAQModelForCreate(ClientContext &context, DataTable &table) {
 		// The identity rotation of an index not fitted yet leaves the rows as they are.
 		VSSIndexSinkState sink_state(context, sink_input, sample.get() + num_sampled * num_dimensions,
 		                             /*rotate=*/false, sink_input.num_rows);
-		ScanAndSinkRows(table, {{row_group.row_start, end}}, sink_state, rows_returned);
+		ScanAndSinkRows(table, {{row_group.row_start, end}}, sink_state, rows_returned,
+		                GetCommittedScanOptions(DeletedScanType::STANDARD));
 		num_sampled += sink_state.count;
 	}
 	if (num_sampled == 0) {
@@ -879,6 +898,10 @@ ErrorData VSSIndex::Insert(IndexLock &lock, DataChunk &data, Vector &row_ids) {
 		row_ids.Flatten();
 		const auto row_id_data = FlatVector::GetData<row_t>(row_ids);
 		const auto stage = [&](const VSSRowRange &staged) {
+			// These ids can be the ones of rows deleted earlier: those deletes must not remove the new rows.
+			if (staged.start <= max_staged_delete) {
+				RemoveReusedRowIds(staged_deletes, {staged});
+			}
 			StageUnindexedRange(staged_row_ranges, staged);
 			// Appends land past the persisted row groups: a row id below persisted_row_end was reused.
 			if (staged.start < persisted_row_end) {
@@ -905,36 +928,31 @@ ErrorData VSSIndex::Insert(IndexLock &lock, DataChunk &data, Vector &row_ids) {
 	return ErrorData();
 }
 
-// Called by DuckDB at commit. Row ids that are not in the index (never indexed, or reverted before they were) are
-// skipped.
+// Called by DuckDB at commit, or to revert the inserts of a failed one. Older transactions can still see the rows, so
+// the row ids are only recorded: a sync deletes them once no transaction can (ApplyRetainedDeletes).
 void VSSIndex::Delete(IndexLock &lock, DataChunk &entries, Vector &row_ids) {
-	// A commit never waits for a search. Before the first sync after a load or CREATE INDEX, deletes wait for it too:
-	// its reconcile reads the table as of the last published commit, where the rows of this commit are still there.
-	auto search_lock = rwlock.TryGetExclusiveLock();
-	if (search_lock && needs_reconciliation) {
-		search_lock.reset();
-	}
+	// A commit never waits for a search
 	const lock_guard<mutex> staging(commit_staging_lock);
 
+	const idx_t count = entries.size();
+	if (count == 0) {
+		return;
+	}
 	try {
-		const idx_t count = entries.size();
 		row_ids.Flatten();
 		const auto row_id_data = FlatVector::GetData<row_t>(row_ids);
-		RemoveUnindexedRows(staged_row_ranges, row_id_data, count);
-		staged_deletes.insert(staged_deletes.end(), row_id_data, row_id_data + count);
-		if (!search_lock) {
-			has_staged_deletes = true;
-			return;
+		// DuckDB publishes one commit at a time, and calls this before it publishes this one.
+		const auto previous_commit = DuckTransactionManager::Get(db).GetLastCommit();
+		if (staged_deletes.empty() || staged_deletes.back().previous_commit != previous_commit) {
+			staged_deletes.emplace_back();
+			staged_deletes.back().previous_commit = previous_commit;
 		}
-		// Holding the lock: this commit's deletes, and those staged meanwhile.
-		ApplyStagedDeletes(staged_deletes.data(), staged_deletes.size());
-		staged_deletes.clear();
-		has_staged_deletes = false;
-		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
+		auto &deleted_row_ids = staged_deletes.back().row_ids;
+		deleted_row_ids.insert(deleted_row_ids.end(), row_id_data, row_id_data + count);
+		max_staged_delete = MaxValue(max_staged_delete, *std::max_element(row_id_data, row_id_data + count));
+		has_staged_deletes = true;
 	} catch (...) {
-		// DuckDB turns an exception here into a fatal error: the staged deletes wait for the next sync, which also
-		// reconciles with the table
-		has_staged_deletes = !staged_deletes.empty();
+		// DuckDB turns an exception here into a fatal error: the next sync reconciles with the table instead
 		RequireReconciliation();
 	}
 }
@@ -995,12 +1013,82 @@ void VSSIndex::RemoveUnindexedRows(std::vector<VSSRowRange> &ranges, const row_t
 	ranges.insert(position, rebuilt.begin(), rebuilt.end());
 }
 
-void VSSIndex::ApplyStagedDeletes(const row_t *const row_ids, const idx_t count) {
-	for (idx_t i = 0; i < count; i++) {
-		// PDX Delete is idempotent: if the row was never indexed, it is a no-op
-		DeleteRow(row_ids[i]);
+void VSSIndex::RemoveReusedRowIds(std::vector<RetainedDeletes> &deletes, const std::vector<VSSRowRange> &ranges) {
+	if (ranges.empty()) {
+		return;
 	}
-	RemoveUnindexedRows(unindexed_row_ranges, row_ids, count);
+	const auto is_reused = [&](const row_t row_id) {
+		// The first range that starts after row_id: the one before it can hold it.
+		const auto next = std::upper_bound(ranges.begin(), ranges.end(), row_id,
+		                                   [](row_t id, const VSSRowRange &range) { return id < range.start; });
+		return next != ranges.begin() && std::prev(next)->Contains(row_id);
+	};
+	for (auto &commit : deletes) {
+		auto &row_ids = commit.row_ids;
+		row_ids.erase(std::remove_if(row_ids.begin(), row_ids.end(), is_reused), row_ids.end());
+	}
+}
+
+void VSSIndex::TakeStagedChanges() {
+	std::vector<VSSRowRange> committed_ranges;
+	std::vector<RetainedDeletes> committed_deletes;
+	{
+		const lock_guard<mutex> staging(commit_staging_lock);
+		std::swap(committed_ranges, staged_row_ranges);
+		std::swap(committed_deletes, staged_deletes);
+		max_staged_delete = -1;
+		has_staged_deletes = false;
+	}
+	// The retained deletes are older than the inbox's inserts. Insert did the same for the inbox's own deletes.
+	RemoveReusedRowIds(retained_deletes, committed_ranges);
+	std::move(committed_deletes.begin(), committed_deletes.end(), std::back_inserter(retained_deletes));
+	for (const auto &range : committed_ranges) {
+		StageUnindexedRange(unindexed_row_ranges, range);
+	}
+	// New rows at reused ids replace the stale ones a mirror still holds
+	DeleteStaleRowIds(unindexed_row_ranges);
+}
+
+bool VSSIndex::HasDeletesToApply() const {
+	if (retained_deletes.empty()) {
+		return false;
+	}
+	auto &transaction_manager = DuckTransactionManager::Get(db);
+	const auto &newest = retained_deletes.back();
+	const bool needs_max_commit =
+	    newest.max_commit == MAX_TRANSACTION_ID && newest.previous_commit != transaction_manager.GetLastCommit();
+	return needs_max_commit || retained_deletes.front().max_commit < transaction_manager.LowestVisibilityBound();
+}
+
+void VSSIndex::ApplyRetainedDeletes() {
+	auto &transaction_manager = DuckTransactionManager::Get(db);
+	const auto last_commit = transaction_manager.GetLastCommit();
+	for (auto &deletes : retained_deletes) {
+		if (deletes.max_commit == MAX_TRANSACTION_ID && deletes.previous_commit != last_commit) {
+			deletes.max_commit = last_commit;
+		}
+	}
+	const auto lowest_visibility_bound = transaction_manager.LowestVisibilityBound();
+	auto deletes = retained_deletes.begin();
+	for (; deletes != retained_deletes.end() && deletes->max_commit < lowest_visibility_bound; ++deletes) {
+		for (const auto row_id : deletes->row_ids) {
+			// PDX Delete is idempotent: if the row was never indexed, it is a no-op
+			DeleteRow(row_id);
+		}
+		RemoveUnindexedRows(unindexed_row_ranges, deletes->row_ids.data(), deletes->row_ids.size());
+	}
+	retained_deletes.erase(retained_deletes.begin(), deletes);
+}
+
+void VSSIndex::MarkRetainedDeletes() {
+	DispatchWrapper([&](auto &wrapper) {
+		wrapper.ClearRetainedDeletes();
+		for (const auto &deletes : retained_deletes) {
+			for (const auto row_id : deletes.row_ids) {
+				wrapper.MarkRetainedDelete(row_id);
+			}
+		}
+	});
 }
 
 // Called by DROP INDEX.
@@ -1302,10 +1390,9 @@ IndexStorageInfo VSSIndex::SerializeToDisk(QueryContext context,
 		return info;
 	}
 	// Reused ids no sync has seen yet: the inbox does not survive a restart, but the stale rows must not be persisted
-	{
-		const lock_guard<mutex> staging(commit_staging_lock);
-		DeleteStaleRowIds(staged_row_ranges);
-	}
+	TakeStagedChanges();
+	ApplyRetainedDeletes();
+	MarkRetainedDeletes();
 	idx_t bytes_written_since_sync = 0;
 	PersistDirtyRowGroups([&](const idx_t persisted_bytes) {
 		WritePartialBlocks(context);

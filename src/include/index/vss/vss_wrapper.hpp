@@ -160,6 +160,8 @@ struct PDXRowGroup {
 	row_t row_end;
 	// Upper bound on the commit ids of this mirror's inserts. A new or reloaded mirror needs a sync first.
 	transaction_t max_insert_commit = MAX_TRANSACTION_ID;
+	// Whether the mirror holds rows that a commit deleted, for the older transactions that still see them.
+	bool has_retained_deletes = false;
 	// Null when the index holds its clusters: paging is off, the index is Flat, or the row group is being built or
 	// changed. Declared before the index, which points to it, to outlive it.
 	unique_ptr<VSSClusterCache> cluster_cache;
@@ -504,6 +506,19 @@ public:
 		}
 	}
 
+	void ClearRetainedDeletes() {
+		for (auto &row_group : row_groups) {
+			row_group->has_retained_deletes = false;
+		}
+	}
+
+	void MarkRetainedDelete(const row_t row_id) {
+		const auto row_group_idx = LookupRowGroup(row_id);
+		if (row_group_idx.IsValid()) {
+			row_groups[row_group_idx.GetIndex()]->has_retained_deletes = true;
+		}
+	}
+
 	// Deletes the rows of [start, end) that a mirror holds. Each mirror the range overlaps is dirty, even below
 	// MAX_UNWRITTEN_DELETES_RATIO and when its stale rows are only tombstoned: its chain must not keep them, as no
 	// reconcile can tell them from the new rows at their ids.
@@ -754,7 +769,7 @@ public:
 		}
 	}
 
-	// Compares the mirror of the table's row group [start, end) with the row group's committed `row_ids` (ascending).
+	// Compares the mirror of the table's row group [start, end) with the row group's `row_ids` (ascending).
 	// Deletes the rows the mirror holds that the table no longer has, and passes the runs of rows the mirror does not
 	// hold to `stage` (all of them, without a mirror).
 	void ReconcileRowGroup(const row_t start, const row_t end, const row_t *const row_ids, const idx_t count,

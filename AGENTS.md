@@ -75,6 +75,7 @@ build/release/duckdb                                       # shell with DuckIR l
 - **paged**: a mirror with only its resident data (centroids, id maps) on the heap; clusters come via its cluster cache.
 - **staged**: committed rows and deletes in the commit inbox. A **sync** (`SyncWithTable`) indexes them; a
   **reconcile** (`ReconcileWithTable`) checks the whole index against the table.
+- **retained**: deletes a sync took from the inbox but did not apply, as an active transaction can still see their rows.
 - **search lock** (`rwlock`): shared through a **search guard** (`VSSSearchGuard`), exclusive for maintenance.
 - **u4 fit**: the SAQ model and rotation that all u4 mirrors share.
 
@@ -93,14 +94,16 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 
 ### Commits, syncs, and row ids
 
-- The index holds committed state. Search operators fetch results with the caller's transaction, which drops rows it
-  can't see: keep that fetch, even for rowid-only queries.
+- The index holds the committed rows, and the deleted ones an active transaction can still see. Search operators fetch
+  results with the caller's transaction, which drops rows it can't see: keep that fetch, even for rowid-only queries.
 - DML commits never wait for `rwlock` (CREATE and DROP INDEX commits do). Under `commit_staging_lock`, `Insert` stages
-  row-id ranges; `Delete` applies if `TryGetExclusiveLock` succeeds, else stages. Both stay idempotent (WAL replays).
-- Sync order: rebuild stale mirrors → reconcile → staged deletes → staged ranges. Deletes follow the reconcile, which
-  still sees an in-flight commit's deleted rows.
-- Syncs read rows at the last commit's visibility. A stale mirror's rebuild reads as of every commit (`all_committed`):
-  an in-flight DELETE already left the index. `DeleteStaleRowIds` then evicts the staged ids the mirror holds.
+  row-id ranges and `Delete` row ids. Both stay idempotent (WAL replays).
+- A delete is applied once its commit is below DuckDB's `LowestVisibilityBound` (`ApplyRetainedDeletes`). Until then
+  its row stays indexed, and searches of its mirror filter by visibility (`GetVisibleRowIds`), which costs time.
+- Sync order: rebuild stale mirrors → reconcile → take the inbox (`TakeStagedChanges`) → apply deletes → index ranges.
+  An insert that reuses a row id cancels the older delete of that id.
+- Syncs read inserts at the last commit's visibility, deleted rows included. A stale mirror's rebuild reads every row an
+  active transaction can see, plus in-flight inserts: `DeleteStaleRowIds` then evicts the staged ids the mirror holds.
 - CREATE INDEX joins the table's index list after its scan, so `Finalize` requires a reconcile for concurrent commits.
 - Row ids never change, but checkpoints merge delete-free row groups (mirrors go stale and are rebuilt) and drop
   all-deleted ones anywhere (gap kept). Only a dropped trailing row group's ids are reused: `DeleteStaleRowIds` and

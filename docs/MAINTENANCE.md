@@ -13,7 +13,7 @@ Importantly, **a full index rebuild** is never needed because our index mirrors 
 
 ## Inserts and Deletes
 
-`DELETE`s are applied to the index when the transaction commits. They are kept as tombstones in each row group. Once more than 10% of a row group's rows are tombstones, we compact the index so that disk space is not wasted.
+`DELETE`s are applied to the index by the first search after the commit, once no open transaction can still see the deleted rows. Until then, the index keeps these rows for the older transactions, and searches in their row groups are slower because they check which rows are visible. Deletes are kept as tombstones in each row group. Once more than 10% of a row group's rows are tombstones, we compact the index so that disk space is not wasted.
 
 `INSERT`ed row ids are buffered. They are only indexed by the first search that runs after the commit, one DuckDB row group at a time. This means that the first query after a bulk load pays the indexing cost of the new rows. You can manually trigger a sync by running: `CALL duckir_vss_sync_index('my_idx');`.
 

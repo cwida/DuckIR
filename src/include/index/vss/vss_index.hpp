@@ -70,7 +70,7 @@ static constexpr idx_t DUCKDB_TABLE_SCAN_METADATA_BYTES_PER_BLOCK = 700;
 class TableRangeScanner {
 public:
 	TableRangeScanner(DataTable &table, Allocator &allocator, vector<StorageIndex> column_ids,
-	                  const vector<LogicalType> &types, const TransactionData &transaction,
+	                  const vector<LogicalType> &types, const ScanOptions &scan_options,
 	                  const std::vector<VSSRowRange> &row_id_ranges);
 
 	// Per range, NULL values included.
@@ -161,6 +161,16 @@ struct VSSIndexSinkState : public IndexSinkState {
 	BufferHandle embeddings_buffer;
 };
 
+// The rows deleted by one commit, which the index holds until no active transaction can see them anymore.
+struct RetainedDeletes {
+	std::vector<row_t> row_ids;
+	// The last commit published before this one: this one is published once DuckDB's last commit is past it.
+	transaction_t previous_commit;
+	// Upper bound on the commit's id. DuckDB does not pass the id to the index: a sync sets the bound once the commit
+	// is published.
+	transaction_t max_commit = MAX_TRANSACTION_ID;
+};
+
 class VSSIndex : public BoundIndex {
 public:
 	static constexpr const char *TYPE_NAME = "DUCKIR_VSS";
@@ -219,12 +229,16 @@ private:
 	std::vector<VSSRowRange> unindexed_row_ranges;
 	std::atomic<bool> has_unindexed_rows {false};
 	// A commit never waits for the search lock. It stages its changes in an inbox under this small lock instead, which
-	// the next sync empties at its start: Insert's rows (staged_row_ranges, moved to unindexed_row_ranges), and
-	// Delete's rows when it cannot take the search lock at once (staged_deletes, applied first: ApplyStagedDeletes).
+	// the next sync empties at its start (TakeStagedChanges): Insert's rows (staged_row_ranges, moved to
+	// unindexed_row_ranges), and Delete's rows (staged_deletes, moved to retained_deletes).
 	std::mutex commit_staging_lock;
 	std::vector<VSSRowRange> staged_row_ranges;
-	std::vector<row_t> staged_deletes;
+	std::vector<RetainedDeletes> staged_deletes;
+	row_t max_staged_delete = -1;
 	std::atomic<bool> has_staged_deletes {false};
+	// The deletes no sync has applied yet, as an active transaction can still see their rows, in commit order. Only
+	// changed under the exclusive search lock.
+	std::vector<RetainedDeletes> retained_deletes;
 	// Under commit_staging_lock: the persisted directory's row groups end at persisted_row_end, and since that
 	// checkpoint DuckDB reused their row ids from first_reused_row_id on (it dropped trailing row groups). See
 	// SerializeToDisk.
@@ -250,9 +264,10 @@ private:
 	                PDX::ParallelExecutor *executor);
 	void DeleteRow(row_t row_id);
 
-	// Scans the committed rows of `ranges` into `sink_state` until Sink returns FINISHED. rows_returned: per range.
+	// Scans the rows of `ranges` that `scan_options` select into `sink_state` until Sink returns FINISHED.
+	// rows_returned: per range.
 	void ScanAndSinkRows(DataTable &table, const std::vector<VSSRowRange> &ranges, IndexSinkState &sink_state,
-	                     std::vector<idx_t> &rows_returned, bool all_committed = false);
+	                     std::vector<idx_t> &rows_returned, const ScanOptions &scan_options);
 
 public:
 	// todo@gropaul: Should become a virtual of RGPartitionedIndex, implemented by each index
@@ -274,15 +289,15 @@ private:
 	// without HAS_SEL.
 	template <bool HAS_SEL>
 	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, idx_t indexable_count);
-	// As of the last published commit, or with `all_committed` of every commit, published or not.
-	TransactionData GetCommittedSnapshot(bool all_committed = false) const;
+	// The rows as of the last published commit. With INCLUDE_ALL_DELETED, also the rows deleted before it.
+	ScanOptions GetCommittedScanOptions(DeletedScanType delete_type) const;
 	// The columns a TableRangeScanner of the indexed rows reads: the indexed column and the row ids.
 	vector<StorageIndex> GetScanColumnIds() const;
 	vector<LogicalType> GetScanTypes() const;
 
-	// The committed rows of [start, end), ascending, written to `row_ids`. Scans only the row id column, so it reads no
-	// column data.
-	idx_t FetchCommittedRowIds(DataTable &table, row_t start, row_t end, row_t *row_ids);
+	// The rows of [start, end) that `scan_options` select, ascending, written to `row_ids`. Scans only the row id
+	// column, so it reads no column data.
+	idx_t FetchRowIds(DataTable &table, row_t start, row_t end, const ScanOptions &scan_options, row_t *row_ids);
 
 	// The first sync after the index was loaded from storage. The index can lack rows the table has (a crash before the
 	// first checkpoint, inserts in WAL replays DuckDB dropped, #26112) and hold rows the table deleted (deletes in
@@ -309,12 +324,23 @@ private:
 	// Takes deleted rows out of `ranges` in one pass: a Delete splits the staged ranges of a bulk insert.
 	static void RemoveUnindexedRows(std::vector<VSSRowRange> &ranges, const row_t *row_ids, idx_t count);
 
-	// Deletes these rows from the index and from unindexed_row_ranges, under the exclusive search lock. A sync applies
-	// the staged deletes before it moves the inbox's ranges to unindexed_row_ranges: a reused row id's new row stays.
-	void ApplyStagedDeletes(const row_t *row_ids, idx_t count);
+	// Drops the deletes of the row ids in `ranges`: a later insert reused these ids.
+	static void RemoveReusedRowIds(std::vector<RetainedDeletes> &deletes, const std::vector<VSSRowRange> &ranges);
+
+	// Empties the commits' inbox, under the exclusive search lock.
+	void TakeStagedChanges();
+
+	// Whether a sync can apply retained deletes, or set the max_commit of the newest ones.
+	bool HasDeletesToApply() const;
+	// Deletes the retained rows that no transaction can see anymore from the index and from unindexed_row_ranges. Under
+	// the exclusive search lock.
+	void ApplyRetainedDeletes();
+	// Marks the mirrors that hold retained rows: their searches filter by visibility.
+	void MarkRetainedDeletes();
 
 	// A table is in sync if:
 	// - No unindexed rows
+	// - No deletes to apply: the ones an active transaction still needs can wait.
 	// - Every mirrored row group matches its DuckDB row group.
 	bool IsInSyncWithTable(DataTable &table) const;
 	// todo@gropaul: Move up to RGPartitionedIndex
