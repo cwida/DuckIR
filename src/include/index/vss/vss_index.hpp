@@ -295,9 +295,9 @@ private:
 	// Find row groups whose mirrors are stale:
 	// - DuckDB merged two or more row groups into one
 	// - DuckDB dropped a rowgroup (e.g., VACUUM, CHECKPOINT merging)
-	// - The mirror needs_rebuild
 	vector<VSSRowGroupBounds> FindStaleRowGroups(DataTable &table) const;
 	void RebuildStaleRowGroups(ClientContext &context, DataTable &table);
+	void RebuildRowGroup(ClientContext &context, DataTable &table, const VSSRowGroupBounds &bounds);
 
 	void RemoveRowGroupsOverlapping(row_t start, row_t end);
 

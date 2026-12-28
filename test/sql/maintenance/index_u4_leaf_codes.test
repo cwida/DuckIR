@@ -86,11 +86,17 @@ DELETE FROM p.t2 WHERE id >= 4096;
 statement ok
 CHECKPOINT p;
 
-statement ok
-INSERT INTO p.t2 SELECT * FROM p.sift WHERE id >= 30000 AND id < 31000;
-
+# Drops the mirror of the dropped row group, so that the next sync only finds new rows in the reopened one.
 statement ok
 CALL duckir_vss_sync_index('t2_idx');
+
+query I
+SELECT leaf_coded_row_groups FROM duckir_vss_index_info() WHERE index_name = 't2_idx';
+----
+1
+
+statement ok
+INSERT INTO p.t2 SELECT * FROM p.sift WHERE id >= 30000 AND id < 31000;
 
 statement ok
 CALL duckir_vss_sync_index('t2_idx');
@@ -99,6 +105,11 @@ query I
 SELECT leaf_coded_row_groups FROM duckir_vss_index_info() WHERE index_name = 't2_idx';
 ----
 0
+
+query I
+SELECT s.id FROM (SELECT emb AS vec FROM p.sift WHERE id = 30500) q, LATERAL (SELECT id FROM p.t2 ORDER BY array_distance(emb, q.vec) LIMIT 1) s;
+----
+30500
 
 # The code mode survives deletes and a restart.
 statement ok

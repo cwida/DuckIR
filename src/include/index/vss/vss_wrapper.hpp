@@ -178,7 +178,6 @@ struct PDXRowGroup {
 	bool is_dirty = true;
 	// DuckDB appends no more rows to the row group (VSSIndex::IsClosedRowGroup).
 	bool is_closed = false;
-	bool needs_rebuild = false;
 	bool needs_reencoding = false;
 
 	uint64_t GetInMemorySizeInBytes() const {
@@ -380,10 +379,6 @@ public:
 			row_group->index->Append(static_cast<size_t>(row_ids[i]), embeddings + i * GetNumDimensions());
 		}
 		row_group->is_dirty = true;
-		// The rare path appends to an index that does not support proper maintenance
-		if (row_group->index->HasCodesAroundLeafCentroids()) {
-			row_group->needs_rebuild = true;
-		}
 		if (reader && row_group->is_closed) {
 			WriteTemporaryChain(*row_group, *reader, buffer_manager);
 		}
@@ -471,10 +466,6 @@ public:
 		row_group.row_end = MaxValue<row_t>(row_group.row_end, max_row_id + 1);
 		row_group.max_insert_commit = MAX_TRANSACTION_ID;
 		row_group.is_dirty = true;
-		// An append occurred on an index that cannot perform proper maintenance
-		if (row_group.index->HasCodesAroundLeafCentroids()) {
-			row_group.needs_rebuild = true;
-		}
 		// The executor ends with the sync: later appends and deletes run serially.
 		row_group.index->SetExecutor(executor);
 		try {
@@ -569,13 +560,11 @@ public:
 			table_end = physical_end;
 			idx_t overlapping = 0;
 			bool aligned = true;
-			bool needs_rebuild = false;
 			while (mirror_idx < row_groups.size() && row_groups[mirror_idx]->row_start < physical_end) {
 				const auto &mirror = *row_groups[mirror_idx];
 				if (mirror.row_end > physical.row_start) {
 					overlapping++;
 					aligned = aligned && mirror.row_start == physical.row_start && mirror.row_end <= physical_end;
-					needs_rebuild = needs_rebuild || mirror.needs_rebuild;
 				} else {
 					// In a row-id gap before this row group: a checkpoint dropped its row group (all rows deleted).
 					stale.push_back({mirror.row_start, static_cast<idx_t>(mirror.row_end - mirror.row_start)});
@@ -585,7 +574,7 @@ public:
 				}
 				mirror_idx++;
 			}
-			if (overlapping > 1 || (overlapping == 1 && (!aligned || needs_rebuild))) {
+			if (overlapping > 1 || (overlapping == 1 && !aligned)) {
 				stale.push_back(physical);
 			}
 		}

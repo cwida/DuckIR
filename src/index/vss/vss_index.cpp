@@ -566,30 +566,32 @@ void VSSIndex::ReconcileRowGroup(const row_t start, const row_t end, const row_t
 }
 
 void VSSIndex::RebuildStaleRowGroups(ClientContext &context, DataTable &table) {
-	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	std::vector<idx_t> rows_returned;
 	for (const auto &stale : FindStaleRowGroups(table)) {
 		RemoveRowGroupsOverlapping(stale.row_start, stale.row_start + static_cast<row_t>(stale.count));
 		VSSRowGroupBounds bounds;
-		if (!TryGetPhysicalRowGroup(table, stale.row_start, bounds)) {
-			continue;
+		if (TryGetPhysicalRowGroup(table, stale.row_start, bounds)) {
+			RebuildRowGroup(context, table, bounds);
 		}
-		const row_t bounds_end = bounds.row_start + static_cast<row_t>(bounds.count);
-		try {
-			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
-			auto sink_state = InitializeIndexSinkState(context, sink_input);
-			// As of every commit: a DELETE in flight already removed some of these rows from the index. The rows of an
-			// INSERT in flight it brings are in the inbox, whose ids DeleteStaleRowIds evicts later in this sync.
-			ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned,
-			                /*all_committed=*/true);
-			BuildRowGroupIndex(*sink_state, table);
-		} catch (...) {
-			// A failed rebuild leaves no mirror, and its rows staged: the next sync builds them.
-			RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
-			StageUnindexedRange(unindexed_row_ranges, {bounds.row_start, bounds_end});
-			has_unindexed_rows = true;
-			throw;
-		}
+	}
+}
+
+void VSSIndex::RebuildRowGroup(ClientContext &context, DataTable &table, const VSSRowGroupBounds &bounds) {
+	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	const row_t bounds_end = bounds.row_start + static_cast<row_t>(bounds.count);
+	std::vector<idx_t> rows_returned;
+	try {
+		const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
+		auto sink_state = InitializeIndexSinkState(context, sink_input);
+		// As of every commit: a DELETE in flight already removed some of these rows from the index. The rows of an
+		// INSERT in flight it brings are in the inbox, whose ids the next DeleteStaleRowIds evicts.
+		ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned, /*all_committed=*/true);
+		BuildRowGroupIndex(*sink_state, table);
+	} catch (...) {
+		// A failed rebuild leaves no mirror, and its rows staged: the next sync builds them.
+		RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
+		StageUnindexedRange(unindexed_row_ranges, {bounds.row_start, bounds_end});
+		has_unindexed_rows = true;
+		throw;
 	}
 }
 
@@ -694,6 +696,14 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 			if (row_group_idx.IsValid() && IsEmptyRowGroup(row_group_idx.GetIndex())) {
 				RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
 				row_group_idx = optional_idx();
+			}
+			// A mirror that cannot perform proper maintenance is rebuilt from the table, the scanned rows included
+			if (row_group_idx.IsValid() && GetRowGroupIndex(row_group_idx.GetIndex()).HasCodesAroundLeafCentroids()) {
+				RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
+				row_group_idx = optional_idx();
+				sink_state.reset();
+				RebuildRowGroup(context, table, bounds);
+				continue;
 			}
 			// The scanned rows are appended to the mirror if it exists. Otherwise, the scanned rows build a new mirror.
 			if (row_group_idx.IsValid()) {
