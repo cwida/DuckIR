@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/incremental_insert/f32.benchmark
+# description: incremental insert with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/incremental_insert.benchmark.in
+DATASET=sift
+QUANTIZATION=f32

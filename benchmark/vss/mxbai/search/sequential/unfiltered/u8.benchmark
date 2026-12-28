@@ -1,0 +1,8 @@
+# name: benchmark/vss/mxbai/search/sequential/unfiltered/u8.benchmark
+# description: unfiltered search, one statement per query, with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=mxbai
+QUANTIZATION=u8
+FILTER=true

@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/delete/u4.benchmark
+# description: delete with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/delete.benchmark.in
+DATASET=sift
+QUANTIZATION=u4

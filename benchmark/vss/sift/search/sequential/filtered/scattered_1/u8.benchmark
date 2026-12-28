@@ -1,0 +1,8 @@
+# name: benchmark/vss/sift/search/sequential/filtered/scattered_1/u8.benchmark
+# description: filtered search on every 100th row (rowid % 100 = 0, written with < because template values cannot hold =), one statement per query, with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=sift
+QUANTIZATION=u8
+FILTER=rowid % 100 < 1

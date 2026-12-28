@@ -1,0 +1,29 @@
+# name: benchmark/vss/templates/cold_start.benchmark.in
+# description: ATTACH of a checkpointed database plus its first top-10 search (cleanup DETACHes it, untimed), on the index of search_index.benchmark.in: the search binds the index (directory, resident data, reconcile) and reads its clusters from a cold cache, with storage_block_prefetch set to PREFETCH. The OS page cache stays warm
+# group: [vss]
+
+name Cold start search DUCKIR_VSS ${QUANTIZATION}, storage_block_prefetch ${PREFETCH}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/${DATASET}/sizes.benchmark.in
+
+include benchmark/vss/templates/search_index.benchmark.in
+
+init
+ATTACH '${BENCHMARK_DIR}/${DATASET}.duckdb' AS dataset (READ_ONLY);
+SET storage_block_prefetch = '${PREFETCH}';
+SET VARIABLE q1 = (SELECT duckir_vss_encode_query(embedding::VARCHAR) FROM dataset.queries WHERE id = 0);
+
+# IF NOT EXISTS is for the untimed first run: the database is still attached from load or reload.
+run
+ATTACH IF NOT EXISTS '${BENCHMARK_DIR}/vss_search_${DATASET}_${rows}_${row_group_size}_${QUANTIZATION}.db' AS vss (ROW_GROUP_SIZE ${row_group_size});
+USE vss;
+SELECT id FROM vectors ORDER BY array_distance(embedding, getvariable('q1')) LIMIT 10;
+
+cleanup
+USE memory;
+DETACH vss;

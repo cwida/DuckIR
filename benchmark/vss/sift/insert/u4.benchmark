@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/insert/u4.benchmark
+# description: insert with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/insert.benchmark.in
+DATASET=sift
+QUANTIZATION=u4
