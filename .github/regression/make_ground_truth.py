@@ -44,9 +44,11 @@ def exact_knn(points, queries, k):
     for begin in range(0, len(queries), QUERY_CHUNK):
         chunk = queries[begin : begin + QUERY_CHUNK]
         distances = np.einsum('ij,ij->i', chunk, chunk)[:, None] + points_norms - 2 * chunk @ points.T
-        nearest = np.argpartition(distances, k - 1, axis=1)[:, :k]
-        for row, candidates in enumerate(nearest):
-            neighbors[begin + row] = candidates[np.lexsort((candidates, distances[row, candidates]))]
+        kth_distances = np.partition(distances, k - 1, axis=1)[:, k - 1]
+        for row, kth_distance in enumerate(kth_distances):
+            # All points tied at the k-th distance, by index: the stable sort keeps the lower ones.
+            candidates = np.flatnonzero(distances[row] <= kth_distance)
+            neighbors[begin + row] = candidates[np.argsort(distances[row, candidates], kind='stable')[:k]]
     return neighbors
 
 

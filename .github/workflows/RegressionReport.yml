@@ -36,18 +36,29 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[]
             | select((.name | test("^regression-logs-[\\w-]+$")) and (.expired | not))
             | "\(.created_at) \(.name) \(.id)"' > artifacts.txt
-          # A pipeline run without a regression test has no logs.
-          [ -s artifacts.txt ] || exit 0
           sort -r artifacts.txt | awk '!seen[$2]++ { print $2, $3 }' > newest.txt
-          while read -r name id; do
+          # The regression jobs of the latest attempt, including those that it kept from an earlier one.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[]
+            | select(.name | startswith("Regression Test / "))
+            | "\(.name | ltrimstr("Regression Test / ")) \(.conclusion)"' > jobs.txt
+          # A pipeline run without a regression test has no jobs.
+          [ -s jobs.txt ] || exit 0
+          # A job that did not succeed may only have an earlier attempt's log, so it counts as failed.
+          failed_jobs=""
+          while read -r job conclusion; do
+            id="$(awk -v name="regression-logs-$job" '$1 == name { print $2 }' newest.txt)"
+            if [ "$conclusion" != success ] || [ -z "$id" ]; then
+              failed_jobs+=" $job"
+              continue
+            fi
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > log.zip
-            python3 -m zipfile -e log.zip "logs/$name"
-          done < newest.txt
+            python3 -m zipfile -e log.zip "logs/$job"
+          done < jobs.txt
           pr_url="$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --search "$SHA" --json url --jq '.[0].url')"
           python3 .github/regression/build_report.py regression-samples.csv regression-report.html "$pr_url" \
             $(ls logs/*/runner-*.log logs/*/recall.csv 2>/dev/null) > result.txt
-          echo "conclusion=$(head -1 result.txt)" >> "$GITHUB_OUTPUT"
-          tail -n +2 result.txt > description.txt
+          echo "conclusion=$([ -n "$failed_jobs" ] && echo failure || head -1 result.txt)" >> "$GITHUB_OUTPUT"
+          echo "${failed_jobs:+failed jobs:$failed_jobs, }$(tail -n +2 result.txt)" > description.txt
           echo "built=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -70,7 +81,7 @@ jobs:
           CONCLUSION: ${{ steps.build.outputs.conclusion }}
         run: |
           echo "[Regression report]($URL)" >> "$GITHUB_STEP_SUMMARY"
-          # failure on a failed benchmark or geomean gate; the Regression Test job itself always passes.
+          # failure on a failed job, benchmark or regression gate; the last two do not fail the Regression Test job.
           gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="Regression Report" -f head_sha="$SHA" -f status=completed \
             -f conclusion="$CONCLUSION" -f details_url="$URL" -f "output[title]=$(cat description.txt)" \
             -f "output[summary]=[Open the regression report]($URL)"

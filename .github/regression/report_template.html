@@ -298,7 +298,7 @@ function render() {
     ${speed ? `<label>Threads ${buttons('threads', threadCounts)}</label>
     <label>Change ${buttons('diff', ['relative', 'absolute'])}</label>
     <label>Show ${buttons('view', ['bars', 'dots'], view => view === 'bars' ? 'median' : 'every run')}</label>`
-    : 'Recall@10 of 1,000 queries on 90,000 rows'}`;
+    : 'Recall@10 of 1,000 queries on 90,000 rows (99,000 after insert)'}`;
   renderFilter();
   if (!speed) return renderRecall();
   const rows = [...results.values()].filter(r => r.threads === state.threads);

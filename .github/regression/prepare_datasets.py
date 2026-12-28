@@ -54,9 +54,9 @@ def prepare_sift(db, directory):
     ground_truth = download(
         directory,
         'lkuffo/sift-128-100k',
-        '9f85338e306a8fe9a71f16a81410751547f11b74',
+        '9a5fd72d912840bb680a1d794d8a3a10b5eb090d',
         'ground-truth.parquet',
-        '88cab560873ff711905f2a68cb9fbe40fd8d0f359c4f55e6fbaa2001cfc27cff',
+        'e25ad38366d24b55ac3c3f2b152bdad48dcfe5ce36a97d85749136191fc51248',
     )
     db.execute(f"CREATE TABLE ground_truth AS FROM '{ground_truth}'")
 
@@ -76,13 +76,13 @@ def load_vectors(db, path, dimensions):
 
 
 def prepare_mxbai(db, directory):
-    source = (directory, 'lkuffo/mxbai-1024-100k', '1bb428281be29dc10670de7845a950f4f7bdd13d')
+    source = (directory, 'lkuffo/mxbai-1024-100k', 'd106ae79d7487e888dfd8403bad4f1688d5394d7')
     vectors = download(
         *source, 'mxbai-1024-100k.bin', 'd5553c4a04d769fe423739c63fd8e89f041c02f71c0e1665f5f00bb58b1ac274'
     )
     load_vectors(db, vectors, 1024)
     ground_truth = download(
-        *source, 'ground-truth.parquet', '1d7fdd69bcd780590d7b983180ea2f29927f0b4e1de00c475e3da91542952406'
+        *source, 'ground-truth.parquet', 'b6973d53feee5018e6bc12c3f5645c79571e528ad4b5b8f430043285964a6d10'
     )
     db.execute(f"CREATE TABLE ground_truth AS FROM '{ground_truth}'")
 
