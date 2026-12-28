@@ -4,7 +4,7 @@ Status: prototype (`WITH (quantization = 'u2')`). It needs PDX's stored SAQ pref
 
 ## Summary
 
-A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions and stores none of the rest: consecutive widths of 6, 4, 2 and 1 bits on a sixth of the dimensions each, in chunks of 64, covering at least half of them at under 2.5 bits per dimension. On Cohere's 768 dimensions that is 128 dimensions at each width and nothing on the last 256 (2.17 bits per dimension); on SIFT's 128 it is 4 bits on the first 64. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds each row's LVQ8 parameters and codes, and PDX computes their distances with its LVQ8 kernel for an int8 query: every calculation is 8-bit. DuckIR does the fetching and PDX does the distances.
+A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan stretches the widths 6, 4, 2, 1, 0, 0 over the chunks of 64 dimensions, each chunk taking the width at its middle, and stores no chunk of width 0: over half of the dimensions, at least 256, at 2 to 2.5 bits per dimension. On Cohere's 768 dimensions that is 128 dimensions at each width and nothing on the last 256 (2.17 bits per dimension). Below 384 dimensions it stretches 4, 3, 2, 1, 1 instead and stores every chunk, so such an index fetches nothing. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds each row's LVQ8 parameters and codes, and PDX computes their distances with its LVQ8 kernel for an int8 query: every calculation is 8-bit. DuckIR does the fetching and PDX does the distances.
 
 ## Search
 
@@ -26,7 +26,6 @@ The query for the fetched rows is the query in QVEC8's rotation, normalized for 
 - A row group's chain holds PDX's stream, which has only the coded prefix of each cluster. The uncoded tail exists only in memory, to calibrate the last stored chunk's pruning margin.
 - A paged lean row group takes deletes as tombstones and keeps them across checkpoints in its unwritten-delete chain.
 - An append to a paged lean row group rebuilds its index from the table's rows (`RebuildFromTable`), since its home cannot be loaded fully.
-- Below 128 dimensions PDX plans no prefix: the index is a plain 2-bit SAQ index and fetches nothing.
 
 ## Measurements
 

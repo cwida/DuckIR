@@ -35,7 +35,7 @@ Types of changes:
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
 - Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension as a BLOB of its PDX LVQ8 parameters and codes, in columns DuckIR stores uncompressed, with casts from and to `FLOAT[N]`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
-- Added the prototype quantization `'u2'` (on a `QVEC8(N)` column, with cluster paging): a 2-bit SAQ index without cluster sketches that codes a prefix of at least half the dimensions (6, 4, 2 and 1 bits on a sixth of them each at 768) and ranks the rows that survive it on their `QVEC8` values (their records fetched from the table), at about 45% of a u4 index's size. Storage version bump: 13 -> 14.
+- Added the prototype quantization `'u2'` (on a `QVEC8(N)` column, with cluster paging): a 2-bit SAQ index without cluster sketches that codes a prefix of over half the dimensions (6, 4, 2 and 1 bits on 128 each at 768) and ranks the rows that survive it on their `QVEC8` values (their records fetched from the table), at about 45% of a u4 index's size. Storage version bump: 13 -> 14.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
