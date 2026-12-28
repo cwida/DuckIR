@@ -16,9 +16,6 @@ struct VSSIndexOptions {
 	static constexpr const char *N_PROBE = "n_probe";
 	static constexpr const char *SEED = "seed";
 	static constexpr const char *ENABLE_CLUSTER_SKETCHES = "enable_cluster_sketches";
-	// An SAQ index on a QVEC8 column that codes a prefix of the dimensions, and ranks what survives it on the table's
-	// values (VSSLeanSource)
-	static constexpr const char *LEAN = "lean";
 
 	static constexpr PDX::DistanceMetric DEFAULT_DISTANCE_METRIC = PDX::DistanceMetric::L2SQ;
 	static constexpr PDX::Quantization DEFAULT_QUANTIZATION = PDX::Quantization::U8;
@@ -44,6 +41,8 @@ struct VSSIndexOptions {
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool enable_cluster_sketches;
+	// Quantization 'u2': an SAQ index on a QVEC8 column that codes a prefix of the dimensions, and ranks what survives
+	// it on the table's values (VSSLeanSource)
 	const bool lean;
 
 	static string DistanceMetricToString(PDX::DistanceMetric metric);

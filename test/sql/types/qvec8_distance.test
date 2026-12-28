@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_distance.test
-# description: Distance functions on QVEC8(N), with FLOAT[N], BLOB and QVEC8(N) queries, against the functions on the dequantized FLOAT[N], at dimensions that do and do not fill whole SIMD blocks. They compute ‖q‖² + ‖x‖² - 2·q·x from the stored squared norm, so they match up to float cancellation, also with a QVEC8 query, whose dot product is an integer dot product of the codes.
+# description: Distance functions on QVEC8(N), with FLOAT[N] and QVEC8(N) queries, against the functions on the dequantized FLOAT[N], at dimensions that do and do not fill whole SIMD blocks. They compute ‖q‖² + ‖x‖² - 2·q·x from the stored squared norm, so they match up to float cancellation, also with a QVEC8 query, whose dot product is an integer dot product of the codes.
 # group: [types]
 
 require duckir
@@ -19,23 +19,18 @@ statement ok
 SET VARIABLE query = [cos(d) * 2 FOR d IN range({dims})]::FLOAT[{dims}];
 
 statement ok
-SET VARIABLE query_blob = duckir_vss_encode_query(getvariable('query')::VARCHAR);
-
-statement ok
 SET VARIABLE query_qvec8 = getvariable('query')::QVEC8({dims});
 
 statement ok
 SET VARIABLE query_dequantized = getvariable('query_qvec8')::FLOAT[{dims}];
 
-# FLOAT[N] and BLOB queries, in both argument orders
+# FLOAT[N] queries, in both argument orders
 query I
 SELECT count(*) FROM (SELECT qv, qv::FLOAT[{dims}] AS x, getvariable('query') AS v,
         array_distance(qv::FLOAT[{dims}], getvariable('query')) AS expected FROM q)
 WHERE NOT (l2_close(array_distance(qv, v), expected, x, v, 1e-5)
     AND l2_close(array_distance(v, qv), expected, x, v, 1e-5)
-    AND l2_close(qv <-> v, expected, x, v, 1e-5)
-    AND l2_close(array_distance(qv, getvariable('query_blob')), expected, x, v, 1e-5)
-    AND l2_close(array_distance(getvariable('query_blob'), qv), expected, x, v, 1e-5));
+    AND l2_close(qv <-> v, expected, x, v, 1e-5));
 ----
 0
 
@@ -44,9 +39,7 @@ SELECT count(*) FROM (SELECT qv, getvariable('query') AS v,
         array_cosine_distance(qv::FLOAT[{dims}], getvariable('query')) AS expected FROM q)
 WHERE NOT (abs(array_cosine_distance(qv, v) - expected) <= 1e-5
     AND abs(array_cosine_distance(v, qv) - expected) <= 1e-5
-    AND abs((qv <=> v) - expected) <= 1e-5
-    AND abs(array_cosine_distance(qv, getvariable('query_blob')) - expected) <= 1e-5
-    AND abs(array_cosine_distance(getvariable('query_blob'), qv) - expected) <= 1e-5);
+    AND abs((qv <=> v) - expected) <= 1e-5);
 ----
 0
 
@@ -73,7 +66,7 @@ SELECT count(*) FROM (
 
 # A row is (almost) at distance 0 from itself: only float cancellation remains
 query I
-SELECT count(*) FROM q WHERE array_distance(qv, qv) > 1e-3 * sqrt(struct_extract(qv, 'squared_norm'));
+SELECT count(*) FROM q WHERE array_distance(qv, qv) > 1e-3 * sqrt(array_inner_product(qv::FLOAT[{dims}], qv::FLOAT[{dims}]));
 ----
 0
 
@@ -120,11 +113,6 @@ statement error
 SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]::QVEC8(3)) FROM q;
 ----
 different dimensions
-
-statement error
-SELECT array_distance(qv, duckir_vss_encode_query('[1, 2, 3]')) FROM q;
-----
-does not hold the 8 float32 values of the array
 
 # A zero vector has no cosine distance (NaN), as with FLOAT[N]
 query III

@@ -55,7 +55,7 @@ EXPLAIN SELECT id FROM t ORDER BY array_distance(qv, {QUERY_EMB}::FLOAT[{DIMS}])
 ----
 physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*Row Groups: 4[^0-9].*
 
-# The neighbours and their distances, with a FLOAT[N] and with a BLOB query, in both argument orders
+# The neighbours and their distances, with a FLOAT[N] query, in both argument orders
 statement ok
 CREATE OR REPLACE TABLE t_gt AS SELECT id, array_distance(qv, {QUERY_EMB}::FLOAT[{DIMS}]) AS d FROM t_bf ORDER BY d LIMIT {LIMIT};
 
@@ -67,16 +67,13 @@ SELECT COUNT(*) >= {LIMIT} - 1 FROM t_gt JOIN t_idx_res USING (id, d);
 ----
 true
 
-statement ok
-SET VARIABLE query_blob = duckir_vss_encode_query('{QUERY_EMB}');
-
 query II
-EXPLAIN SELECT id FROM t ORDER BY array_distance(getvariable('query_blob'), qv) LIMIT {LIMIT};
+EXPLAIN SELECT id FROM t ORDER BY array_distance({QUERY_EMB}::FLOAT[{DIMS}], qv) LIMIT {LIMIT};
 ----
 physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*
 
 statement ok
-CREATE OR REPLACE TABLE t_idx_res AS SELECT id, array_distance(getvariable('query_blob'), qv) AS d FROM t ORDER BY d LIMIT {LIMIT};
+CREATE OR REPLACE TABLE t_idx_res AS SELECT id, array_distance({QUERY_EMB}::FLOAT[{DIMS}], qv) AS d FROM t ORDER BY d LIMIT {LIMIT};
 
 query I
 SELECT COUNT(*) >= {LIMIT} - 1 FROM t_gt JOIN t_idx_res USING (id, d);

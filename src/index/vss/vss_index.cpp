@@ -96,7 +96,7 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	}
 	if (index_options.lean) {
 		if (!enable_cluster_paging) {
-			throw InvalidInputException("DuckIR VSS index option 'lean' needs duckir_vss_enable_cluster_paging");
+			throw InvalidInputException("DuckIR VSS index quantization 'u2' needs duckir_vss_enable_cluster_paging");
 		}
 		vss_wrapper->lean_source =
 		    make_uniq<VSSLeanSource>(Allocator::Get(db), StorageIndex(column_ids[0]), num_dimensions);

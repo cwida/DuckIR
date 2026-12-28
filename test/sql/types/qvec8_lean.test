@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_lean.test
-# description: Lean mode: an index with lean = true is a 2-bit SAQ index without cluster sketches that codes a prefix of the dimensions, ranks the rows that survive it on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
+# description: Lean mode: an index with quantization 'u2' is a 2-bit SAQ index without cluster sketches that codes a prefix of the dimensions, ranks the rows that survive it on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
 # group: [types]
 
 require duckir
@@ -26,21 +26,21 @@ SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 # Three closed row groups (IVF)
 statement ok
-CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(384)]::QVEC8(384) AS qv FROM range(12288) t(i);
+CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) AS qv FROM range(12288) t(i);
 
 statement ok
 CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(384)]::FLOAT[384] AS emb FROM range(5) t(id);
 
 statement error
-CREATE INDEX bad ON l.t USING DUCKIR_VSS (qv) WITH (lean = true, quantization = 'u8');
+CREATE INDEX bad ON l.q USING DUCKIR_VSS (emb) WITH (quantization = 'u2');
 ----
-needs quantization 'u4'
+needs a QVEC8(N) column
 
 statement ok
 CREATE TABLE l.ts AS SELECT * FROM l.t;
 
 statement ok
-CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
 
 statement ok
 CREATE INDEX full_index ON l.t USING DUCKIR_VSS (qv) WITH (quantization = 'u4', seed = 1);
@@ -90,7 +90,7 @@ statement ok
 PRAGMA verify_parallelism;
 
 statement ok
-CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (lean = true, seed = 1);
+CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
 
 statement ok
 PRAGMA disable_verify_parallelism;
@@ -170,7 +170,7 @@ SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER 
 
 # An UPDATE of the QVEC8 column is a delete and an insert: the row moves to a new row group, with its new value
 statement ok
-UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(384)]::QVEC8(384) WHERE id = 4242;
+UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) WHERE id = 4242;
 
 query I
 SELECT rowid >= 12288 FROM l.ts WHERE id = 4242;

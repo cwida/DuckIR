@@ -29,17 +29,17 @@ DROP INDEX IF EXISTS idx;
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = NULL);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u2', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = NONE);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u2', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not NULL
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u2', 'u4', 'u8' (default: 'u8'), not NULL
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (unknown_opt);
@@ -90,12 +90,12 @@ endloop
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 1);
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not 1
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u2', 'u4', 'u8' (default: 'u8'), not 1
 
 statement error
 CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 'test');
 ----
-Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u4', 'u8' (default: 'u8'), not 'test'
+Binder Error: DuckIR VSS index 'quantization' must be one of: 'f32', 'u2', 'u4', 'u8' (default: 'u8'), not 'test'
 
 foreach quantization f32 u4 u8
 

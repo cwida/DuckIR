@@ -17,6 +17,7 @@ const case_insensitive_map_t<PDX::Quantization> VSSIndexOptions::QUANTIZATION_MA
     {"f32", PDX::Quantization::F32},
     {"u8", PDX::Quantization::U8},
     {"u4", PDX::Quantization::SAQ},
+    {"u2", PDX::Quantization::SAQ},
 };
 
 string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric) {
@@ -50,7 +51,7 @@ string VSSIndexOptions::QuantizationToString(const PDX::Quantization quantizatio
 }
 
 string VSSIndexOptions::QuantizationToString() const {
-	return QuantizationToString(quantization);
+	return lean ? "u2" : QuantizationToString(quantization);
 }
 
 void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, const idx_t num_dimensions) {
@@ -116,13 +117,8 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				    "DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: %s), not %s",
 				    DEFAULT_ENABLE_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
 			}
-		} else if (StringUtil::CIEquals(k, LEAN)) {
-			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
-				throw BinderException("DuckIR VSS index 'lean' must be a boolean (default: false), not %s",
-				                      v.ToSQLString());
-			}
 		} else {
-			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES, LEAN};
+			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES};
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'%s", k,
 			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
@@ -145,11 +141,13 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 	}
 
 	auto quantization = DEFAULT_QUANTIZATION;
+	bool lean = false;
 	const auto quantization_opt = options.find(QUANTIZATION);
 	if (quantization_opt != options.end()) {
 		const auto quantization_val = QUANTIZATION_MAP.find(quantization_opt->second.GetValue<string>());
 		if (quantization_val != QUANTIZATION_MAP.end()) {
 			quantization = quantization_val->second;
+			lean = StringUtil::CIEquals(quantization_val->first, "u2");
 		}
 	}
 
@@ -169,16 +167,7 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		seed = std::uniform_int_distribution<int32_t>(MIN_SEED, MAX_SEED)(random_device);
 	}
 
-	bool lean = false;
-	const auto lean_opt = options.find(LEAN);
-	if (lean_opt != options.end()) {
-		lean = lean_opt->second.GetValue<bool>();
-	}
-	// A lean index is an SAQ index whose coded prefix replaces the cluster sketches
-	if (lean && quantization_opt == options.end()) {
-		quantization = PDX::Quantization::SAQ;
-	}
-
+	// The coded prefix of a lean (u2) index replaces the cluster sketches
 	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES && !lean;
 	const auto enable_cluster_sketches_opt = options.find(ENABLE_CLUSTER_SKETCHES);
 	if (enable_cluster_sketches_opt != options.end()) {
@@ -194,9 +183,6 @@ void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const
 	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
 	info.options.emplace(SEED, Value::INTEGER(seed));
 	info.options.emplace(ENABLE_CLUSTER_SKETCHES, Value::BOOLEAN(enable_cluster_sketches));
-	if (lean) {
-		info.options.emplace(LEAN, Value::BOOLEAN(lean));
-	}
 }
 
 } // namespace duckdb

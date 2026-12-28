@@ -4,93 +4,65 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "pdx/quantizers/lvq.hpp"
 
-#include <cmath>
 #include <memory>
+
+namespace skmeans {
+class FhtBlockRotator;
+}
 
 namespace duckdb {
 
 // QVEC8(N): an embedding of N dimensions, linearly quantized to one byte per dimension: a BLOB that holds PDX's LVQ8
-// record of it (PDX::LVQ8RecordHeader, then the N codes), so that DuckIR and PDX share one layout. Dimension i holds
-// base + step * codes[i], squared_norm is the squared norm of those values, and code_sum the sum of the codes. A cast
-// gives every row its own base and step (the minimum and the range / 255 of its values), so a vector always gets the
-// same codes. When N is a multiple of 32 in [64, 65536], the cast first rotates the vector with a fixed random rotation
-// (QVec8Rotation), which spreads outlier dimensions over all of them, and the codes hold the rotated vector; a cast
-// back un-rotates. Distances do not change under the rotation, so they rotate the query instead. Distances take the
-// norms from squared_norm and compute only a dot product with the codes; code_sum makes the dot product of two QVEC8
-// vectors an integer dot product of their codes. DuckIR stores QVEC8 columns uncompressed (see QVec8Type::Register), so
-// that a fetched row is a copy of its record.
+// record of it (PDX::LVQ8RecordHeader, then the N codes), so that DuckIR and PDX share one layout. A cast gives every
+// row its own base and step (the minimum and the range / 255 of its values), so a vector always gets the same codes.
+// When N is a multiple of 32 in [64, 65536], the cast first rotates the vector with a fixed random rotation (see
+// QVec8Codec), which spreads outlier dimensions over all of them; a cast back un-rotates. Distances do not change under
+// the rotation, so they rotate the query instead. DuckIR stores QVEC8 columns uncompressed (see QVec8Type::Register),
+// so that a fetched row is a copy of its record.
 struct QVec8Type {
 	static constexpr const char *NAME = "QVEC8";
-	static constexpr uint8_t MAX_CODE = 255;
+	//! PDX's int8 kernels sum products of codes into int32 lanes: they cannot overflow up to this many dimensions
+	static constexpr int64_t MAX_DIMENSIONS = 65536;
 
 	static LogicalType Get(idx_t num_dimensions);
 	static bool Is(const LogicalType &type);
 	//! The N of a QVEC8(N) type
 	static idx_t GetNumDimensions(const LogicalType &type);
-	//! The size of a QVEC8(N) value
-	static idx_t GetRecordSize(idx_t num_dimensions);
+	//! The record a QVEC8(num_dimensions) value holds; throws if it does not have the size of one
+	static const uint8_t *GetRecord(const string_t &value, idx_t num_dimensions);
 
 	static void Register(ExtensionLoader &loader);
 };
-
-inline uint8_t QuantizeToCode(const float value, const float base, const float inverse_step) {
-	const float code = std::nearbyint((value - base) * inverse_step);
-	if (!(code > 0)) {
-		return 0;
-	}
-	return code >= QVec8Type::MAX_CODE ? QVec8Type::MAX_CODE : static_cast<uint8_t>(code);
-}
-
-// inverse_step is 0 for step 0: every value then gets code 0, and decodes to base.
-inline float InverseStep(const float step) {
-	return step > 0 ? 1 / step : 0;
-}
-
-inline void DequantizeCodes(const float base, const float step, const uint8_t *codes, const idx_t num_dimensions,
-                            float *output) {
-	for (idx_t i = 0; i < num_dimensions; i++) {
-		output[i] = base + step * static_cast<float>(codes[i]);
-	}
-}
 
 // The N of an indexable column: FLOAT[N] or QVEC8(N)
 inline idx_t GetEmbeddingDimensions(const LogicalType &type) {
 	return QVec8Type::Is(type) ? QVec8Type::GetNumDimensions(type) : ArrayType::GetSize(type);
 }
 
-// The fixed random rotation of QVEC8(N), for N a multiple of 32 in [64, 65536]: a fast Walsh-Hadamard block rotation
-// (SuperKMeans' FhtBlockRotator), O(N log N) per vector. Stored codes depend on it, so its signs come from a fixed
-// generator here, the same on every platform, and must never change.
-class QVec8Rotation {
+// Turns FLOAT[N] vectors into QVEC8(N) records and back. For N a multiple of 32 in [64, 65536] it rotates them with a
+// fast Walsh-Hadamard block rotation (SuperKMeans' FhtBlockRotator), O(N log N) per vector. Stored codes depend on it,
+// so its signs come from a fixed generator, the same on every platform, and must never change.
+class QVec8Codec {
 public:
-	//! Whether QVEC8(num_dimensions) is rotated
-	static bool IsRotated(idx_t num_dimensions);
-	//! Null if QVEC8(num_dimensions) is not rotated
-	static unique_ptr<QVec8Rotation> Create(idx_t num_dimensions);
-	~QVec8Rotation();
+	explicit QVec8Codec(idx_t num_dimensions);
+	~QVec8Codec();
 
-	//! input and output are the same buffer or do not overlap
-	void Rotate(const float *input, float *output) const;
-	void Unrotate(const float *input, float *output) const;
+	//! Writes the record of `vector`
+	void Encode(const float *vector, uint8_t *record);
+	//! Writes the N floats of `record`, un-rotated
+	void Decode(const uint8_t *record, float *output) const;
+	//! Writes `vector` in the codes' rotation; input and output are the same buffer or do not overlap
+	void Rotate(const float *vector, float *output) const;
+
+	const idx_t num_dimensions;
 
 private:
-	explicit QVec8Rotation(idx_t num_dimensions);
-	struct Rotator;
-	std::unique_ptr<Rotator> rotator;
-};
-
-// One QVEC8 row: dimension i is base + step * codes[i], squared_norm the squared norm of those values, and code_sum the
-// sum of the codes
-struct QVec8Row {
-	float base;
-	float step;
-	float squared_norm;
-	int32_t code_sum;
-	const uint8_t *codes;
-
-	//! Reads the QVEC8(num_dimensions) value `record`, which must be a record of that size
-	static QVec8Row Read(const string_t &record, idx_t num_dimensions);
+	const PDX::LVQQuantizer<8> quantizer;
+	//! Null when N is not rotated
+	std::unique_ptr<skmeans::FhtBlockRotator> rotator;
+	unsafe_unique_array<float> rotated;
 };
 
 // Reads the rows of a QVEC8(N) vector
@@ -98,17 +70,16 @@ class QVec8VectorReader {
 public:
 	explicit QVec8VectorReader(Vector &vector);
 
+	//! Row `row`'s record, or null if the row is NULL
+	const uint8_t *GetRecord(idx_t row) const;
 	//! Writes row `row`'s N floats to `output`, un-rotated. False if the row is NULL.
 	bool Dequantize(idx_t row, float *output) const;
-	//! Points `output` at row `row`'s fields. False if the row is NULL.
-	bool GetRow(idx_t row, QVec8Row &output) const;
 
-	const idx_t num_dimensions;
+	const QVec8Codec codec;
 
 private:
 	UnifiedVectorFormat format;
 	const string_t *records;
-	unique_ptr<QVec8Rotation> rotation;
 };
 
 } // namespace duckdb

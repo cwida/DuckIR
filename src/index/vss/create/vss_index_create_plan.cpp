@@ -46,16 +46,8 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 	}
 
 	VSSIndexOptions::Validate(create_index.info->options, arr_dims);
-	const auto lean = create_index.info->options.find(VSSIndexOptions::LEAN);
-	if (lean != create_index.info->options.end() && lean->second.GetValue<bool>()) {
-		const auto quantization = create_index.info->options.find(VSSIndexOptions::QUANTIZATION);
-		if (!QVec8Type::Is(arr_type) || arr_dims < PDX::SAQ_MIN_DIMENSIONS ||
-		    (quantization != create_index.info->options.end() &&
-		     !StringUtil::CIEquals(quantization->second.ToString(), "u4"))) {
-			throw BinderException("DuckIR VSS index option 'lean' needs quantization 'u4' on a QVEC8(N) column with "
-			                      "N at least %d",
-			                      PDX::SAQ_MIN_DIMENSIONS);
-		}
+	if (VSSIndexOptions::Parse(create_index.info->options).lean && !QVec8Type::Is(arr_type)) {
+		throw BinderException("DuckIR VSS index quantization 'u2' needs a QVEC8(N) column");
 	}
 
 	// Projection to execute expressions on the key columns

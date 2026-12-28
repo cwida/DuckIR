@@ -897,12 +897,10 @@ public:
 
 		if (QVec8Type::Is(query.type())) {
 			const auto &record = StringValue::Get(query);
-			const auto row =
-			    QVec8Row::Read(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions);
-			DequantizeCodes(row.base, row.step, row.codes, num_dimensions, query_embedding.get());
-			if (const auto rotation = QVec8Rotation::Create(num_dimensions)) {
-				rotation->Unrotate(query_embedding.get(), query_embedding.get());
-			}
+			QVec8Codec(num_dimensions)
+			    .Decode(
+			        QVec8Type::GetRecord(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions),
+			        query_embedding.get());
 		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);
