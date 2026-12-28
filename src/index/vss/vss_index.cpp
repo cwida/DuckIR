@@ -758,17 +758,25 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 		if (!row_group.needs_reencoding || !TryGetPhysicalRowGroup(table, row_group.row_start, bounds)) {
 			continue;
 		}
+		// After a failed re-encoding, the row group can have reopened or lost all its rows
+		if (!IsClosedRowGroup(table, bounds) || IsEmptyRowGroup(row_group_idx)) {
+			continue;
+		}
 		try {
 			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
 			auto sink_state = InitializeIndexSinkState(context, sink_input);
 			ScanAndSinkRows(table, {{bounds.row_start, bounds.row_start + static_cast<row_t>(bounds.count)}},
 			                *sink_state, rows_returned, /*all_committed=*/true);
 			const auto &state = sink_state->Cast<VSSIndexSinkState>();
+			// A commit changed the rows during this sync, so the next one tries again
+			if (state.count != row_group.index->GetNumEmbeddings()) {
+				continue;
+			}
 			wrapper.ReencodeRowGroupAroundLeafCentroids(row_group_idx, state.row_ids.get(), state.embeddings,
 			                                            state.count, storage_reader.get(), buffer_manager,
 			                                            state.executor.get());
 		} catch (std::exception &) {
-			// The index stays correct, and the next sync tries again (e.g., a commit since this sync changed its rows)
+			// The index stays correct, and the next sync tries again (e.g., out of memory)
 		}
 	}
 }
