@@ -749,7 +749,7 @@ void VSSIndex::FinishSync(ClientContext &context, DataTable &table) {
 	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
-	if (vss_wrapper->GetQuantization() == PDX::Quantization::SAQ) {
+	if (vss_wrapper->options.quantization == PDX::Quantization::SAQ) {
 		ReencodeClosedRowGroups(context, table);
 	}
 	// Page closed mirrors without append headroom. The open one stays on the heap.
