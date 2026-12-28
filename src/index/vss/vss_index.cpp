@@ -703,6 +703,11 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 				row_group_idx = optional_idx();
 				sink_state.reset();
 				RebuildRowGroup(context, table, bounds);
+				// The rebuild also indexes rows of commits still in flight, which searches must not see yet.
+				// We remove those rows here, and a later sync indexes them once their commit finishes.
+				DeleteStaleRowIds(still_unindexed);
+				const lock_guard<mutex> staging(commit_staging_lock);
+				DeleteStaleRowIds(staged_row_ranges);
 				continue;
 			}
 			// The scanned rows are appended to the mirror if it exists. Otherwise, the scanned rows build a new mirror.
