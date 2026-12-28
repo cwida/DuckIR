@@ -41,7 +41,7 @@ idx_t QVec8Type::GetNumDimensions(const LogicalType &type) {
 }
 
 const uint8_t *QVec8Type::GetRecord(const string_t &value, const idx_t num_dimensions) {
-	const auto record_size = PDX::LVQ8RecordHeader::GetRecordSizeInBytes(num_dimensions);
+	const auto record_size = GetRecordSize(num_dimensions);
 	if (value.GetSize() != record_size) {
 		throw InvalidInputException("A %s(%llu) holds %llu bytes, not %llu", NAME, num_dimensions, record_size,
 		                            value.GetSize());
@@ -92,12 +92,12 @@ void QVec8Codec::Encode(const float *vector, uint8_t *record) {
 		rotator->Rotate(vector, rotated.get(), 1);
 		vector = rotated.get();
 	}
-	quantizer.QuantizeEmbeddingToRecord(vector, record);
+	const auto params = quantizer.QuantizeEmbedding(vector, record + sizeof(PDX::LVQParams));
+	memcpy(record, &params, sizeof(PDX::LVQParams));
 }
 
 void QVec8Codec::Decode(const uint8_t *record, float *output) const {
-	quantizer.DequantizeEmbedding(PDX::LVQ8RecordHeader::GetCodes(record), PDX::LVQ8RecordHeader::Read(record).params,
-	                              output);
+	quantizer.DequantizeEmbedding(QVec8Type::GetCodes(record), QVec8Type::GetParams(record), output);
 	if (rotator) {
 		rotator->Unrotate(output, output, 1);
 	}
@@ -139,9 +139,9 @@ bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
 
 static LogicalType BindQVec8Type(BindLogicalTypeInput &input) {
 	const auto num_dimensions = input.modifiers[0].GetValue().GetValue<int64_t>();
-	if (num_dimensions < 1 || num_dimensions > QVec8Type::MAX_DIMENSIONS) {
-		throw BinderException(input.GetLocation(0), "%s dimensions must be between 1 and %lld", QVec8Type::NAME,
-		                      QVec8Type::MAX_DIMENSIONS);
+	if (num_dimensions < 1 || static_cast<idx_t>(num_dimensions) > ArrayType::MAX_ARRAY_SIZE) {
+		throw BinderException(input.GetLocation(0), "%s dimensions must be between 1 and %llu", QVec8Type::NAME,
+		                      ArrayType::MAX_ARRAY_SIZE);
 	}
 	return QVec8Type::Get(static_cast<idx_t>(num_dimensions));
 }
@@ -176,11 +176,11 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 				error = "the array has a NaN or infinite element";
 			}
 		}
-		auto record = StringVector::EmptyString(result, PDX::LVQ8RecordHeader::GetRecordSizeInBytes(num_dimensions));
+		auto record = StringVector::EmptyString(result, QVec8Type::GetRecordSize(num_dimensions));
 		const auto record_data = data_ptr_cast(record.GetDataWriteable());
 		if (!error) {
 			codec.Encode(row_values, record_data);
-			if (!std::isfinite(PDX::LVQ8RecordHeader::Read(record_data).params.quantization_step)) {
+			if (!std::isfinite(QVec8Type::GetParams(record_data).quantization_step)) {
 				error = "the range of the values is too large for FLOAT";
 			}
 		}
@@ -240,7 +240,7 @@ static BoundCastInfo BindFromQVec8Cast(BindCastInput &input, const LogicalType &
 
 // A BLOB becomes a QVEC8(N) as is, if it has the size of one
 static bool CheckRecordCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	const auto record_size = PDX::LVQ8RecordHeader::GetRecordSizeInBytes(QVec8Type::GetNumDimensions(result.GetType()));
+	const auto record_size = QVec8Type::GetRecordSize(QVec8Type::GetNumDimensions(result.GetType()));
 	UnifiedVectorFormat format;
 	source.ToUnifiedFormat(format);
 	const auto blobs = UnifiedVectorFormat::GetData<string_t>(format);

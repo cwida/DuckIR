@@ -478,9 +478,9 @@ public:
 		auto saq_query = make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model);
 		if (vss_wrapper->lean_source) {
 			const auto &codec = vss_wrapper->lean_source->codec;
-			auto fetched_rows_query = make_uniq_array<float>(codec.num_dimensions);
+			auto fetched_rows_query = make_unsafe_uniq_array<float>(codec.num_dimensions);
 			codec.Rotate(normalized_query, fetched_rows_query.get());
-			saq_query->SetFetchedRowsQuery(std::move(fetched_rows_query));
+			saq_query->SetFetchedRowsQuery(fetched_rows_query.get());
 		}
 		return saq_query;
 	}

@@ -54,7 +54,7 @@ void VSSLeanSource::ForEachRecord(const ROW_ID *row_ids, const idx_t count, ROW_
 
 void VSSLeanSource::FetchRows(const uint32_t *row_ids, const size_t count, const RowFunction &row) {
 	ForEachRecord(row_ids, count, [&](const idx_t i, const uint8_t *record) {
-		row(i, PDX::LVQ8RecordHeader::Read(record).params, PDX::LVQ8RecordHeader::GetCodes(record));
+		row(i, QVec8Type::GetParams(record), QVec8Type::GetCodes(record));
 	});
 }
 

@@ -15,8 +15,8 @@ class DataChunk;
 class DataTable;
 
 // Lean mode (quantization 'u2'): an SAQ index on a QVEC8 column at LEAN_SAQ_BITS_PER_DIMENSION, which codes only a
-// prefix of the dimensions. PDX ranks the rows that survive the prefix on their QVEC8 values, PDX's LVQ8 records,
-// which this source fetches from the table.
+// prefix of the dimensions. PDX ranks the rows that survive the prefix on their QVEC8 values (LVQ8 parameters and
+// codes), which this source fetches from the table.
 class VSSLeanSource : public PDX::IRowSource {
 public:
 	// 6, 4, 2 and 1 bits on a sixth of the dimensions each, and none on the rest (PDX's prefix plan)

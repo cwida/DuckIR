@@ -4,20 +4,20 @@ Status: prototype (`WITH (quantization = 'u2')`). It needs PDX's stored SAQ pref
 
 ## Summary
 
-A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions: 6, 4, 2 and 1 bits on a sixth of them each, in chunks of 64 (the first three shares rounded down, the last up), and stores none of the rest, about 2.17 bits per dimension. On Cohere's 768 dimensions that is 128 dimensions at each width and nothing on the last 256. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds PDX's LVQ8 record of each row, and PDX computes their distances with its LVQ8 kernel. DuckIR does the fetching and PDX does the distances.
+A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan codes a prefix of the dimensions: 6, 4, 2 and 1 bits on a sixth of them each, in chunks of 64 (the first three shares rounded down, the last up), and stores none of the rest, about 2.17 bits per dimension. On Cohere's 768 dimensions that is 128 dimensions at each width and nothing on the last 256. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds each row's LVQ8 parameters and codes, and PDX computes their distances with its LVQ8 kernel for an int8 query: every calculation is 8-bit. DuckIR does the fetching and PDX does the distances.
 
 ## Search
 
 1. **Rank clusters** by centroid distance, as today.
 2. **Prune** a probed cluster with the coded prefix in SAQ's chunk loop (`SAQPrune`), which stops at the last stored chunk.
-3. **Fetch the survivors** through `PDX::IRowSource::FetchRows`, which `VSSLeanSource` implements and DuckIR sets on each row group's index after a build or a load (`PrepareForSearches`). It hands PDX each row's LVQ8 parameters and codes; PDX computes the distance with `LVQQuantizer<8>::ComputeL2SQ` and merges it into the heap.
+3. **Fetch the survivors** through `PDX::IRowSource::FetchRows`, which `VSSLeanSource` implements and DuckIR sets on each row group's index after a build or a load (`PrepareForSearches`). It hands PDX each row's LVQ8 parameters and codes; PDX computes the distance with `LVQQuantizer<8>::ComputeL2SQWithInt8Query` and merges it into the heap.
 4. **Heap not yet full:** every row survives the +inf threshold, so PDX fetches the k rows with the best estimates first, which fills the heap, and keeps only the others below its k-th distance plus the last stored chunk's margin.
 
-The query for the fetched rows is the query in QVEC8's rotation, normalized for cosine, set once per query on PDX's shared `SAQQuery` (`SetFetchedRowsQuery`, from `VSSIndex::CreateSAQQuery`).
+The query for the fetched rows is the query in QVEC8's rotation, normalized for cosine, which PDX's shared `SAQQuery` quantizes to int8 once per query (`SetFetchedRowsQuery`, from `VSSIndex::CreateSAQQuery`).
 
 ## Reading rows (`VSSLeanSource`)
 
-- **Records:** DuckDB's `RowGroupCollection::Fetch` of the QVEC8 column, with `FORCE_FETCH` as of all committed transactions: deleted rows included, in the order asked. QVEC8 columns are stored uncompressed, so a fetched row is a copy of its record (340 to 610 ns per row in a microbenchmark, against 790 to 840 ns under DuckDB's default DICT_FSST).
+- **Records:** DuckDB's `RowGroupCollection::Fetch` of the QVEC8 column, with `FORCE_FETCH` as of all committed transactions: deleted rows included, in the order asked. QVEC8 columns are stored uncompressed, so a fetched row is a copy of its value (340 to 610 ns per row in a microbenchmark, against 790 to 840 ns under DuckDB's default DICT_FSST).
 - **Row fetch, not range scan:** on Cohere a fetch costs about 0.5 µs per row; a range scan of the vectors that hold the rows costs 25 to 30 µs per touched vector of 2,048 rows.
 - **Why this is safe:** an indexed QVEC8 value never changes in place. DuckDB makes an UPDATE of an indexed column a delete and an insert, and a checkpoint keeps row ids while the table has an index that is not an ART (`VacuumIndexStrategy::KEEP_ROW_IDS`). Searches apply each reader's snapshot before ranking.
 

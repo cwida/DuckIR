@@ -14,24 +14,33 @@ class FhtBlockRotator;
 
 namespace duckdb {
 
-// QVEC8(N): an embedding of N dimensions, linearly quantized to one byte per dimension: a BLOB that holds PDX's LVQ8
-// record of it (PDX::LVQ8RecordHeader, then the N codes), so that DuckIR and PDX share one layout. A cast gives every
-// row its own base and step (the minimum and the range / 255 of its values), so a vector always gets the same codes.
-// When N is a multiple of 32 in [64, 65536], the cast first rotates the vector with a fixed random rotation (see
+// QVEC8(N): an embedding of N dimensions, linearly quantized to one byte per dimension as in PDX's LVQ8: a BLOB that
+// holds its PDX::LVQParams (base, step and the squared norm of the decoded values), then its N codes. A cast gives
+// every row its own base and step (the minimum and the range / 255 of its values), so a vector always gets the same
+// codes. When N is a multiple of 32 in [64, 65536], the cast first rotates the vector with a fixed random rotation (see
 // QVec8Codec), which spreads outlier dimensions over all of them; a cast back un-rotates. Distances do not change under
 // the rotation, so they rotate the query instead. DuckIR stores QVEC8 columns uncompressed (see QVec8Type::Register),
 // so that a fetched row is a copy of its record.
 struct QVec8Type {
 	static constexpr const char *NAME = "QVEC8";
-	//! PDX's int8 kernels sum products of codes into int32 lanes: they cannot overflow up to this many dimensions
-	static constexpr int64_t MAX_DIMENSIONS = 65536;
 
 	static LogicalType Get(idx_t num_dimensions);
 	static bool Is(const LogicalType &type);
 	//! The N of a QVEC8(N) type
 	static idx_t GetNumDimensions(const LogicalType &type);
+	static idx_t GetRecordSize(idx_t num_dimensions) {
+		return sizeof(PDX::LVQParams) + num_dimensions;
+	}
 	//! The record a QVEC8(num_dimensions) value holds; throws if it does not have the size of one
 	static const uint8_t *GetRecord(const string_t &value, idx_t num_dimensions);
+	static PDX::LVQParams GetParams(const uint8_t *record) {
+		PDX::LVQParams params;
+		memcpy(&params, record, sizeof(PDX::LVQParams));
+		return params;
+	}
+	static const uint8_t *GetCodes(const uint8_t *record) {
+		return record + sizeof(PDX::LVQParams);
+	}
 
 	static void Register(ExtensionLoader &loader);
 };
