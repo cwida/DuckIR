@@ -19,7 +19,7 @@ class DataTable;
 // codes), which this source fetches from the table.
 class VSSLeanSource : public PDX::IRowSource {
 public:
-	// 6, 4, 2 and 1 bits on a sixth of the dimensions each, and none on the rest (PDX's prefix plan)
+	// a prefix of the dimensions, e.g. 6, 4, 2 and 1 bits on 128 each of 768, and none on the rest (PDX's plan)
 	static constexpr uint32_t LEAN_SAQ_BITS_PER_DIMENSION = 2;
 
 	VSSLeanSource(Allocator &allocator, StorageIndex column, idx_t num_dimensions);

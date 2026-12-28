@@ -34,7 +34,7 @@ include(FetchContent)
 FetchContent_Declare(
   pdx
   GIT_REPOSITORY https://github.com/cwida/pdx.git
-  GIT_TAG 656a98676aeefb8b55916d2dcd8143e22fbcd2a6)
+  GIT_TAG 751f4b1a931d4c2b04e89da0b234e521073b8c18)
 FetchContent_MakeAvailable(pdx)
 
 # DuckDB's debug flags (-Werror=vla) reach cpuinfo, whose Linux sources declare
