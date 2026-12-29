@@ -565,6 +565,36 @@ void VSSIndex::ReconcileRowGroup(const row_t start, const row_t end, const row_t
 	DispatchWrapper([&](auto &wrapper) { wrapper.ReconcileRowGroup(start, end, row_ids, count, stage); });
 }
 
+void VSSIndex::RebuildStaleRowGroups(ClientContext &context, DataTable &table) {
+	for (const auto &stale : FindStaleRowGroups(table)) {
+		RemoveRowGroupsOverlapping(stale.row_start, stale.row_start + static_cast<row_t>(stale.count));
+		VSSRowGroupBounds bounds;
+		if (TryGetPhysicalRowGroup(table, stale.row_start, bounds)) {
+			RebuildRowGroup(context, table, bounds);
+		}
+	}
+}
+
+void VSSIndex::RebuildRowGroup(ClientContext &context, DataTable &table, const VSSRowGroupBounds &bounds) {
+	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	const row_t bounds_end = bounds.row_start + static_cast<row_t>(bounds.count);
+	std::vector<idx_t> rows_returned;
+	try {
+		const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
+		auto sink_state = InitializeIndexSinkState(context, sink_input);
+		// As of every commit: a DELETE in flight already removed some of these rows from the index. The rows of an
+		// INSERT in flight it brings are in the inbox, whose ids the next DeleteStaleRowIds evicts.
+		ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned, /*all_committed=*/true);
+		BuildRowGroupIndex(*sink_state, table);
+	} catch (...) {
+		// A failed rebuild leaves no mirror, and its rows staged: the next sync builds them.
+		RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
+		StageUnindexedRange(unindexed_row_ranges, {bounds.row_start, bounds_end});
+		has_unindexed_rows = true;
+		throw;
+	}
+}
+
 void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	auto _lock = rwlock.GetExclusiveLock();
 
@@ -581,30 +611,8 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 
 	// Row groups a checkpoint merged or dropped: their mirrors go, and the ones still in the table are rebuilt.
+	RebuildStaleRowGroups(context, table);
 	std::vector<idx_t> rows_returned;
-	for (const auto &stale : FindStaleRowGroups(table)) {
-		RemoveRowGroupsOverlapping(stale.row_start, stale.row_start + static_cast<row_t>(stale.count));
-		VSSRowGroupBounds bounds;
-		if (!TryGetPhysicalRowGroup(table, stale.row_start, bounds)) {
-			continue;
-		}
-		const row_t bounds_end = bounds.row_start + static_cast<row_t>(bounds.count);
-		try {
-			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
-			auto sink_state = InitializeIndexSinkState(context, sink_input);
-			// As of every commit: a DELETE in flight already removed some of these rows from the index. The rows of an
-			// INSERT in flight it brings are in the inbox, whose ids DeleteStaleRowIds evicts later in this sync.
-			ScanAndSinkRows(table, {{bounds.row_start, bounds_end}}, *sink_state, rows_returned,
-			                /*all_committed=*/true);
-			BuildRowGroupIndex(*sink_state, table);
-		} catch (...) {
-			// A failed rebuild leaves no mirror, and its rows staged: the next sync builds them.
-			RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
-			StageUnindexedRange(unindexed_row_ranges, {bounds.row_start, bounds_end});
-			has_unindexed_rows = true;
-			throw;
-		}
-	}
 
 	// The first query after the first index bind or CREATE INDEX, or after a change the index could not take (a merge
 	// that ran out of memory, a failed Insert or Delete). Taken before the reconcile: a request meanwhile stays set.
@@ -689,6 +697,19 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 				RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
 				row_group_idx = optional_idx();
 			}
+			// A mirror that cannot perform proper maintenance is rebuilt from the table, the scanned rows included
+			if (row_group_idx.IsValid() && GetRowGroupIndex(row_group_idx.GetIndex()).HasCodesAroundLeafCentroids()) {
+				RemoveRowGroupsOverlapping(bounds.row_start, bounds_end);
+				row_group_idx = optional_idx();
+				sink_state.reset();
+				RebuildRowGroup(context, table, bounds);
+				// The rebuild also indexes rows of commits still in flight, which searches must not see yet.
+				// We remove those rows here, and a later sync indexes them once their commit finishes.
+				DeleteStaleRowIds(still_unindexed);
+				const lock_guard<mutex> staging(commit_staging_lock);
+				DeleteStaleRowIds(staged_row_ranges);
+				continue;
+			}
 			// The scanned rows are appended to the mirror if it exists. Otherwise, the scanned rows build a new mirror.
 			if (row_group_idx.IsValid()) {
 				AppendToRowGroupIndex(*sink_state, row_group_idx.GetIndex());
@@ -717,7 +738,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
 	}
 
-	FinishSync(table);
+	FinishSync(context, table);
 
 	// After a sync, the self-managed size of the index can differ from the reserved memory. Reserving the difference
 	// makes the two equal again. A negative difference frees memory that the index no longer uses.
@@ -725,7 +746,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	UpdateReservedMemory(self_managed_bytes - static_cast<int64_t>(reserved_memory_bytes.load()));
 }
 
-void VSSIndex::FinishSync(DataTable &table) {
+void VSSIndex::FinishSync(ClientContext &context, DataTable &table) {
 	const auto is_closed = [&](const row_t row_start) {
 		VSSRowGroupBounds row_group;
 		return TryGetPhysicalRowGroup(table, row_start, row_group) && IsClosedRowGroup(table, row_group);
@@ -733,9 +754,45 @@ void VSSIndex::FinishSync(DataTable &table) {
 	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
+	if (vss_wrapper->options.quantization == PDX::Quantization::SAQ) {
+		ReencodeClosedRowGroups(context, table);
+	}
 	// Page closed mirrors without append headroom. The open one stays on the heap.
 	if (enable_cluster_paging) {
 		WriteTemporaryChains();
+	}
+}
+
+void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table) {
+	auto &wrapper = *static_cast<VSSWrapperSAQ *>(vss_wrapper.get());
+	const auto num_threads = static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	std::vector<idx_t> rows_returned;
+	for (idx_t row_group_idx = 0; row_group_idx < wrapper.GetNumRowGroups(); row_group_idx++) {
+		const auto &row_group = wrapper.GetRowGroup(row_group_idx);
+		VSSRowGroupBounds bounds;
+		if (!row_group.needs_reencoding || !TryGetPhysicalRowGroup(table, row_group.row_start, bounds)) {
+			continue;
+		}
+		// After a failed re-encoding, the row group can have reopened or lost all its rows
+		if (!row_group.is_closed || !IsClosedRowGroup(table, bounds) || IsEmptyRowGroup(row_group_idx)) {
+			continue;
+		}
+		try {
+			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
+			auto sink_state = InitializeIndexSinkState(context, sink_input);
+			ScanAndSinkRows(table, {{bounds.row_start, bounds.row_start + static_cast<row_t>(bounds.count)}},
+			                *sink_state, rows_returned, /*all_committed=*/true);
+			const auto &state = sink_state->Cast<VSSIndexSinkState>();
+			// A commit changed the rows during this sync, so the next one tries again
+			if (state.count != row_group.index->GetNumEmbeddings()) {
+				continue;
+			}
+			wrapper.ReencodeRowGroupAroundLeafCentroids(row_group_idx, state.row_ids.get(), state.embeddings,
+			                                            state.count, storage_reader.get(), buffer_manager,
+			                                            state.executor.get());
+		} catch (std::exception &) {
+			// The index stays correct, and the next sync tries again (e.g., out of memory)
+		}
 	}
 }
 
@@ -1081,6 +1138,12 @@ unique_ptr<VSSIndexStats> VSSIndex::GetStats(const ClientContext &context) const
 		result->cluster_sketch_cache_misses = static_cast<int64_t>(counters.cluster_sketch_cache_misses.load());
 		result->cluster_sketch_bytes_fetched = static_cast<int64_t>(counters.cluster_sketch_bytes_fetched.load());
 		result->blocks_read = static_cast<int64_t>(counters.blocks_read.load());
+	}
+	result->leaf_coded_row_groups = 0;
+	for (idx_t row_group_idx = 0; row_group_idx < GetNumRowGroups(); row_group_idx++) {
+		if (GetRowGroupIndex(row_group_idx).HasCodesAroundLeafCentroids()) {
+			result->leaf_coded_row_groups++;
+		}
 	}
 
 	return result;
