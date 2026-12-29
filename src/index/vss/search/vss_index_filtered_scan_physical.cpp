@@ -20,13 +20,6 @@
 
 namespace duckdb {
 
-PhysicalVSSIndexFilteredScan::PhysicalVSSIndexFilteredScan(PhysicalPlan &physical_plan, vector<LogicalType> types,
-                                                           unique_ptr<VSSIndexPhysicalScanBindData> bind_data,
-                                                           vector<ColumnIndex> column_ids, idx_t estimated_cardinality)
-    : PhysicalOperator(physical_plan, PhysicalVSSIndexFilteredScan::TYPE, std::move(types), estimated_cardinality),
-      bind_data(std::move(bind_data)), column_ids(std::move(column_ids)) {
-}
-
 // ------------------------------
 // Sink: State, and Sink and Combine methods.
 // ------------------------------
@@ -34,7 +27,7 @@ PhysicalVSSIndexFilteredScan::PhysicalVSSIndexFilteredScan(PhysicalPlan &physica
 class PhysicalFilteredScanGlobalSinkState : public GlobalSinkState {
 public:
 	PhysicalFilteredScanGlobalSinkState(ClientContext &context, const PhysicalVSSIndexFilteredScan &op,
-	                                    const VSSIndexPhysicalScanBindData &bind_data)
+	                                    const VSSIndexScanBindData &bind_data)
 	    : context(context), op(op), bind_data(bind_data), limit(bind_data.limit),
 	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
 	      vss_row_ids(nullptr) {
@@ -80,7 +73,7 @@ public:
 
 	const ClientContext &context;
 	const PhysicalVSSIndexFilteredScan &op;
-	const VSSIndexPhysicalScanBindData &bind_data;
+	const VSSIndexScanBindData &bind_data;
 	// The limit (the K in KNN search).
 	const idx_t limit;
 	optional_ptr<VSSIndex> index;
@@ -457,7 +450,7 @@ void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipelin
 
 class PhysicalFilteredScanGlobalSourceState : public GlobalSourceState {
 public:
-	PhysicalFilteredScanGlobalSourceState(ClientContext &context, const VSSIndexPhysicalScanBindData &bind_data,
+	PhysicalFilteredScanGlobalSourceState(ClientContext &context, const VSSIndexScanBindData &bind_data,
 	                                      const vector<ColumnIndex> &operator_column_ids) {
 		// Set up column IDs for fetching data from storage.
 		column_ids.reserve(operator_column_ids.size());
@@ -479,13 +472,6 @@ public:
 
 unique_ptr<GlobalSourceState> PhysicalVSSIndexFilteredScan::GetGlobalSourceState(ClientContext &context) const {
 	return make_uniq<PhysicalFilteredScanGlobalSourceState>(context, *bind_data, column_ids);
-}
-
-class PhysicalFilteredScanLocalSourceState : public LocalSourceState {};
-
-unique_ptr<LocalSourceState> PhysicalVSSIndexFilteredScan::GetLocalSourceState(ExecutionContext &context,
-                                                                               GlobalSourceState &gstate) const {
-	return make_uniq<PhysicalFilteredScanLocalSourceState>();
 }
 
 SourceResultType PhysicalVSSIndexFilteredScan::GetDataInternal(ExecutionContext &context, DataChunk &output_chunk,
@@ -518,21 +504,6 @@ SourceResultType PhysicalVSSIndexFilteredScan::GetDataInternal(ExecutionContext 
 	D_ASSERT(output_chunk.size() == num_results_to_emit);
 
 	return SourceResultType::HAVE_MORE_OUTPUT;
-}
-
-// Defines this operator's details shown in the query plan.
-InsertionOrderPreservingMap<string> PhysicalVSSIndexFilteredScan::ParamsToString() const {
-	// As of planning: EXPLAIN has no execution state, and the profiler calls this while the query holds the index.
-	const auto &index_info = bind_data->index_info;
-	InsertionOrderPreservingMap<string> result;
-	result["Table"] = bind_data->table.name.GetIdentifierName();
-	result["DuckIR VSS Index"] = index_info.name;
-	result["Projections"] = ColumnNamesToString(bind_data->table, column_ids);
-	result["Total Clusters"] = StringUtil::Format("%zu", index_info.total_num_clusters);
-	result["Row Groups"] = StringUtil::Format("%zu", index_info.num_row_groups);
-	SetEstimatedCardinality(result, estimated_cardinality);
-
-	return result;
 }
 
 } // namespace duckdb

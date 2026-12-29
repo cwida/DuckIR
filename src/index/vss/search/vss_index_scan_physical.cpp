@@ -172,15 +172,8 @@ public:
 	}
 };
 
-class VSSScanLocalSourceState : public LocalSourceState {};
-
 unique_ptr<GlobalSourceState> PhysicalVSSIndexScan::GetGlobalSourceState(ClientContext &context) const {
 	return make_uniq<VSSScanGlobalSourceState>(context, *this, *bind_data, column_ids);
-}
-
-unique_ptr<LocalSourceState> PhysicalVSSIndexScan::GetLocalSourceState(ExecutionContext &context,
-                                                                       GlobalSourceState &g_state) const {
-	return make_uniq<VSSScanLocalSourceState>();
 }
 
 SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context, DataChunk &output_chunk,

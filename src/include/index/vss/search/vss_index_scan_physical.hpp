@@ -39,8 +39,6 @@ public:
 
 	// Source interface
 	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;
-	unique_ptr<LocalSourceState> GetLocalSourceState(ExecutionContext &context,
-	                                                 GlobalSourceState &g_source) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override;
 	bool IsSource() const override {
@@ -53,7 +51,7 @@ public:
 		return OrderPreservationType::FIXED_ORDER;
 	}
 
-private:
+protected:
 	unique_ptr<VSSIndexScanBindData> bind_data;
 
 	// IDs of the columns to fetch from local storage for the (at most) top K
