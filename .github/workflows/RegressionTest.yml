@@ -144,6 +144,21 @@ jobs:
           done
           cat recall.csv
 
+      # test_runner.py has one client, so a script measures searches next to a writer, in the environments of the recall.
+      # The base and the PR take turns. The timeout turns a deadlock into a failed benchmark.
+      - name: Measure searches with concurrent clients
+        if: matrix.job.name == 'sift-search'
+        run: |
+          source .github/settings.env
+          log="runner-$REGRESSION_MICRO_N_THREADS.log"
+          for round in 1 2 3 4 5; do
+            for side in base pr; do
+              timeout 300 "venv-$side/bin/python" .github/regression/measure_concurrency.py sift "$side" \
+                "build/$side/release/repository/duckdb/linux_amd64/duckir.duckdb_extension" >> "$log" ||
+                echo "Failed to run benchmark benchmark/vss/sift/concurrent" >> "$log"
+            done
+          done
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -151,3 +166,4 @@ jobs:
           path: |
             runner-*.log
             recall.csv
+            latencies.csv

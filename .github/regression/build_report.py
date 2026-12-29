@@ -72,6 +72,9 @@ changes = [m['pr'] / m['base'] - 1 for m in medians.values()]
 # but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
 groups = {}
 for (benchmark, threads), m in medians.items():
+    # No gate for concurrent clients until their noise on the CI runners is known.
+    if '/concurrent/' in benchmark:
+        continue
     group = groups.setdefault((os.path.dirname(benchmark), threads), {'base': [], 'pr': []})
     for side in ('base', 'pr'):
         group[side].append(m[side])

@@ -61,7 +61,8 @@ svg text.folder { font-weight: 600; fill: var(--text); }
 svg tspan.dataset { font-weight: 400; fill: var(--muted); }
 svg text.slower { fill: var(--slower); }
 svg text.faster { fill: var(--faster); }
-#tooltip { position: fixed; pointer-events: none; display: none; background: #fff; border: 1px solid var(--border);
+#tooltip { position: fixed; pointer-events: none; display: none; max-width: 440px; white-space: pre-line;
+  background: #fff; border: 1px solid var(--border);
   border-radius: 6px; padding: 4px 8px; font-size: 13px; }
 </style>
 </head>
@@ -83,7 +84,8 @@ const NOISE = 0.03, LIMIT = 0.10;
 // Recall changes are absolute: a drop of 0.5 points fails the check. Identical builds differ by less than 0.1 points.
 const RECALL_LIMIT = 0.005;
 // A folder at one thread count fails the gate when the geomean of its medians rises by LIMIT: test_runner.py's own gate,
-// but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
+// but per folder, on all runs instead of the initial ones, and without its 50 ms limit. No gate for vss/concurrent until
+// its noise on the CI runners is known.
 // The five ranges of the relative change, which together hold every benchmark.
 // color: of its bars and dots; alert: its count is coloured too.
 const RANGES = [
@@ -108,13 +110,26 @@ const median = values => {
 };
 const geomean = values => Math.exp(values.reduce((sum, v) => sum + Math.log(v), 0) / values.length);
 const sign = (v, zero) => v > zero ? '+' : v < -zero ? '−' : '';
-const fmtTime = seconds => seconds >= 1 ? `${seconds.toFixed(2)} s` : `${(seconds * 1000).toFixed(1)} ms`;
+const fmtTime = seconds => seconds >= 1 ? `${seconds.toFixed(2)} s` : `${(seconds * 1000).toFixed(seconds < 0.001 ? 3 : 1)} ms`;
 const fmtPercent = change => `${sign(change, 0.0005)}${Math.abs(change * 100).toFixed(1)}%`;
-const fmtDiff = seconds => `${sign(seconds, 0.00005)}${fmtTime(Math.abs(seconds))}`;
+const fmtDiff = seconds => `${sign(seconds, 0.0000005)}${fmtTime(Math.abs(seconds))}`;
 // The shown change of a benchmark, or of one run against the base median.
 const relative = () => state.diff === 'relative';
 const shown = (r, seconds = r.prMedian) => relative() ? seconds / r.baseMedian - 1 : seconds - r.baseMedian;
 const fmtShown = v => relative() ? fmtPercent(v) : fmtDiff(v);
+
+// The workloads of measure_concurrency.py, for the chart and the tooltips.
+const CONCURRENT = 'Clients that search and write at the same time, on one database. Hover over a name to see what they do.';
+const WORKLOADS = {
+  'vss/concurrent/search_only': '3 clients search at the same time. Nobody writes.',
+  'vss/concurrent/search_during_inserts': '3 clients search while a 4th inserts 10 rows per commit, 50 commits per second.',
+  'vss/concurrent/search_during_updates': '3 clients search while a 4th updates about 88 embeddings per commit, 50 commits per second.',
+  'vss/concurrent/search_after_own_write': '1 client searches in an open transaction that has inserted a row into another table.',
+};
+const SEARCHES = 'Each searching client sends one top-10 query after another, without pauses, for 5 seconds. The time is the median '
+  + 'of one query. Table of 90,000 rows, u8 index, 4 threads shared by all clients.';
+const tip = r => `${r.dataset} ${r.name}: ${fmtTime(r.baseMedian)} → ${fmtTime(r.prMedian)}`
+  + (WORKLOADS[r.name] ? `\n${WORKLOADS[r.name]}\n${SEARCHES}` : '');
 
 // One result per (threads, benchmark), from the CSV rows: benchmark, threads, side, seconds. A failed benchmark has one
 // row with the side failed. A benchmark is judged on all its runs, the initial and the confirmation runs alike.
@@ -176,7 +191,7 @@ function renderOverview(rows) {
   const changed = rows.filter(r => r.range.color !== 'same').sort((a, b) => b.change - a.change);
   const failedRows = failed.filter(r => r.threads === state.threads);
   const gates = groupsOf(rows).map(g => ({ ...g, base: geomean(g.rows.map(r => r.baseMedian)),
-    pr: geomean(g.rows.map(r => r.prMedian)) })).filter(g => g.pr / g.base - 1 >= LIMIT);
+    pr: geomean(g.rows.map(r => r.prMedian)) })).filter(g => g.folder !== 'vss/concurrent' && g.pr / g.base - 1 >= LIMIT);
   document.getElementById('overview').innerHTML = `<div class="values">
     ${gates.length ? value('Failed gates', gates.length, `geomean ≥ +${LIMIT * 100}%`, 'slower') : ''}
     ${failedRows.length ? value('Failed', failedRows.length, 'see the job logs', 'slower') : ''}
@@ -194,7 +209,7 @@ function renderOverview(rows) {
     </table>` : ''}
     ${changed.length ? `<h3>Outside ±${NOISE * 100}%</h3><table>
       <tr><th>Dataset</th><th class="left">Benchmark</th><th>Base</th><th>PR</th><th>Change</th></tr>
-      ${changed.map(r => `<tr><td>${r.dataset}</td><td class="mono left">${r.name}</td><td>${fmtTime(r.baseMedian)}</td><td>${fmtTime(r.prMedian)}</td>
+      ${changed.map(r => `<tr data-tip="${tip(r)}"><td>${r.dataset}</td><td class="mono left">${r.name}</td><td>${fmtTime(r.baseMedian)}</td><td>${fmtTime(r.prMedian)}</td>
         <td class="change ${r.range.color}">${fmtShown(shown(r))}</td></tr>`).join('')}
     </table>` : ''}
     ${failedTable(failedRows)}`;
@@ -255,18 +270,19 @@ function renderChart(rows) {
   const dots = state.view === 'dots';
   const extent = rows.flatMap(r => dots ? [...r.base, ...r.pr].map(s => Math.abs(shown(r, s))) : [Math.abs(shown(r))]);
   const limit = Math.max(relative() ? LIMIT * 1.2 : 1e-6, ...extent) * 1.1;
-  const W = 900, left = 60, right = 60, top = 22, rowH = 30;
+  const W = 900, left = 170, right = 60, top = 22, rowH = 30;
   const x = v => left + (W - left - right) * (v + limit) / (2 * limit);
   const circles = (r, runs, y, color) => runs.map(s => `<circle cx="${x(shown(r, s))}" cy="${y}" r="3" fill="var(--${color})" fill-opacity=".6"/>`).join('');
   let y = top, marks = '';
   for (const group of groupsOf(rows)) {
     // The white background keeps the gridlines out of the folder's name.
     marks += `<rect width="${W}" y="${y}" height="${rowH}" fill="#fff"/>
-      <text class="folder" y="${y + 18}">${group.folder} <tspan class="dataset">${group.dataset}</tspan></text>`;
+      <text class="folder" y="${y + 18}">${group.folder} <tspan class="dataset">${group.dataset}
+        ${group.folder === 'vss/concurrent' ? ` · ${CONCURRENT}` : ''}</tspan></text>`;
     y += rowH;
     for (const r of group.rows) {
       const end = x(shown(r)), color = r.range.color;
-      marks += `<g data-tip="${r.dataset} ${r.name}: ${fmtTime(r.baseMedian)} → ${fmtTime(r.prMedian)}">
+      marks += `<g data-tip="${tip(r)}">
         <rect width="${W}" y="${y}" height="${rowH}" fill="transparent"/>
         <text class="name" y="${y + 19}">${r.quantization}</text>
         ${dots ? `${circles(r, r.base, y + 10, 'same')}${circles(r, r.pr, y + 21, color === 'same' ? 'text' : color)}
