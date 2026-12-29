@@ -84,8 +84,7 @@ const NOISE = 0.03, LIMIT = 0.10;
 // Recall changes are absolute: a drop of 0.5 points fails the check. Identical builds differ by less than 0.1 points.
 const RECALL_LIMIT = 0.005;
 // A folder at one thread count fails the gate when the geomean of its medians rises by LIMIT: test_runner.py's own gate,
-// but per folder, on all runs instead of the initial ones, and without its 50 ms limit. No gate for vss/concurrent until
-// its noise on the CI runners is known.
+// but per folder, on all runs instead of the initial ones, and without its 50 ms limit.
 // The five ranges of the relative change, which together hold every benchmark.
 // color: of its bars and dots; alert: its count is coloured too.
 const RANGES = [
@@ -191,7 +190,7 @@ function renderOverview(rows) {
   const changed = rows.filter(r => r.range.color !== 'same').sort((a, b) => b.change - a.change);
   const failedRows = failed.filter(r => r.threads === state.threads);
   const gates = groupsOf(rows).map(g => ({ ...g, base: geomean(g.rows.map(r => r.baseMedian)),
-    pr: geomean(g.rows.map(r => r.prMedian)) })).filter(g => g.folder !== 'vss/concurrent' && g.pr / g.base - 1 >= LIMIT);
+    pr: geomean(g.rows.map(r => r.prMedian)) })).filter(g => g.pr / g.base - 1 >= LIMIT);
   document.getElementById('overview').innerHTML = `<div class="values">
     ${gates.length ? value('Failed gates', gates.length, `geomean ≥ +${LIMIT * 100}%`, 'slower') : ''}
     ${failedRows.length ? value('Failed', failedRows.length, 'see the job logs', 'slower') : ''}
