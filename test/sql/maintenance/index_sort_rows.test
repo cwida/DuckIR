@@ -173,8 +173,10 @@ SELECT count(*), count(DISTINCT id), countif(payload IS DISTINCT FROM repeat(id:
 57384	57384	0	true
 
 # Uneven filtered chunks straddle buffer boundaries. Two workers must fill at least one buffer.
-# The vector and its ID must stay together, including in the remainders.
+# Cosine normalization must leave the stored vectors unchanged.
 statement ok
+DROP INDEX ir;
+CREATE INDEX ir ON ref USING DUCKIR_VSS (emb) WITH (metric = 'cosine', quantization = 'f32', seed = 1, sort_rows = true);
 INSERT INTO ref SELECT i + 8192, emb FROM inputs WHERE i % 3 <> 2;
 
 query IIII

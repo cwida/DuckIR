@@ -39,9 +39,10 @@ struct VSSSortRowsTarget {
 void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) {
 	const auto count = rows.size();
 	const auto &embeddings = rows.data[GetColumnIds()[0]];
-	// A selection makes Sink gather into its own buffer before normalizing cosine arrays in place.
-	const auto &sel = IsNormalized() && !QVec8Type::Is(embeddings.GetType()) ? *FlatVector::IncrementalSelectionVector()
-	                                                                         : SelectionVector();
+	// An explicit selection makes Sink copy cosine arrays before normalizing them in place.
+	const auto sel = IsNormalized() && !QVec8Type::Is(embeddings.GetType())
+	                     ? SelectionVector(idx_t(0), STANDARD_VECTOR_SIZE)
+	                     : SelectionVector();
 	// SAQ's rotation may not be fitted yet. Cluster normalized rows without SuperKMeans pruning in that case.
 	const bool rotate = GetOptions().quantization != PDX::SAQ;
 	auto sink = InitializeIndexSinkState(context, IndexSinkInput({0, count}, count, 1), rotate);
