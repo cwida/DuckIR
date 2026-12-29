@@ -111,14 +111,16 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				    "DuckIR VSS index 'seed' must be an integer between %d and %d (inclusive; default: random), not %s",
 				    MIN_SEED, MAX_SEED, v.ToSQLString());
 			}
-		} else if (StringUtil::CIEquals(k, ENABLE_CLUSTER_SKETCHES)) {
+		} else if (StringUtil::CIEquals(k, ENABLE_CLUSTER_SKETCHES) || StringUtil::CIEquals(k, SORT_ROWS)) {
 			if (v.IsNull() || v.type() != LogicalType::BOOLEAN) {
-				throw BinderException(
-				    "DuckIR VSS index 'enable_cluster_sketches' must be a boolean (default: %s), not %s",
-				    DEFAULT_ENABLE_CLUSTER_SKETCHES ? "true" : "false", v.ToSQLString());
+				const bool default_value =
+				    StringUtil::CIEquals(k, SORT_ROWS) ? DEFAULT_SORT_ROWS : DEFAULT_ENABLE_CLUSTER_SKETCHES;
+				throw BinderException("DuckIR VSS index '%s' must be a boolean (default: %s), not %s",
+				                      StringUtil::Lower(k), default_value ? "true" : "false", v.ToSQLString());
 			}
 		} else {
-			const vector<string> valid_options = {METRIC, QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES};
+			const vector<string> valid_options = {METRIC,   QUANTIZATION, N_PROBE, SEED, ENABLE_CLUSTER_SKETCHES,
+			                                      SORT_ROWS};
 			throw BinderException("Unknown option for DuckIR VSS index: '%s'%s", k,
 			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
@@ -174,7 +176,10 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
 	}
 
-	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean);
+	const auto sort_rows_opt = options.find(SORT_ROWS);
+	const bool sort_rows = sort_rows_opt != options.end() ? sort_rows_opt->second.GetValue<bool>() : DEFAULT_SORT_ROWS;
+
+	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean, sort_rows);
 }
 
 void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {
@@ -183,6 +188,7 @@ void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const
 	info.options.emplace(N_PROBE, Value::INTEGER(n_probe));
 	info.options.emplace(SEED, Value::INTEGER(seed));
 	info.options.emplace(ENABLE_CLUSTER_SKETCHES, Value::BOOLEAN(enable_cluster_sketches));
+	info.options.emplace(SORT_ROWS, Value::BOOLEAN(sort_rows));
 }
 
 } // namespace duckdb

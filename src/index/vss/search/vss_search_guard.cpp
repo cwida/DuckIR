@@ -32,6 +32,20 @@ void VSSSearchGuardRegistry::QueryEnd(ClientContext &context) {
 	guards.clear();
 }
 
+shared_ptr<VSSSearchGuard> FindVSSIndex(DataTable &storage, const idx_t index_oid) {
+	// DROP INDEX removes the index's entry under the list lock before it retires the index, so an entry found here is
+	// alive: it is pinned under its read handle.
+	for (auto entry : storage.GetDataTableInfo()->GetIndexes().IndexEntries()) {
+		if (entry->GetIndexOid() != index_oid) {
+			continue;
+		}
+		auto index = entry->GetReadHandle<VSSIndex>();
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+		return make_shared_ptr<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
+	}
+	return nullptr;
+}
+
 shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableEntry &table, const idx_t index_oid) {
 	auto registry = context.registered_state->GetOrCreate<VSSSearchGuardRegistry>(SEARCH_GUARD_REGISTRY_KEY);
 	const lock_guard<mutex> registry_lock(registry->lock);
@@ -40,19 +54,8 @@ shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableE
 	if (guard) {
 		return guard;
 	}
-	// DROP INDEX removes the index's entry under the list lock before it retires the index, so an entry found here is
-	// alive: it is pinned under its read handle.
 	auto &storage = table.GetStorage();
-	for (auto entry : storage.GetDataTableInfo()->GetIndexes().IndexEntries()) {
-		if (entry->GetIndexOid() != index_oid) {
-			continue;
-		}
-		auto index = entry->GetReadHandle<VSSIndex>();
-		// The handle only exposes a const index; the search changes it under the search lock.
-		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-		guard = make_shared_ptr<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
-		break;
-	}
+	guard = FindVSSIndex(storage, index_oid);
 	if (!guard) {
 		throw TransactionException("A DuckIR VSS index of table %s was dropped by a concurrent transaction",
 		                           table.name.GetIdentifierName());

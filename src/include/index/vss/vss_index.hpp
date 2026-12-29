@@ -262,7 +262,10 @@ public:
 	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count);
 	// todo@gropaul: Becomes a virtual of RGPartitionedIndex, implemented by each index
 	// A sink state for `sink_input.num_rows` rows of one row group.
-	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input);
+	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
+	                                                    bool rotate = true);
+	// Cluster the INSERT's rows for locality. Sync builds the mirror from committed storage.
+	void SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order);
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// Builds the state's row group from the rows it took. Two states of one row group (a row group DuckDB split over
 	// scan tasks) append the second's rows.

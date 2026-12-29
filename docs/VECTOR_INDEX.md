@@ -14,6 +14,20 @@ One of the main advantages of PDX is that distance kernels are fully intertwined
 
 PDX codebase: https://github.com/cwida/PDX
 
+## Insertion order
+
+With `sort_rows = true`, each INSERT worker buffers up to one row group at a time. It clusters any batch
+with at least 2,048 indexable vectors, including its last partial batch. This extra pass places nearby
+vectors together so a search can fetch them from fewer disk blocks. Workers can combine several scan batches,
+so rows can move between physical row groups and the order can vary between runs.
+
+DuckIR budgets half the memory limit for sorting. A worker that exceeds its estimate passes its remaining
+rows through without sorting. With sorting disabled, DuckDB uses its ordinary INSERT plan.
+
+Sorting applies to ordinary INSERTs without a column mapping, RETURNING or conflict handling. It does not reorder
+existing rows. DuckDB determines the physical row groups at commit. The next sync builds mirrors from those rows,
+just as it does for unsorted inserts.
+
 ## Quantization
 
 **Centroids**: In PDX-IVF, centroids are quantized to 8 bits using [LVQ](https://arxiv.org/pdf/2304.04759).

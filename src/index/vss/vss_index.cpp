@@ -771,16 +771,16 @@ void VSSIndex::FinishSync(DataTable &table) {
 	}
 }
 
-unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context,
-                                                              const IndexSinkInput &sink_input) {
+unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
+                                                              const bool rotate) {
 	D_ASSERT(sink_input.num_rows <= sink_input.row_group.count);
 	// One DuckDB row group of transformed embeddings at a time, in a DuckDB buffer of the rows fetched.
 	const auto num_dimensions = GetNumDimensions();
 	auto embeddings_buffer =
 	    buffer_manager.Allocate(MemoryTag::EXTENSION, sink_input.num_rows * num_dimensions * sizeof(float),
 	                            /*can_destroy=*/false);
-	auto state = make_uniq<VSSIndexSinkState>(
-	    context, sink_input, reinterpret_cast<float *>(embeddings_buffer.GetDataMutable()), /*rotate=*/true);
+	auto state = make_uniq<VSSIndexSinkState>(context, sink_input,
+	                                          reinterpret_cast<float *>(embeddings_buffer.GetDataMutable()), rotate);
 	state->embeddings_buffer = std::move(embeddings_buffer);
 	state->row_ids = make_uniq_array_uninitialized<row_t>(sink_input.num_rows);
 	return std::move(state);

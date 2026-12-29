@@ -168,6 +168,7 @@ Available index options:
   - `[-2147483647, 2147483647]`. *Default* is random.
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
   - `true` (*default*) or `false`.
+- `sort_rows` (default `false`) clusters batches of 2,048 or more indexable vectors per INSERT worker for [disk locality](/docs/VECTOR_INDEX.md#insertion-order). This can change row order.
 
 ### Quantized Embedding Columns
 

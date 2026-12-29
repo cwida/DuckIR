@@ -7,6 +7,7 @@
 
 namespace duckdb {
 
+class DataTable;
 class DuckTableEntry;
 class VSSIndex;
 
@@ -40,6 +41,9 @@ public:
 	mutex lock;
 	unordered_map<idx_t, weak_ptr<VSSSearchGuard>> guards;
 };
+
+// Pin the index without syncing or taking the search lock. A concurrent DROP may have removed it.
+shared_ptr<VSSSearchGuard> FindVSSIndex(DataTable &storage, idx_t index_oid);
 
 // The running query's guard on the index with this oid, synced with the table: the first operator that asks creates it.
 // Throws a TransactionException when a concurrent transaction dropped the index.
