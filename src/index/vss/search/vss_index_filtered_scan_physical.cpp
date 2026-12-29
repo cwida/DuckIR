@@ -50,16 +50,10 @@ public:
 		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
 		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get());
 
-		auto n_probe = index->GetEffectiveNProbe(client);
-		// The cluster count varies per row group, but the iteration loop uses a single value across all row groups. We
-		// use the largest row group's count as the upper bound: for smaller row groups the per-row-group searcher
-		// clamps internally.
-		const idx_t max_num_clusters = index->GetMaxNumClusters();
-		partitions_to_probe_per_row_group_on_first_iteration =
-		    (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
+		partitions_to_probe_per_row_group_on_first_iteration = index->GetEffectiveNProbe(client);
 
 		auto &identity_cluster_ids = identity_clusters_access_order.cluster_ids;
-		identity_cluster_ids.resize(max_num_clusters);
+		identity_cluster_ids.resize(index->GetMaxNumClusters());
 		std::iota(identity_cluster_ids.begin(), identity_cluster_ids.end(), 0);
 
 		search_cursors.reserve(index->GetNumRowGroups());

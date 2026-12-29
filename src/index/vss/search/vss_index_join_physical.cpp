@@ -55,6 +55,7 @@ public:
 	          VSSSettings::GetJoinOnTheFlyIndexingMaxRowGroupsPerIndex(context)),
 	      is_filtered(op.IsSink()), shared_predicate_evaluators(index.GetNumRowGroups()),
 	      buffer_manager(BufferManager::GetBufferManager(context)) {
+		clusters_to_probe_on_first_iteration = index.GetEffectiveNProbe(context);
 		// A filtered join gets visible row ids from its child. Otherwise share each mirror's filter across queries.
 		if (is_filtered) {
 			passing_row_ids_per_row_group.resize(shared_predicate_evaluators.size());
@@ -62,20 +63,11 @@ public:
 			auto &transaction = DuckTransaction::Get(context, op.table.catalog);
 			auto &storage = op.table.GetStorage();
 			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
+				const auto &mirror = index.GetRowGroupIndex(i);
 				if (const auto rows = index.GetVisibleRowIds(transaction, storage, i)) {
-					shared_predicate_evaluators[i] = index.GetRowGroupIndex(i).CreateSharedPredicateEvaluator(*rows);
+					shared_predicate_evaluators[i] = mirror.CreateSharedPredicateEvaluator(*rows);
 				}
-			}
-		}
-		auto n_probe = index.GetEffectiveNProbe(context);
-		const idx_t max_num_clusters = index.GetMaxNumClusters();
-		clusters_to_probe_on_first_iteration =
-		    (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
-		if (!is_filtered) {
-			n_probe_per_row_group.reserve(shared_predicate_evaluators.size());
-			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
-				n_probe_per_row_group.push_back(
-				    ScaleNProbeByLiveRows(clusters_to_probe_on_first_iteration, index.GetRowGroupIndex(i)));
+				n_probe_per_row_group.push_back(ScaleNProbeByLiveRows(clusters_to_probe_on_first_iteration, mirror));
 			}
 		}
 	}

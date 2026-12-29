@@ -51,12 +51,7 @@ public:
 		sketch_query_table = index.CreateSketchQueryTable(preprocessed_query_embedding.get());
 		saq_query = index.CreateSAQQuery(preprocessed_query_embedding.get());
 
-		// Determine number of clusters to probe per row group. The cluster count varies per row group, but a single
-		// upper bound is used here. We use the largest row group's count: for smaller row groups the per-row-group
-		// searcher clamps internally.
-		const auto n_probe = index.GetEffectiveNProbe(context);
-		const auto max_num_clusters = index.GetMaxNumClusters();
-		num_clusters_to_probe_per_row_group = (n_probe == 0 || n_probe > max_num_clusters) ? max_num_clusters : n_probe;
+		num_clusters_to_probe_per_row_group = index.GetEffectiveNProbe(context);
 	}
 
 	// Drops the guard once the result row ids are known.

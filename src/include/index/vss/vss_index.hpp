@@ -571,7 +571,8 @@ public:
 		return vss_wrapper->IsNormalized();
 	}
 
-	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
+	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default. At most the
+	// clusters of the largest row group: smaller ones clamp it internally.
 	idx_t GetEffectiveNProbe(const ClientContext &context) const;
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {
