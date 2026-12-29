@@ -425,8 +425,9 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 	            static_cast<double>(num_clusters_of_row_groups_with_passing_rows)) {
 		if (BuildOnTheFlyIndexes(search, passing_row_ids_per_row_group.size(), /*build_flat=*/true,
 		                         /*executor=*/nullptr)) {
-			search.search_flat_index_in_bulk = true;
-			return search.on_the_fly_indexes.empty() ? SinkFinalizeType::NO_OUTPUT_POSSIBLE : SinkFinalizeType::READY;
+			// No index is built when the mirrors hold none of the passing rows.
+			search.search_flat_index_in_bulk = !search.on_the_fly_indexes.empty();
+			return SinkFinalizeType::READY;
 		}
 	}
 	// On-the-fly indexes when their build fits in memory.
@@ -445,7 +446,7 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 		                                static_cast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()));
 		if (row_groups_per_on_the_fly_index > 0 &&
 		    BuildOnTheFlyIndexes(search, row_groups_per_on_the_fly_index, /*build_flat=*/false, &executor)) {
-			return search.on_the_fly_indexes.empty() ? SinkFinalizeType::NO_OUTPUT_POSSIBLE : SinkFinalizeType::READY;
+			return SinkFinalizeType::READY;
 		}
 	}
 	// If we do not build on-the-fly indexes, we search row group by row group normally
