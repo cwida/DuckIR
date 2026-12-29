@@ -57,6 +57,7 @@ protected:
 	// IDs of the columns to fetch from local storage for the (at most) top K
 	// results. This depends on the column IDs of the original table scan.
 	vector<ColumnIndex> column_ids;
+	vector<StorageIndex> fetch_column_ids;
 };
 
 } // namespace duckdb

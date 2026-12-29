@@ -1538,6 +1538,28 @@ unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vs
 	return std::move(matcher);
 }
 
+vector<StorageIndex> GetFetchColumnIds(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids) {
+	vector<StorageIndex> result;
+	for (auto &column_id : column_ids) {
+		result.push_back(table.GetStorageIndex(column_id));
+	}
+	return result;
+}
+
+void AppendColumnTypes(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids,
+                       vector<LogicalType> &types) {
+	for (auto &column_id : column_ids) {
+		if (column_id.IsRowIdColumn()) {
+			types.push_back(LogicalType::ROW_TYPE);
+		} else if (column_id.HasType()) {
+			// A struct field DuckDB pushed into the scan: the scan returns the field.
+			types.push_back(column_id.GetScanType());
+		} else {
+			types.push_back(table.GetColumn(LogicalIndex(column_id.GetPrimaryIndex())).Type());
+		}
+	}
+}
+
 string ColumnNamesToString(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids) {
 	string result;
 	for (auto &column_id : column_ids) {

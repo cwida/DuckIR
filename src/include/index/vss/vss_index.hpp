@@ -595,6 +595,12 @@ public:
 	}
 };
 
+// The storage columns a search fetches by rowid, with the struct fields DuckDB pushed into the scan.
+vector<StorageIndex> GetFetchColumnIds(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids);
+
+void AppendColumnTypes(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids,
+                       vector<LogicalType> &types);
+
 // The table columns a search fetches by rowid, for EXPLAIN: one name per line, like a SEQ_SCAN's projections.
 string ColumnNamesToString(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids);
 

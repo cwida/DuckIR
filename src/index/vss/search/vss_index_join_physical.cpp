@@ -27,14 +27,9 @@ PhysicalVSSIndexJoin::PhysicalVSSIndexJoin(PhysicalPlan &physical_plan, vector<L
                                            idx_t query_column, const vector<ColumnIndex> &column_ids,
                                            idx_t estimated_cardinality)
     : PhysicalOperator(physical_plan, PhysicalVSSIndexJoin::TYPE, std::move(types), estimated_cardinality),
-      table(table), index_info(std::move(index_info)), limit(limit), query_column(query_column),
-      column_ids(column_ids) {
+      table(table), index_info(std::move(index_info)), limit(limit), query_column(query_column), column_ids(column_ids),
+      fetch_column_ids(GetFetchColumnIds(table, column_ids)) {
 	D_ASSERT(limit <= STANDARD_VECTOR_SIZE);
-	fetch_column_ids.reserve(column_ids.size());
-	for (auto &id : column_ids) {
-		// Keeps the struct fields DuckDB pushed into the scan.
-		fetch_column_ids.emplace_back(table.GetStorageIndex(id));
-	}
 }
 
 // The part of the search that is the same for every query, set up once per operator.

@@ -5,7 +5,6 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/storage_lock.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/parallel/base_pipeline_event.hpp"
 #include "duckdb/parallel/executor_task.hpp"
 #include "duckdb/parallel/pipeline.hpp"
@@ -450,28 +449,11 @@ void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipelin
 
 class PhysicalFilteredScanGlobalSourceState : public GlobalSourceState {
 public:
-	PhysicalFilteredScanGlobalSourceState(ClientContext &context, const VSSIndexScanBindData &bind_data,
-	                                      const vector<ColumnIndex> &operator_column_ids) {
-		// Set up column IDs for fetching data from storage.
-		column_ids.reserve(operator_column_ids.size());
-		for (auto &id : operator_column_ids) {
-			// Keeps the struct fields DuckDB pushed into the scan.
-			column_ids.emplace_back(bind_data.table.GetStorageIndex(id));
-		}
-
-		// Initialize the storage scan state.
-		local_storage_state.Initialize(column_ids, context, nullptr);
-		auto &local_storage = LocalStorage::Get(context, bind_data.table.catalog);
-		local_storage.InitializeScan(bind_data.table.GetStorage(), local_storage_state.local_state, nullptr);
-	}
-
-	vector<StorageIndex> column_ids;
-	TableScanState local_storage_state;
 	ColumnFetchState fetch_state;
 };
 
 unique_ptr<GlobalSourceState> PhysicalVSSIndexFilteredScan::GetGlobalSourceState(ClientContext &context) const {
-	return make_uniq<PhysicalFilteredScanGlobalSourceState>(context, *bind_data, column_ids);
+	return make_uniq<PhysicalFilteredScanGlobalSourceState>();
 }
 
 SourceResultType PhysicalVSSIndexFilteredScan::GetDataInternal(ExecutionContext &context, DataChunk &output_chunk,
@@ -499,7 +481,7 @@ SourceResultType PhysicalVSSIndexFilteredScan::GetDataInternal(ExecutionContext 
 
 	// Fetch the data from storage.
 	auto &transaction = DuckTransaction::Get(context.client, bind_data->table.catalog);
-	bind_data->table.GetStorage().Fetch(transaction, output_chunk, g_source.column_ids, row_ids_vector,
+	bind_data->table.GetStorage().Fetch(transaction, output_chunk, fetch_column_ids, row_ids_vector,
 	                                    num_results_to_emit, g_source.fetch_state);
 	D_ASSERT(output_chunk.size() == num_results_to_emit);
 

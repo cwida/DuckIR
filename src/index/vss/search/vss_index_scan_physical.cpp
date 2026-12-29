@@ -6,7 +6,6 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/storage_lock.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/local_storage.hpp"
 #include "duckdb/parallel/executor_task.hpp"
 #include "duckdb/execution/executor.hpp"
 
@@ -15,31 +14,21 @@
 namespace duckdb {
 
 PhysicalVSSIndexScan::PhysicalVSSIndexScan(PhysicalPlan &physical_plan, vector<LogicalType> types,
-                                           unique_ptr<VSSIndexScanBindData> bind_data, vector<ColumnIndex> column_ids,
-                                           idx_t estimated_cardinality)
+                                           unique_ptr<VSSIndexScanBindData> bind_data_p,
+                                           vector<ColumnIndex> column_ids_p, idx_t estimated_cardinality)
     : PhysicalOperator(physical_plan, PhysicalVSSIndexScan::TYPE, std::move(types), estimated_cardinality),
-      bind_data(std::move(bind_data)), column_ids(std::move(column_ids)) {
+      bind_data(std::move(bind_data_p)), column_ids(std::move(column_ids_p)),
+      fetch_column_ids(GetFetchColumnIds(bind_data->table, column_ids)) {
 }
 
 class VSSScanGlobalSourceState : public GlobalSourceState {
 public:
 	VSSScanGlobalSourceState(ClientContext &context, const PhysicalVSSIndexScan &op,
-	                         const VSSIndexScanBindData &bind_data, const vector<ColumnIndex> &operator_column_ids)
+	                         const VSSIndexScanBindData &bind_data)
 	    : context(context), op(op), table(bind_data.table.GetStorage()),
 	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)), limit(bind_data.limit),
 	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
 	      search_started(false), search_completed(false), vss_row_ids(nullptr), vss_row_ids_idx(0) {
-		// Set up column IDs for fetching data from storage.
-		column_ids.reserve(operator_column_ids.size());
-		for (auto &id : operator_column_ids) {
-			// Keeps the struct fields DuckDB pushed into the scan.
-			column_ids.emplace_back(bind_data.table.GetStorageIndex(id));
-		}
-
-		// Initialize the storage scan state.
-		local_storage_state.Initialize(column_ids, context, nullptr);
-		auto &local_storage = LocalStorage::Get(context, bind_data.table.catalog);
-		local_storage.InitializeScan(table, local_storage_state.local_state, nullptr);
 	}
 
 	// Takes the guard when the index search starts.
@@ -95,8 +84,6 @@ public:
 	idx_t vss_row_ids_idx;
 
 	// For fetching the result rows from storage.
-	vector<StorageIndex> column_ids;
-	TableScanState local_storage_state;
 	ColumnFetchState fetch_state;
 };
 
@@ -173,7 +160,7 @@ public:
 };
 
 unique_ptr<GlobalSourceState> PhysicalVSSIndexScan::GetGlobalSourceState(ClientContext &context) const {
-	return make_uniq<VSSScanGlobalSourceState>(context, *this, *bind_data, column_ids);
+	return make_uniq<VSSScanGlobalSourceState>(context, *this, *bind_data);
 }
 
 SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context, DataChunk &output_chunk,
@@ -216,7 +203,7 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 	g_state.vss_row_ids_idx += num_results_to_emit;
 
 	// Fetch the data (visible to the transaction) from storage.
-	g_state.table.Fetch(g_state.transaction, output_chunk, g_state.column_ids, row_ids_vector, num_results_to_emit,
+	g_state.table.Fetch(g_state.transaction, output_chunk, fetch_column_ids, row_ids_vector, num_results_to_emit,
 	                    g_state.fetch_state);
 
 	return SourceResultType::HAVE_MORE_OUTPUT;
