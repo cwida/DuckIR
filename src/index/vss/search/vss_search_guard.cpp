@@ -4,6 +4,8 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/index_entry.hpp"
 #include "duckdb/storage/table/table_index_list.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/undo_buffer.hpp"
 
 #include "index/vss/vss_index.hpp"
 
@@ -59,6 +61,7 @@ shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableE
 	}
 	// Outside the index list's lock, which commits take while they wait for the search lock.
 	guard->search_lock = guard->index.SyncAndLockForSearch(context, storage);
+	guard->has_own_transaction_deletes = DuckTransaction::Get(context, table.catalog).GetUndoProperties().has_deletes;
 	registered_guard = guard;
 	return guard;
 }

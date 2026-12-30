@@ -1,0 +1,86 @@
+# name: test/sql/transactions/own_transaction_delete.test
+# description: rows the transaction deleted are gone from its own searches, and other connections still find them
+# group: [transactions]
+
+require duckir
+
+statement ok
+ATTACH '{TEST_DIR}/own_transaction_delete.db' AS tx (ROW_GROUP_SIZE 8192);
+
+statement ok
+USE tx;
+
+statement ok
+SET checkpoint_threshold = '10GB';
+
+statement ok con1
+USE tx;
+
+statement ok con2
+USE tx;
+
+foreach quantization f32 u8 u4
+
+foreach rows 1500 24576
+
+# Rows 0 to 19 are the nearest ones, in order and far apart. The other rows are much further away.
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i AS id, [CASE WHEN i < 20 THEN i * 50 ELSE 2000 + (i * 7919) % 1000 END + j % 3 FOR j IN range(64)]::FLOAT[64] AS emb FROM range({rows}) r(i);
+
+statement ok
+CREATE INDEX t_idx ON t USING DUCKIR_VSS (emb) WITH (quantization = '{quantization}', n_probe = 0, seed = 0);
+
+statement ok
+CREATE OR REPLACE TABLE q AS SELECT [j % 3 FOR j IN range(64)]::FLOAT[64] AS vec;
+
+statement ok
+CREATE OR REPLACE VIEW scan AS SELECT id FROM t ORDER BY array_distance(emb, [j % 3 FOR j IN range(64)]::FLOAT[64]) LIMIT 5;
+
+statement ok
+CREATE OR REPLACE VIEW filtered_scan AS SELECT id FROM t WHERE id % 1000 < 900 ORDER BY array_distance(emb, [j % 3 FOR j IN range(64)]::FLOAT[64]) LIMIT 5;
+
+statement ok
+CREATE OR REPLACE VIEW lateral_join AS SELECT n.id FROM q, LATERAL (SELECT id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 5) n;
+
+statement ok
+CREATE OR REPLACE VIEW filtered_lateral_join AS SELECT n.id FROM q, LATERAL (SELECT id FROM t WHERE id % 1000 < 900 ORDER BY array_distance(t.emb, q.vec) LIMIT 5) n;
+
+foreach search scan filtered_scan lateral_join filtered_lateral_join
+
+query II
+EXPLAIN SELECT id FROM {search};
+----
+physical_plan	<REGEX>:.*DuckIR VSS Index: t_idx.*
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM t WHERE id < 5;
+
+query I con1
+SELECT id FROM {search} ORDER BY id;
+----
+5
+6
+7
+8
+9
+
+query I con2
+SELECT id FROM {search} ORDER BY id;
+----
+0
+1
+2
+3
+4
+
+statement ok con1
+ROLLBACK;
+
+endloop
+
+endloop
+
+endloop

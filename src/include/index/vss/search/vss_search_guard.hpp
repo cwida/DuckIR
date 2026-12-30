@@ -30,6 +30,8 @@ public:
 
 	VSSIndex &index;
 	unique_ptr<StorageLockKey> search_lock;
+	// The mirrors still hold the rows that the query's own transaction deleted.
+	bool has_own_transaction_deletes = false;
 };
 
 // The running query's search guards, by index oid.
