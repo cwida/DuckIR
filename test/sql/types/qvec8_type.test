@@ -1,0 +1,220 @@
+# name: test/sql/types/qvec8_type.test
+# description: The QVEC8(N) type (a BLOB of PDX's LVQ8 record): its casts, its record and its storage
+# group: [types]
+
+require duckir
+
+load {TEST_DIR}/qvec8_type.db
+
+# ============================================
+# 1. The type and its dimensions
+# ============================================
+
+query I
+SELECT typeof([1, 2, 3, 4]::FLOAT[4]::QVEC8(4));
+----
+QVEC8(4)
+
+statement error
+SELECT [1, 2, 3]::FLOAT[3]::QVEC8(4);
+----
+a QVEC8(4) casts only to and from FLOAT[4]
+
+statement error
+SELECT [1, 2, 3]::FLOAT[3]::QVEC8(3)::FLOAT[4];
+----
+a QVEC8(3) casts only to and from FLOAT[3]
+
+statement error
+SELECT NULL::QVEC8(0);
+----
+dimensions must be between 1 and
+
+statement error
+SELECT NULL::QVEC8;
+----
+QVEC8
+
+# Only FLOAT[N] array casts
+statement error
+SELECT [1, 2, 3, 4]::QVEC8(4);
+----
+Unimplemented type for cast (INTEGER[] -> QVEC8(4))
+
+statement error
+SELECT [1, 2, 3, 4]::FLOAT[4]::QVEC8(4)::DOUBLE[4];
+----
+a QVEC8(4) casts only to and from FLOAT[4]
+
+# ============================================
+# 2. Round trip: each row has its own base (its minimum) and step (its range / 255), so each value is within step / 2
+# ============================================
+
+statement ok
+CREATE TABLE f (id INTEGER, emb FLOAT[8]);
+
+statement ok
+INSERT INTO f SELECT i, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8] FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE q AS SELECT id, emb::QVEC8(8) AS qv FROM f;
+
+query I
+SELECT typeof(qv) FROM q LIMIT 1;
+----
+QVEC8(8)
+
+statement ok
+CREATE MACRO max_error(emb, qv) AS list_max([abs(emb[d] - (qv::FLOAT[8])[d]) FOR d IN range(1, 9)]);
+
+query I
+SELECT count(*) FROM f JOIN q USING (id)
+WHERE max_error(f.emb, q.qv) > (list_max(f.emb) - list_min(f.emb)) / 255 / 2 * 1.0001
+   OR (q.qv::FLOAT[8])[list_position(f.emb, list_min(f.emb))] != list_min(f.emb);
+----
+0
+
+# String input quantizes like FLOAT[N]. Output shows decoded values, including quantization loss.
+query II
+SELECT v = [0, 2.6, 255]::FLOAT[3]::QVEC8(3), v::VARCHAR
+FROM (SELECT '[0, 2.6, 2.55e2]'::QVEC8(3) AS v);
+----
+true	[0.0, 3.0, 255.0]
+
+query I
+SELECT TRY_CAST(s AS QVEC8(2))::VARCHAR
+FROM (VALUES ('[1, 2]'), ('[1]'), ('[1, x]'), ('[NULL, 2]'), ('[inf, 2]'), (NULL), ('[3, 4]')) t(s);
+----
+[1.0, 2.0]
+NULL
+NULL
+NULL
+NULL
+NULL
+[3.0, 4.0]
+
+query I
+SELECT count(*) FROM q WHERE qv::VARCHAR IS DISTINCT FROM qv::FLOAT[8]::VARCHAR;
+----
+0
+
+# A vector gets the same codes whatever the other rows cast with it, here one with a far larger range
+statement ok
+CREATE TABLE q_outlier AS SELECT id, emb::QVEC8(8) AS qv FROM (SELECT id, emb FROM f UNION ALL SELECT -1, [1000, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]);
+
+query I
+SELECT count(*) FROM q JOIN q_outlier USING (id) WHERE q.qv IS DISTINCT FROM q_outlier.qv;
+----
+0
+
+# ============================================
+# 3. NULLs, NULL elements and non-finite values
+# ============================================
+
+query I
+SELECT NULL::FLOAT[2]::QVEC8(2) IS NULL;
+----
+true
+
+query I
+SELECT NULL::QVEC8(2)::FLOAT[2] IS NULL;
+----
+true
+
+statement error
+SELECT [1, NULL]::FLOAT[2]::QVEC8(2);
+----
+the array has a NULL element
+
+statement error
+SELECT ['nan', '1']::FLOAT[2]::QVEC8(2);
+----
+the array has a NaN or infinite element
+
+query I
+SELECT TRY_CAST(['inf', '1']::FLOAT[2] AS QVEC8(2)) IS NULL;
+----
+true
+
+# A constant vector decodes to itself
+query I
+SELECT [2.5, 2.5, 2.5]::FLOAT[3]::QVEC8(3)::FLOAT[3];
+----
+[2.5, 2.5, 2.5]
+
+# ============================================
+# 4. The value is PDX's LVQParams (base, step and squared norm as little-endian float32), then the codes
+# ============================================
+
+query II
+SELECT octet_length(q::BLOB), q::BLOB FROM (SELECT [0, 1, 2.4, 2.6, 0, 255]::FLOAT[6]::QVEC8(6) AS q);
+----
+18	\x00\x00\x00\x00\x00\x00\x80?\x00\x0F~G\x00\x01\x02\x03\x00\xFF
+
+# A BLOB casts to a QVEC8(N) if it has the size of one; QVEC8(M) does not cast to QVEC8(N)
+query I
+SELECT [0, 1, 2.4, 2.6, 0, 255]::FLOAT[6]::QVEC8(6)::BLOB::QVEC8(6)::FLOAT[6];
+----
+[0.0, 1.0, 2.0, 3.0, 0.0, 255.0]
+
+statement error
+SELECT '\x00\x01'::BLOB::QVEC8(6);
+----
+Cannot cast a BLOB of 2 bytes to QVEC8(6), which holds 18
+
+query I
+SELECT TRY_CAST('\x00\x01'::BLOB AS QVEC8(6)) IS NULL;
+----
+true
+
+statement error
+SELECT [1, 2]::FLOAT[2]::QVEC8(2)::QVEC8(3);
+----
+their dimensions differ
+
+# Only explicitly: a QVEC8 is not a BLOB of float32 values to the distance functions
+statement error
+SELECT array_distance([1, 2]::FLOAT[2]::QVEC8(2)::BLOB, [1, 2]::FLOAT[2]);
+----
+does not hold the 2 float32 values
+
+# ============================================
+# 5. Columns: INSERT casts FLOAT[N] by itself, and the type survives a restart
+# ============================================
+
+statement ok
+CREATE TABLE c (id INTEGER, qv QVEC8(8));
+
+statement ok
+INSERT INTO c SELECT id, emb FROM f;
+
+statement error
+INSERT INTO c VALUES (1, [1, 2, 3]::FLOAT[3]);
+----
+a QVEC8(8) casts only to and from FLOAT[8]
+
+statement ok
+INSERT INTO c SELECT i, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8] FROM range(1000, 200000) t(i);
+
+statement ok
+CHECKPOINT
+
+restart
+
+query II
+SELECT typeof(qv), count(*) FROM c GROUP BY ALL;
+----
+QVEC8(8)	200000
+
+query I
+SELECT count(*) FROM c JOIN f USING (id)
+WHERE max_error(f.emb, c.qv) > (list_max(f.emb) - list_min(f.emb)) / 255 / 2 * 1.0001;
+----
+0
+
+# Read a rotated record written by the original DuckIR encoder.
+query I
+SELECT array_distance(from_hex('00D813C23A3A7A3E82DA2246A56FB966A2ACAE8FC4B3AC5A7A66FF97A4A6AFB8B7F8A4885F784FD73C566D698995C9BB00838DD553CAC70477904DB1AAAD50AD856EA381446586AE6EE2AFEE')::QVEC8(64)::FLOAT[64],
+                      [i * i % 37 - 13 FOR i IN range(64)]::FLOAT[64]) < 1;
+----
+true

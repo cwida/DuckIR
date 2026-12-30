@@ -1,0 +1,117 @@
+# name: test/sql/types/qvec8_distance.test
+# description: QVEC8 distances match decoded FLOAT arrays for constant and varying queries
+# group: [types]
+
+require duckir
+
+# Squared L2 distances that agree up to cancellation: their error scales with the norms, not with the distance
+statement ok
+CREATE MACRO l2_close(d, expected, a, b, tolerance) AS
+    abs(d * d - expected * expected) <= tolerance * (1 + array_inner_product(a, a) + array_inner_product(b, b));
+
+# 8 dimensions: shorter than a SIMD block; 100: blocks and a tail; 128: whole blocks
+foreach dims 8 100 128
+
+statement ok
+CREATE OR REPLACE TABLE q AS SELECT i AS id, [sin(i * {dims} + d) * 3 + 1 FOR d IN range({dims})]::FLOAT[{dims}]::QVEC8({dims}) AS qv FROM range(5000) t(i);
+
+statement ok
+SET VARIABLE query = [cos(d) * 2 FOR d IN range({dims})]::FLOAT[{dims}];
+
+statement ok
+SET VARIABLE query_qvec8 = getvariable('query')::QVEC8({dims});
+
+statement ok
+SET VARIABLE query_dequantized = getvariable('query_qvec8')::FLOAT[{dims}];
+
+foreach input,decoded query,query query_qvec8,query_dequantized
+
+# Both argument orders, including a constant QVEC8 on the left.
+query I
+SELECT count(*) FROM (
+    SELECT qv, qv::FLOAT[{dims}] AS x, getvariable('{input}') AS v, getvariable('{decoded}') AS y,
+           array_distance(x, y) AS d, array_cosine_distance(x, y) AS c FROM q)
+WHERE (l2_close(array_distance(qv, v), d, x, y, 1e-5)
+    AND l2_close(array_distance(v, qv), d, x, y, 1e-5)
+    AND l2_close(qv <-> v, d, x, y, 1e-5)
+    AND abs(array_cosine_distance(qv, v) - c) <= 1e-5
+    AND abs(array_cosine_distance(v, qv) - c) <= 1e-5
+    AND abs((v <=> qv) - c) <= 1e-5) IS NOT TRUE;
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT id FROM q ORDER BY array_distance(qv, getvariable('{input}')), id LIMIT 20)
+    EXCEPT
+    (SELECT id FROM q ORDER BY array_distance(qv::FLOAT[{dims}], getvariable('{decoded}')), id LIMIT 20));
+----
+0
+
+endloop
+
+# A row is (almost) at distance 0 from itself: only float cancellation remains
+query I
+SELECT count(*) FROM q WHERE array_distance(qv, qv) > 2e-3 * sqrt(array_inner_product(qv::FLOAT[{dims}], qv::FLOAT[{dims}]));
+----
+0
+
+# Two QVEC8 columns, neither constant
+query I
+SELECT count(*) FROM (SELECT a.qv AS qa, b.qv AS qb, a.qv::FLOAT[{dims}] AS xa, b.qv::FLOAT[{dims}] AS xb,
+        array_distance(a.qv::FLOAT[{dims}], b.qv::FLOAT[{dims}]) AS expected
+    FROM q a JOIN q b ON b.id = (a.id * 7 + 1) % 5000)
+WHERE NOT l2_close(array_distance(qa, qb), expected, xa, xb, 1e-5);
+----
+0
+
+endloop
+
+# Recovering the dot product from squared distance loses it when the norms differ greatly.
+query I
+SELECT array_cosine_distance([1, 0]::FLOAT[2]::QVEC8(2), [1e10, 0]::FLOAT[2]);
+----
+0
+
+statement ok
+SET VARIABLE query = [0.5, -1, 2, 0.25, 3, -2, 1, 0]::FLOAT[8];
+
+# NULLs give NULL; dimensions must match
+query III
+SELECT array_distance(NULL::QVEC8(8), getvariable('query')) IS NULL,
+    array_distance(NULL::QVEC8(8), getvariable('query')::QVEC8(8)) IS NULL,
+    array_cosine_distance(getvariable('query')::QVEC8(8), NULL::QVEC8(8)) IS NULL;
+----
+true	true	true
+
+statement ok
+CREATE OR REPLACE TABLE q AS SELECT i AS id, [sin(i * 8 + d) * 3 + 1 FOR d IN range(8)]::FLOAT[8]::QVEC8(8) AS qv FROM range(100) t(i);
+
+statement error
+SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]) FROM q;
+----
+different dimensions
+
+statement error
+SELECT array_distance(qv, [1, 2, 3]::FLOAT[3]::QVEC8(3)) FROM q;
+----
+different dimensions
+
+# A zero vector has no cosine distance (NaN), as with FLOAT[N]
+query III
+SELECT isnan(array_cosine_distance(qv, [0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]::QVEC8(8))),
+    isnan(array_cosine_distance(qv, [0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8])),
+    isnan(array_cosine_distance([0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8]::QVEC8(8), [0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[8])) FROM q LIMIT 1;
+----
+true	true	true
+
+# Overloads on other types are unchanged
+query I
+SELECT array_distance([0, 0]::FLOAT[2], [3, 4]::FLOAT[2]);
+----
+5.0
+
+statement error
+SELECT array_distance(1, 2);
+----
+No function matches the given name and argument types

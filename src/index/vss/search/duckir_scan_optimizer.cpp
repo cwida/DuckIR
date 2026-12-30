@@ -29,6 +29,7 @@
 #include "duckdb/storage/data_table.hpp"
 
 #include "index/vss/vss_blob_codec.hpp"
+#include "index/vss/vss_qvec8.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "index/vss/vss_module.hpp"
@@ -889,12 +890,15 @@ public:
 		return true;
 	}
 
-	// Copies a constant query vector (a FLOAT array, or a BLOB of our encoding) into a float array of the index's
-	// dimension. nullptr when the BLOB's dimension differs from the index's.
+	// Copies a constant query vector (a FLOAT array, a QVEC8, or a BLOB of our encoding) into a float array of the
+	// index's dimension. nullptr when the BLOB's dimension differs from the index's.
 	static unsafe_unique_array<float> TryDecodeConstantQuery(const idx_t num_dimensions, const Value &query) {
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
-		if (query.type().id() == LogicalTypeId::BLOB) {
+		if (QVec8Type::Is(query.type())) {
+			PDX::LVQ8Codec(num_dimensions)
+			    .Decode(QVec8Type::GetRecord(StringValue::Get(query), num_dimensions), query_embedding.get());
+		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);
 			if (blob.size() != num_dimensions * sizeof(float)) {

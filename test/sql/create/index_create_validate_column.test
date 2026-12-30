@@ -40,7 +40,7 @@ Binder Error: DuckIR VSS index key type must be FLOAT
 statement error
 CREATE INDEX t1_idx ON t1 USING DUCKIR_VSS ((emb::FLOAT[128]));
 ----
-Binder Error: DuckIR VSS index keys must be a FLOAT[N] column, not an expression
+Binder Error: DuckIR VSS index keys must be a FLOAT[N] or QVEC8(N) column, not an expression
 
 # ============================================
 # Valid number of dimensions

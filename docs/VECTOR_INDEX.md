@@ -4,6 +4,20 @@ DuckIR creates one local index per DuckDB row group, allowing for lightweight ma
 
 Our local indexes are `PDX-IVF` indexes, maintained with the [LIRE protocol](https://dl.acm.org/doi/pdf/10.1145/3600006.3613166).
 
+## Query vectors from text
+
+Pass a bracketed string as a single SQL literal or bind a `VARCHAR` parameter as `?::QVEC8(3)`.
+
+```sql
+SELECT id FROM t
+ORDER BY embedding <-> '[0, 2.6, 255]'::QVEC8(3)
+LIMIT 10;
+```
+
+The cast parses exactly three finite, non-NULL floats in this example. It quantizes them inside the cast,
+so constant folding produces a single QVEC8 record. Casting to `VARCHAR` formats the decoded values
+as a float array. Use `BLOB` to preserve the exact quantized record.
+
 ## PDX-IVF
 
 PDX-IVF is an IVF index whose vectors within each cluster are stored in the PDX layout. The [PDX layout](https://dl.acm.org/doi/pdf/10.1145/3725333) is a data layout for vector embeddings specialized for dimension pruning.

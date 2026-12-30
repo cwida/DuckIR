@@ -1,0 +1,136 @@
+# name: test/sql/search/index_scan_qvec8.test
+# description: An index on a QVEC8(N) column answers searches as brute force does on the dequantized embeddings, stays in sync with DML, and persists.
+# group: [search]
+
+require parquet
+
+require duckir
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+statement ok
+ATTACH '{TEST_DIR}/qvec8_index.db' AS qi (ROW_GROUP_SIZE 8192);
+
+statement ok
+USE qi;
+
+statement ok
+SET checkpoint_threshold = '10GB';
+
+test-env DIMS 128
+
+test-env LIMIT 10
+
+statement ok
+SET VARIABLE query = (SELECT emb::FLOAT[128] FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id = 0);
+
+# Four row groups: three IVF ones and a Flat one (fewer than 2048 rows)
+statement ok
+CREATE TABLE t (id BIGINT, qv QVEC8({DIMS}));
+
+statement ok
+INSERT INTO t SELECT id, emb::FLOAT[{DIMS}] FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 26000;
+
+statement ok
+CREATE TABLE t_bf AS FROM t;
+
+query I
+SELECT typeof(qv) FROM t_bf LIMIT 1;
+----
+QVEC8(128)
+
+foreach quantization f32 u8
+
+statement ok
+DROP INDEX IF EXISTS t_idx;
+
+statement ok
+CREATE INDEX t_idx ON t USING DUCKIR_VSS (qv) WITH (metric = 'l2sq', quantization = '{quantization}', n_probe = 0, seed = 0);
+
+statement ok
+CREATE OR REPLACE TABLE t_gt AS SELECT id, array_distance(qv, getvariable('query')) AS d FROM t_bf ORDER BY d LIMIT {LIMIT};
+
+foreach lhs,rhs qv,getvariable('query') getvariable('query'),qv
+
+query II
+EXPLAIN SELECT id FROM t ORDER BY array_distance({lhs}, {rhs}) LIMIT {LIMIT};
+----
+physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*Row Groups: 4[^0-9].*
+
+statement ok
+CREATE OR REPLACE TABLE t_idx_res AS SELECT id, array_distance({lhs}, {rhs}) AS d FROM t ORDER BY d LIMIT {LIMIT};
+
+query I
+SELECT COUNT(*) >= {LIMIT} - 1 FROM t_gt JOIN t_idx_res USING (id, d);
+----
+true
+
+endloop
+
+# A filtered search
+statement ok
+CREATE OR REPLACE TABLE t_gt AS SELECT id FROM t_bf WHERE id % 7 = 0 ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT};
+
+statement ok
+CREATE OR REPLACE TABLE t_idx_res AS SELECT id FROM t WHERE id % 7 = 0 ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT};
+
+query I
+SELECT COUNT(*) >= {LIMIT} - 1 FROM t_gt JOIN t_idx_res USING (id);
+----
+true
+
+endloop
+
+# Inserts (cast from FLOAT[N] by the INSERT, and a NULL), updates and deletes reach the index
+statement ok
+INSERT INTO t VALUES (-1, list_resize([200], {DIMS}, 200)::FLOAT[{DIMS}]), (-2, NULL);
+
+query I
+SELECT id FROM t ORDER BY array_distance(qv, list_resize([200], {DIMS}, 200)::FLOAT[{DIMS}]) LIMIT 1;
+----
+-1
+
+statement ok
+UPDATE t SET qv = getvariable('query') WHERE id = -1;
+
+query I
+SELECT id FROM t ORDER BY array_distance(qv, getvariable('query')) LIMIT 1;
+----
+-1
+
+statement ok
+DELETE FROM t WHERE id = -1;
+
+query I
+SELECT count(*) FROM (SELECT id FROM t ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT}) WHERE id < 0;
+----
+0
+
+# The index and its QVEC8 column survive a restart
+statement ok
+CREATE OR REPLACE TABLE t_before_restart AS SELECT id FROM t ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT};
+
+statement ok
+CHECKPOINT qi;
+
+statement ok
+USE memory;
+
+restart
+
+statement ok
+ATTACH '{TEST_DIR}/qvec8_index.db' AS qi (ROW_GROUP_SIZE 8192);
+
+statement ok
+SET VARIABLE query = (SELECT emb::FLOAT[128] FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id = 0);
+
+query II
+EXPLAIN SELECT id FROM qi.t ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT};
+----
+physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_SCAN.*
+
+query I
+SELECT count(*) FROM (SELECT id FROM qi.t ORDER BY array_distance(qv, getvariable('query')) LIMIT {LIMIT}) JOIN qi.t_before_restart USING (id);
+----
+{LIMIT}

@@ -169,6 +169,31 @@ Available index options:
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
   - `true` (*default*) or `false`.
 
+### Quantized Embedding Columns
+
+A `QVEC8(N)` column stores each vector in N + 12 bytes. For example, a 768-dimensional vector occupies
+780 bytes, compared with 3,072 bytes for `FLOAT[768]`. The cast is lossy.
+
+```sql
+CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
+INSERT INTO t2 SELECT id, embedding FROM t1;  -- Quantize FLOAT[1536] on insert
+CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (embedding);
+SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
+```
+
+Cast a single string literal directly to a query vector, for example `'[0, 2.6, 255]'::QVEC8(3)`.
+Casting it back to `VARCHAR` prints the decoded floats (`[0.0, 3.0, 255.0]`).
+
+PDX quantizes each vector separately. For dimensions divisible by 32 between 64 and 65,536, a fixed
+Walsh-Hadamard rotation first spreads outliers across dimensions. Casting back to `FLOAT[N]` reverses
+the rotation. The BLOB representation contains three native-endian floats (minimum, range / 255 and
+squared norm of the decoded vector) followed by N one-byte codes. The decoded value of a component
+is `minimum + code * range / 255`. A cast from BLOB checks the record length.
+
+`array_distance`, `array_cosine_distance`, `<->` and `<=>` accept `FLOAT[N]` or `QVEC8(N)` queries.
+PDX computes the dot product directly from the codes and uses the stored squared norm for both distances.
+Index construction decodes the vectors before applying the index's quantization.
+
 ### Vector Search
 
 The index is used for queries of the form:
