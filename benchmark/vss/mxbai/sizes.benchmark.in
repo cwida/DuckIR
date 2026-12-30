@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/sizes.benchmark.in
+# description: The table sizes of the mxbai benchmarks (1,024 dimensions), whose vectors are in mxbai.duckdb (.github/regression/prepare_datasets.py)
+# group: [vss]
+
+# As in sift/sizes.benchmark.in, rows is a multiple of 5 row groups, and the templates add half a row group.
+argument rows 81920
+argument row_group_size 16384

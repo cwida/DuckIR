@@ -183,6 +183,7 @@ struct PDXRowGroup {
 	bool is_dirty = true;
 	// DuckDB appends no more rows to the row group (VSSIndex::IsClosedRowGroup).
 	bool is_closed = false;
+	bool needs_reencoding = false;
 
 	uint64_t GetInMemorySizeInBytes() const {
 		return sizeof(*this) + (cluster_cache ? cluster_cache->GetInMemorySizeInBytes() : 0) +
@@ -367,8 +368,9 @@ public:
 			return static_cast<int64_t>(row_group->GetSelfManagedMemorySizeInBytes());
 		}
 		// Rare path
-		// Only reached when DuckDB splits a row group over several scan tasks (e.g. PRAGMA verify_parallelism hands
-		// out one vector per task): the first batch built the index above, the later ones are appended to it.
+		// Only reached when DuckDB splits a row group over several scan tasks, which it does only under PRAGMA
+		// verify_parallelism (one vector per task): the first batch built the index above, the later ones are
+		// appended to it.
 		const std::lock_guard<std::mutex> lock(row_group->mutex);
 		// The first batch's build failed: its error ends CREATE INDEX.
 		if (!row_group->index) {
@@ -601,10 +603,41 @@ public:
 				continue;
 			}
 			row_group->is_closed = true;
+			if constexpr (Q == PDX::SAQ) {
+				row_group->needs_reencoding = !row_group->index->HasCodesAroundLeafCentroids() &&
+				                              !dynamic_cast<PDX::FlatIndex *>(row_group->index.get()) &&
+				                              row_group->index->GetNumEmbeddings() > 0;
+			}
 			if (!row_group->cluster_cache) {
 				row_group->index->ShrinkToFit();
 			}
 		}
+	}
+
+	// From the table's rows of the row group (transformed), which must be the ones its index holds.
+	void ReencodeRowGroupAroundLeafCentroids(const idx_t row_group_idx, const row_t *const row_ids,
+	                                         const float *const embeddings, const idx_t count,
+	                                         optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
+	                                         PDX::ParallelExecutor *const executor) {
+		static_assert(Q == PDX::SAQ, "Only u4 indexes code rows around their leaf centroids");
+		std::vector<size_t> ids(count);
+		for (idx_t i = 0; i < count; i++) {
+			ids[i] = static_cast<size_t>(row_ids[i]);
+		}
+		auto &row_group = *row_groups[row_group_idx];
+		if (row_group.cluster_cache) {
+			MaterializeRowGroup(row_group, *reader, buffer_manager);
+		}
+		row_group.is_dirty = true;
+		row_group.index->SetExecutor(executor);
+		try {
+			row_group.index->ReencodeAroundLeafCentroids(ids.data(), embeddings, ids.size());
+		} catch (...) {
+			row_group.index->SetExecutor(nullptr);
+			throw;
+		}
+		row_group.index->SetExecutor(nullptr);
+		row_group.needs_reencoding = false;
 	}
 
 	void RemoveRowGroupsOverlapping(const row_t start, const row_t end) {
@@ -866,6 +899,9 @@ private:
 		    MakePDXIndexConfig(ComputeNumClustersForRowGroup(num_embeddings), executor, static_cast<idx_t>(row_start));
 		if (is_closed) {
 			config.expect_appends = false;
+			if constexpr (Q == PDX::SAQ) {
+				config.saq_codes_around_leaf_centroids = true;
+			}
 		} else {
 			config.max_cluster_size = GetMaxClusterSize();
 		}

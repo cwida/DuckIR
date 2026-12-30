@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/create/u4.benchmark
+# description: create with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/create.benchmark.in
+DATASET=mxbai
+QUANTIZATION=u4

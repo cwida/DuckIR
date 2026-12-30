@@ -1,0 +1,8 @@
+# name: benchmark/vss/sift/search/sequential/filtered/range_1/u4.benchmark
+# description: filtered search on the last 1% of the rows (rowid range), one statement per query, with u4 quantization
+# group: [vss]
+
+template benchmark/vss/templates/sequential_search.benchmark.in
+DATASET=sift
+QUANTIZATION=u4
+FILTER=rowid > getvariable('n_rows') * 99 // 100

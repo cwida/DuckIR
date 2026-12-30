@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/delete/f32.benchmark
+# description: delete with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/delete.benchmark.in
+DATASET=sift
+QUANTIZATION=f32
