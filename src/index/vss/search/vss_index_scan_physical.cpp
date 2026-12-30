@@ -36,15 +36,17 @@ void VSSIndexScanState::EndSearch() {
 	guard.reset();
 }
 
-class VSSScanGlobalSourceState : public GlobalSourceState, public VSSIndexScanState {
+class VSSScanGlobalSourceState : public GlobalSourceState {
 public:
 	VSSScanGlobalSourceState(ClientContext &context, const PhysicalVSSIndexScan &op,
 	                         const VSSIndexScanBindData &bind_data)
-	    : VSSIndexScanState(bind_data), op(op), table(bind_data.table.GetStorage()),
+	    : scan_state(bind_data), op(op), table(bind_data.table.GetStorage()),
 	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)), search_started(false),
 	      search_completed(false) {
 	}
 
+	// Declared first so it is destroyed last: it holds the search guard.
+	VSSIndexScanState scan_state;
 	const PhysicalVSSIndexScan &op;
 	DataTable &table;
 	DuckTransaction &transaction;
@@ -64,11 +66,12 @@ public:
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		// The cursor goes before FinishTask, after which the search can end.
 		{
-			const auto &index = g_state.guard->index;
+			auto &scan_state = g_state.scan_state;
+			const auto &index = scan_state.guard->index;
 			const auto &mirror = index.GetRowGroupIndex(row_group_id);
 			const auto rows = index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id);
-			auto search_cursor = g_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
-			search_cursor->Next(ScaleNProbeByLiveRows(g_state.n_probe, mirror));
+			auto search_cursor = scan_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
+			search_cursor->Next(ScaleNProbeByLiveRows(scan_state.n_probe, mirror));
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -95,7 +98,8 @@ public:
 	void Schedule() override {
 		auto &context = GetClientContext();
 		vector<shared_ptr<Task>> tasks;
-		for (idx_t row_group_id = 0; row_group_id < g_state.guard->index.GetNumRowGroups(); row_group_id++) {
+		const auto num_row_groups = g_state.scan_state.guard->index.GetNumRowGroups();
+		for (idx_t row_group_id = 0; row_group_id < num_row_groups; row_group_id++) {
 			tasks.push_back(
 			    make_uniq<VSSScanSearchTask>(shared_from_this(), context, g_state, g_state.op, row_group_id));
 		}
@@ -108,7 +112,7 @@ public:
 	}
 
 	void FinishEvent() override {
-		g_state.EndSearch();
+		g_state.scan_state.EndSearch();
 
 		g_state.search_completed = true;
 
@@ -127,7 +131,7 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 
 	// Trigger parallel search of all row groups.
 	if (!g_state.search_started.exchange(true)) {
-		g_state.StartSearch(context.client);
+		g_state.scan_state.StartSearch(context.client);
 		auto &executor = Executor::Get(context.client);
 		auto event = make_shared_ptr<VSSScanSearchEvent>(executor, g_state);
 		executor.AddEvent(event);
@@ -140,7 +144,7 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 		return g_state.BlockSource(input.interrupt_state);
 	}
 
-	return EmitResults(context.client, g_state, output_chunk);
+	return EmitResults(context.client, g_state.scan_state, output_chunk);
 }
 
 SourceResultType PhysicalVSSIndexScan::EmitResults(ClientContext &context, VSSIndexScanState &state,
