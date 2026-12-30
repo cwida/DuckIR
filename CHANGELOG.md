@@ -22,7 +22,7 @@ Types of changes:
 ### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.4.0...HEAD)
 
 - Fixed search, sync and index info after reopening indexes created with lowercase or mixed-case `USING duckir_vss`. [#132](https://github.com/cwida/DuckIR/pull/132)
-- With `sort_rows = true`, each INSERT worker clusters batches of at least 2,048 indexable vectors for disk locality. [#137](https://github.com/cwida/DuckIR/pull/137)
+- With `sort_rows = true`, each INSERT worker clusters batches of at least 2,048 indexable vectors for disk locality. Sync can skip k-means for matching full row groups. [#137](https://github.com/cwida/DuckIR/pull/137)
 - Incorporated a faster FHT rotation for preprocessing. Storage version bump: 9 -> 10 [(#116)](https://github.com/cwida/DuckIR/pull/116).
 - Improved clarity of the incompatible index storage version error [(#117)](https://github.com/cwida/DuckIR/pull/117).
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).

@@ -1,4 +1,5 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -13,7 +14,87 @@
 #include "index/vss/vss_module.hpp"
 #include "index/vss/vss_qvec8.hpp"
 
+#include <string_view>
+
 namespace duckdb {
+
+// At most one transaction's batches per index. Only the committing connection publishes them.
+struct VSSSortFit {
+	explicit VSSSortFit(ClientContext &context) : allocator(BufferAllocator::Get(context)) {
+	}
+	DuckDBMemoryAllocator allocator;
+	unique_ptr<PDX::ADSamplingPruner> rotation;
+	PDX::SAQModel model;
+	std::optional<hash_t> sample;
+	unordered_map<hash_t, PDX::SortedClusters> batches;
+
+	void SaveSortedBatch(hash_t hash, const PDX::KMeansResult &groups, bool training, idx_t budget) {
+		const auto bytes = groups.centroids.size() * sizeof(float) + groups.assignments.size() * sizeof(uint32_t);
+		if (!hash || (!training && batches.size() >= budget / bytes)) {
+			return;
+		}
+		batches.try_emplace(hash, groups, allocator);
+		if (training) {
+			sample = hash;
+		}
+	}
+};
+
+// The outer pointer belongs to the index. DROP can retire it before the transaction ends.
+struct VSSClusteringHint : ClientContextState {
+	mutex lock;
+	weak_ptr<shared_ptr<VSSSortFit>> target;
+	shared_ptr<VSSSortFit> pending;
+
+	void TransactionCommit(MetaTransaction &, ClientContext &) override {
+		auto slot = target.lock();
+		if (slot && pending && !pending->batches.empty()) {
+			slot->atomic_store(pending);
+		}
+		pending.reset();
+	}
+
+	void TransactionRollback(MetaTransaction &, ClientContext &) override {
+		pending.reset();
+	}
+};
+
+// Hash every row before projection. INSERT combines these hashes in output order.
+static hash_t HashRows(const float *rows, idx_t i, idx_t dims) {
+	return std::hash<std::string_view> {}({reinterpret_cast<const char *>(rows + i * dims), dims * sizeof(float)});
+}
+
+shared_ptr<PDX::SortedClusters> VSSWrapper::FindSortedBatch(const float *rows, const row_t *ids, row_t start,
+                                                            idx_t count) {
+	auto fit = sorted_batches->atomic_load();
+	if (!fit) {
+		return nullptr;
+	}
+	hash_t hash = count;
+	const auto dims = GetNumDimensions();
+	for (idx_t i = 0; i < count; i++) {
+		if (ids[i] != start + static_cast<row_t>(i)) {
+			return nullptr;
+		}
+		hash = Hash(hash ^ HashRows(rows, i, dims));
+	}
+	auto it = fit->batches.find(hash);
+	if (it == fit->batches.end()) {
+		return nullptr;
+	}
+	if (fit->rotation) {
+		// Only the group that trained the provisional fit can establish the index-wide projection.
+		if (!NeedsSAQFit() || fit->sample != hash) {
+			return nullptr;
+		}
+		const auto matrix = fit->rotation->GetMatrix();
+		auto rotation = skmeans::AllocateBuffer<float>(memory_allocator, matrix.size());
+		std::copy_n(matrix.data(), matrix.size(), rotation.get());
+		InstallSAQFit({std::move(rotation), std::move(fit->model)});
+		fit->rotation.reset();
+	}
+	return shared_ptr<PDX::SortedClusters>(fit, &it->second);
+}
 
 // The last index with sort_rows enabled in DuckDB's index list determines the order.
 struct VSSSortRowsTarget {
@@ -63,7 +144,49 @@ void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, Selec
 	if (num_clusters == 1) {
 		return;
 	}
-	const auto config = MakePDXIndexConfig(num_clusters, state.executor.get(), 0);
+	auto config = MakePDXIndexConfig(num_clusters, state.executor.get(), 0);
+	const bool full = count == GetRowGroupSize() && state.count == count;
+	auto hint = context.registered_state->GetOrCreate<VSSClusteringHint>("duckir_vss_sorted_batches");
+	shared_ptr<VSSSortFit> fit;
+	bool training = false;
+	const PDX::ADSamplingPruner *rotation = nullptr;
+	{
+		const lock_guard<mutex> guard(hint->lock);
+		if (hint->target.lock() != vss_wrapper->sorted_batches || !hint->pending) {
+			hint->target = vss_wrapper->sorted_batches;
+			hint->pending = make_shared_ptr<VSSSortFit>(context);
+		}
+		fit = hint->pending;
+		rotation = fit->rotation.get();
+		if (!state.rotate && !rotation) {
+			{
+				const lock_guard<mutex> installed(vss_wrapper->fit_lock);
+				if (!vss_wrapper->NeedsSAQFit()) {
+					rotation = &vss_wrapper->GetPruner();
+				}
+			}
+			// A larger group samples different rows after sorting. Leave its fit to sync.
+			if (!rotation && full && count <= PDX::SAQ_FIT_SAMPLE_SIZE) {
+				auto provisional = vss_wrapper->TrainSAQ(state.embeddings, count, state.executor.get());
+				fit->rotation = make_uniq<PDX::ADSamplingPruner>(
+				    provisional.model.num_dimensions, provisional.rotation.get(), GetNumDimensions(), &fit->allocator);
+				fit->model = std::move(provisional.model);
+				rotation = fit->rotation.get();
+				training = true;
+			}
+		}
+	}
+	skmeans::AllocatedBuffer<hash_t> hashes;
+	if (full && (state.rotate || rotation)) {
+		hashes = skmeans::AllocateBuffer<hash_t>(fit->allocator, count);
+		for (idx_t i = 0; i < count; i++) {
+			hashes[i] = HashRows(state.embeddings, i, GetNumDimensions());
+		}
+	}
+	if (rotation) {
+		vss_wrapper->Rotate(*rotation, state.embeddings, state.count, state.executor.get());
+		config.num_dimensions = rotation->GetOutputDimensions();
+	}
 	const auto groups =
 	    PDX::IVFUtils(*config.executor, config.allocator)
 	        .ComputeKMeans(state.embeddings, state.count, config.num_dimensions, config.num_clusters,
@@ -85,6 +208,14 @@ void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, Selec
 		}
 	}
 	D_ASSERT(pos == state.count);
+	if (hashes) {
+		hash_t hash = count;
+		for (idx_t i = 0; i < count; i++) {
+			hash = Hash(hash ^ hashes[order.get_index(i)]);
+		}
+		const lock_guard<mutex> guard(hint->lock);
+		fit->SaveSortedBatch(hash, groups, training, buffer_manager.GetMaxMemory() / 16);
+	}
 }
 
 class VSSSortRowsGlobalState : public GlobalOperatorState {

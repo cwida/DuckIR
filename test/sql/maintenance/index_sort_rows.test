@@ -195,3 +195,26 @@ query II
 EXPLAIN INSERT INTO lean SELECT * FROM lean;
 ----
 physical_plan	<!REGEX>:.*DUCKIR_VSS_SORT_ROWS.*
+
+# A whole first group can supply the lean fit. A subsequent INSERT uses the installed projection.
+statement ok
+DROP TABLE lean;
+SET threads = 1;
+CREATE OR REPLACE MACRO vec(i) AS [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(256)]::FLOAT[256];
+CREATE TABLE lean (id INTEGER, emb QVEC8(256));
+CREATE INDEX ls ON lean USING DUCKIR_VSS (emb) WITH (quantization = 'u2', seed = 1, sort_rows = true);
+
+loop i 0 2
+
+statement ok
+INSERT INTO lean SELECT i, vec(i)::QVEC8(256) FROM range({i} * 16384, ({i} + 1) * 16384) r(i);
+
+query I
+SELECT id = {i} * 16384 + 9000 FROM lean ORDER BY array_distance(emb, vec({i} * 16384 + 9000)) LIMIT 1;
+----
+true
+
+endloop
+
+statement ok
+RESET threads;

@@ -41,8 +41,13 @@ the buffered rows in input order and passes the rest through. Wide rows can exce
 
 Sorting applies to ordinary INSERTs after DuckDB resolves the target columns. It skips `RETURNING` and conflict
 handling. If several indexes enable sorting, the last one in DuckDB's index list determines the order.
-Existing rows stay in place. DuckDB determines the physical row groups at commit. The next sync builds mirrors
-from those rows as usual.
+Existing rows stay in place. DuckDB determines the physical row groups at commit.
+
+Sync still reads the committed rows. It can skip k-means when a full row group matches a saved batch from
+INSERT by row count and an order-sensitive fingerprint of its vectors. Partial or changed groups use the
+usual build. For u4 and u2, INSERT uses the index's SAQ projection when available. Otherwise, a full batch
+can supply a provisional fit. Sync adopts it only if the same batch forms the entire row group it would
+use to fit SAQ. A partial batch never supplies a fit.
 
 ## Quantization
 

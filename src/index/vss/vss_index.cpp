@@ -785,6 +785,9 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	{
 		const lock_guard<mutex> staging(commit_staging_lock);
 		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
+		if (!has_unindexed_rows && vss_wrapper->sorted_batches) {
+			vss_wrapper->sorted_batches->atomic_store(nullptr);
+		}
 	}
 
 	FinishSync(context, table);
