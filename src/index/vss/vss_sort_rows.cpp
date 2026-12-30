@@ -61,7 +61,8 @@ struct VSSClusteringHint : ClientContextState {
 
 // Hash every row before projection. INSERT combines these hashes in output order.
 static hash_t HashRows(const float *rows, idx_t i, idx_t dims) {
-	return std::hash<std::string_view> {}({reinterpret_cast<const char *>(rows + i * dims), dims * sizeof(float)});
+	return std::hash<std::string_view> {}(
+	    {reinterpret_cast<const char *>(rows + i * dims), NumericCast<size_t>(dims * sizeof(float))});
 }
 
 shared_ptr<PDX::SortedClusters> VSSWrapper::FindSortedBatch(const float *rows, const row_t *ids, row_t start,
