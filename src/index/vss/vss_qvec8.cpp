@@ -12,11 +12,6 @@
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/type_constructor.hpp"
-#include "duckdb/optimizer/optimizer_extension.hpp"
-#include "duckdb/parser/parsed_data/alter_table_info.hpp"
-#include "duckdb/planner/operator/logical_alter.hpp"
-#include "duckdb/planner/operator/logical_create_table.hpp"
-#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 
 namespace duckdb {
 
@@ -175,32 +170,6 @@ static BoundCastInfo BindToQVec8FromBlobCast(BindCastInput &input, const Logical
 	return BoundCastInfo(CheckRecordCast);
 }
 
-// QVEC8 codes compress poorly. Avoid decompression at each random fetch unless the user chose a compression.
-static void StoreUncompressed(ColumnDefinition &column) {
-	if (QVec8Type::Is(column.Type()) && !column.Generated() &&
-	    column.CompressionType() == CompressionType::COMPRESSION_AUTO) {
-		column.SetCompressionType(CompressionType::COMPRESSION_UNCOMPRESSED);
-	}
-}
-
-static void StoreQVec8ColumnsUncompressed(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
-		auto &columns = plan->Cast<LogicalCreateTable>().info->Base().columns;
-		for (idx_t i = 0; i < columns.LogicalColumnCount(); i++) {
-			StoreUncompressed(columns.GetColumnMutable(LogicalIndex(i)));
-		}
-		return;
-	}
-	if (plan->type != LogicalOperatorType::LOGICAL_ALTER) {
-		return;
-	}
-	auto &alter = *plan->Cast<LogicalAlter>().info;
-	if (alter.type == AlterType::ALTER_TABLE &&
-	    alter.Cast<AlterTableInfo>().alter_table_type == AlterTableType::ADD_COLUMN) {
-		StoreUncompressed(alter.Cast<AddColumnInfo>().new_column);
-	}
-}
-
 void VSSModule::RegisterQVec8(ExtensionLoader &loader) {
 	const auto name = QVec8Type::NAME;
 	TypeConstructorSet constructors {Identifier(name)};
@@ -220,10 +189,6 @@ void VSSModule::RegisterQVec8(ExtensionLoader &loader) {
 	loader.RegisterCastFunction(any_qvec8, any_qvec8, BindToQVec8FromBlobCast, -1);
 	loader.RegisterCastFunction(any_qvec8, LogicalType(LogicalTypeId::BLOB),
 	                            BoundCastInfo(DefaultCasts::ReinterpretCast), -1);
-
-	OptimizerExtension storage;
-	storage.pre_optimize_function = StoreQVec8ColumnsUncompressed;
-	OptimizerExtension::Register(loader.GetDatabaseInstance().config, std::move(storage));
 }
 
 } // namespace duckdb

@@ -162,7 +162,7 @@ Available index options:
   - `'f32'`: full precision, no compression.
   - `'u8'`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `'f32'`.
   - `'u4'`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `'u8'` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
-  - `'u2'` ([lean mode](/docs/design/LEAN_MODE.md)) uses a budget of two bits per dimension for SAQ codes, or four for vectors of up to 128 dimensions. The budget counts whole 64-dimensional chunks. IVF computes only the coded PCA components. DuckIR ranks candidates on the full vectors in the table. Requires a `QVEC8(N)` column with at least 64 dimensions and cluster paging.
+  - `'u2'` ([lean mode](/docs/VECTOR_INDEX.md#u2-lean-mode)) prunes with two-bit SAQ codes on average and ranks candidates on the full `QVEC8(N)` column. Requires cluster paging and at least 64 dimensions. Vectors up to 128 dimensions use four-bit codes.
 - `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe` (see below).
   - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to probe all clusters.
 - `seed`

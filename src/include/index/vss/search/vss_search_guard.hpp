@@ -7,10 +7,7 @@
 
 namespace duckdb {
 
-class DataTable;
 class DuckTableEntry;
-template <class TARGET>
-class IndexReadHandle;
 class VSSIndex;
 
 // What a plan needs of its index without holding it, as of planning: the oid that finds the index again when the query
@@ -28,7 +25,7 @@ struct VSSIndexPlanInfo {
 // query takes the lock once.
 class VSSSearchGuard {
 public:
-	explicit VSSSearchGuard(const IndexReadHandle<VSSIndex> &handle);
+	explicit VSSSearchGuard(VSSIndex &index);
 	~VSSSearchGuard();
 
 	VSSIndex &index;
@@ -43,9 +40,6 @@ public:
 	mutex lock;
 	unordered_map<idx_t, weak_ptr<VSSSearchGuard>> guards;
 };
-
-// Pin a bound index without syncing or taking the search lock. A concurrent DROP may have removed it.
-shared_ptr<VSSSearchGuard> FindVSSIndex(DataTable &table, idx_t index_oid);
 
 // The running query's guard on the index with this oid, synced with the table: the first operator that asks creates it.
 // Throws a TransactionException when a concurrent transaction dropped the index.

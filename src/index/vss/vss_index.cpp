@@ -108,17 +108,6 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 	} else {
 		throw InternalException("Unsupported quantization: %s", index_options.quantization);
 	}
-	if (index_options.lean) {
-		if (!enable_cluster_paging) {
-			throw InvalidInputException("DuckIR VSS index quantization 'u2' needs duckir_vss_enable_cluster_paging");
-		}
-		vss_wrapper->lean_source = make_uniq<VSSLeanSource>(GetScanColumnIds(), GetScanTypes());
-	}
-	// The pruner, before any row group. A persisted index creates or restores and reserves it as it loads, below.
-	if (!persistence_info.IsValid()) {
-		vss_wrapper->CreatePruner();
-		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
-	}
 	enable_cluster_cache_tiers = VSSSettings::AreClusterCacheTiersEnabled(db_instance);
 	// An index created in this session pages its row groups from their temporary chains.
 	if (enable_cluster_paging && !storage_reader) {
@@ -128,10 +117,21 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 		storage_reader->counters.enabled = enable_cluster_paging_counters;
 		storage_reader->enable_cluster_cache_tiers = enable_cluster_cache_tiers;
 	}
-	if (persistence_info.IsValid() && !bind_error.HasError()) {
-		try {
-			vss_wrapper->CreatePruner();
-			UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
+	function_matcher = MakeFunctionMatcher(*vss_wrapper);
+	if (bind_error.HasError()) {
+		return;
+	}
+	try {
+		if (index_options.lean) {
+			if (!enable_cluster_paging) {
+				throw InvalidInputException(
+				    "DuckIR VSS index quantization 'u2' needs duckir_vss_enable_cluster_paging");
+			}
+			vss_wrapper->lean_source = make_uniq<VSSLeanSource>(GetScanColumnIds(), GetScanTypes());
+		}
+		vss_wrapper->CreatePruner();
+		UpdateReservedMemory(static_cast<int64_t>(vss_wrapper->GetSelfManagedMemorySizeInBytes()));
+		if (persistence_info.IsValid()) {
 			LoadRowGroups(*storage_reader, directory, enable_cluster_paging);
 			persisted_row_end = directory.row_groups.empty() ? 0 : directory.row_groups.back().row_end;
 			// If first_reused_row_id is among the persisted options, a row id was reused. The reconcile must rebuild
@@ -142,12 +142,13 @@ VSSIndex::VSSIndex(const Identifier &name, IndexConstraintType index_constraint_
 				RemoveRowGroupsOverlapping(first_reused_row_id, NumericLimits<row_t>::Maximum());
 			}
 			needs_reconciliation = true;
-		} catch (std::exception &ex) {
-			bind_error = ErrorData(ex);
 		}
+	} catch (std::exception &ex) {
+		if (!persistence_info.IsValid()) {
+			throw;
+		}
+		bind_error = ErrorData(ex);
 	}
-
-	function_matcher = MakeFunctionMatcher(*vss_wrapper.get());
 }
 
 // Indexes are destroyed before DuckDB's buffer manager (DatabaseInstance::~DatabaseInstance).
@@ -499,7 +500,7 @@ static void GatherRowIds(const row_t *row_ids, const SelectionVector &sel, const
 
 template <bool HAS_SEL>
 SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *const scanned_embeddings,
-                                      const idx_t indexable_count) const {
+                                      const idx_t indexable_count) {
 	const auto num_dimensions = GetNumDimensions();
 	float *const output_embeddings = state.embeddings + state.count * num_dimensions;
 	float *const indexable_embeddings = GatherEmbeddings<HAS_SEL>(state, scanned_embeddings, state.indexable_sel,
@@ -523,7 +524,7 @@ SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk
 }
 
 SinkResultType VSSIndex::Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel,
-                              const idx_t count) const {
+                              const idx_t count) {
 	D_ASSERT(chunk.ColumnCount() == 2);
 	auto &state = sink_state.Cast<VSSIndexSinkState>();
 	const auto num_dimensions = GetNumDimensions();
@@ -802,7 +803,7 @@ void VSSIndex::FinishSync(ClientContext &context, DataTable &table) {
 	// Sample after reading the rows, while the exclusive search lock still protects the mirrors.
 	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
 	DispatchWrapper([&](auto &wrapper) { wrapper.FinalizeRowGroups(is_closed, last_commit); });
-	if (vss_wrapper->options.quantization == PDX::Quantization::SAQ) {
+	if (GetOptions().quantization == PDX::SAQ && !GetOptions().lean) {
 		ReencodeClosedRowGroups(context, table);
 	}
 	// Page closed mirrors without append headroom. The open one stays on the heap.
@@ -845,7 +846,7 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 }
 
 unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context,
-                                                              const IndexSinkInput &sink_input) const {
+                                                              const IndexSinkInput &sink_input) {
 	D_ASSERT(sink_input.num_rows <= sink_input.row_group.count);
 	// One DuckDB row group of transformed embeddings at a time, in a DuckDB buffer of the rows fetched.
 	const auto num_dimensions = GetNumDimensions();

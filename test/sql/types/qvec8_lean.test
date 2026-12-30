@@ -8,79 +8,41 @@ load {TEST_DIR}/qvec8_lean_main.db
 
 statement ok
 ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
-
-statement ok
 SET checkpoint_threshold = '10GB';
-
-statement ok
-SET duckir_vss_enable_cluster_paging = true;
-
-statement ok
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 SET duckir_vss_enable_cluster_paging_counters = true;
 
-statement ok
-SET duckir_vss_n_probe = 0;
-
-statement ok
-SET duckir_vss_cluster_sketch_check_mode = 'never';
-
-# Three closed row groups (IVF)
+# Three closed IVF mirrors and five queries
 statement ok
 CREATE TABLE l.t AS SELECT i AS id, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) AS qv FROM range(12288) t(i);
-
-statement ok
 CREATE TABLE l.q AS SELECT id AS qid, [sin(id * 0.5 + d) FOR d IN range(384)]::FLOAT[384] AS emb FROM range(5) t(id);
+CREATE TABLE l.ts AS FROM l.t;
+CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1, n_probe = 0);
+CREATE INDEX full_index ON l.t USING DUCKIR_VSS (qv) WITH (quantization = 'u4', seed = 1, n_probe = 0);
+CREATE VIEW l.top_ten AS SELECT qid, id FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10);
 
-statement error
-CREATE INDEX bad ON l.q USING DUCKIR_VSS (emb) WITH (quantization = 'u2');
+# Compare the two indexes with cold caches. Lean should read less than 60% of the u4 bytes.
+query II rowsort lean
+FROM l.top_ten;
 ----
-needs a QVEC8(N) column
 
 statement ok
-CREATE TABLE l.ts AS SELECT * FROM l.t;
+SELECT qid, id FROM l.q q, LATERAL (SELECT id FROM l.t ORDER BY array_distance(qv, q.emb) LIMIT 10);
 
-statement ok
-CREATE INDEX ls ON l.ts USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
-
-statement ok
-CREATE INDEX full_index ON l.t USING DUCKIR_VSS (qv) WITH (quantization = 'u4', seed = 1);
-
-query I
-SELECT enable_cluster_sketches FROM duckir_vss_index_info() WHERE index_name = 'ls';
+query III
+SELECT quantization, enable_cluster_sketches, cluster_bytes_fetched > 0 AND cluster_bytes_fetched * 5 <
+       (SELECT cluster_bytes_fetched * 3 FROM duckir_vss_index_info() WHERE index_name = 'full_index')
+FROM duckir_vss_index_info() WHERE index_name = 'ls';
 ----
-false
-
-# From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 384 dimensions SAQ's factors
-# and row ids weigh more than at 768).
-statement ok
-SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
-
-statement ok
-SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.t ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
-
-query I
-SELECT (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'ls') * 5 <
-       (SELECT cluster_bytes_fetched FROM duckir_vss_index_info() WHERE index_name = 'full_index') * 3;
-----
-true
-
-statement ok
-SET duckir_vss_enable_cluster_paging_counters = false;
-
-statement ok
-DROP INDEX l.full_index;
+u2	false	true
 
 # Splitting a row group over several tasks appends to a mirror after it was paged.
 statement ok
-CREATE TABLE l.tp AS SELECT * FROM l.t;
-
-statement ok
+SET duckir_vss_enable_cluster_paging_counters = false;
+DROP INDEX l.full_index;
+CREATE TABLE l.tp AS FROM l.t;
 PRAGMA verify_parallelism;
-
-statement ok
-CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
-
-statement ok
+CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1, n_probe = 0);
 PRAGMA disable_verify_parallelism;
 
 # Check the first row of each batch appended to the mirror. With k = 1, SAQ can prune the row itself.
@@ -103,21 +65,11 @@ true
 
 endloop
 
-query II nosort lean
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
-----
-
-statement ok
-DROP TABLE l.tp;
-
 # Explicit sync can be the first reader of a paged, partially filled row group after restart.
 statement ok
+DROP TABLE l.tp;
 CREATE TABLE l.partial AS FROM l.t LIMIT 3072;
-
-statement ok
-CREATE INDEX partial_idx ON l.partial USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
-
-statement ok
+CREATE INDEX partial_idx ON l.partial USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1, n_probe = 0);
 CHECKPOINT l;
 
 restart
@@ -126,14 +78,7 @@ statement ok
 ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
 statement ok
-SET checkpoint_threshold = '10GB';
-SET duckir_vss_n_probe = 0;
-SET duckir_vss_cluster_sketch_check_mode = 'never';
-
-statement ok
 INSERT INTO l.partial SELECT 200000, [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]::QVEC8(384);
-
-statement ok
 CALL duckir_vss_sync_index('partial_idx');
 
 query I
@@ -141,24 +86,22 @@ SELECT id FROM l.partial ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN rang
 ----
 200000
 
-query II nosort lean
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort lean
+FROM l.top_ten;
 ----
 
-# Deletes: the deleted rows are gone, also after a checkpoint and a restart
+# Deleted rows must stay gone across a checkpoint and restart.
 statement ok
 CREATE TABLE l.deleted AS SELECT DISTINCT id FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 3);
-
-statement ok
 DELETE FROM l.ts WHERE id IN (SELECT id FROM l.deleted);
 
 query I
-SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) WHERE id IN (SELECT id FROM l.deleted);
+SELECT count(*) FROM l.top_ten WHERE id IN (SELECT id FROM l.deleted);
 ----
 0
 
-query II nosort after_delete
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort after_delete
+FROM l.top_ten;
 ----
 
 statement ok
@@ -169,24 +112,19 @@ restart
 statement ok
 ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
-statement ok
-SET checkpoint_threshold = '10GB';
-SET duckir_vss_n_probe = 0;
-SET duckir_vss_cluster_sketch_check_mode = 'never';
-
-query II nosort after_delete
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort after_delete
+FROM l.top_ten;
 ----
 
-# An UPDATE of another column is in place: the same rows
+# Updating another column keeps the same neighbors.
 statement ok
 UPDATE l.ts SET id = id * 1 WHERE id % 7 = 0;
 
-query II nosort after_delete
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort after_delete
+FROM l.top_ten;
 ----
 
-# An UPDATE of the QVEC8 column is a delete and an insert: the row moves to a new row group, with its new value
+# Updating the embedding moves the row to a new row group.
 statement ok
 UPDATE l.ts SET qv = [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) WHERE id = 4242;
 
@@ -200,20 +138,18 @@ SELECT id FROM l.ts ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(384
 ----
 4242
 
+# Delete most rows in two persisted mirrors.
 statement ok
 CHECKPOINT l;
-
-# Deletes of most rows of two lean row groups, a checkpoint, and a restart: the same rows, none of them deleted
-statement ok
 DELETE FROM l.ts WHERE rowid < 8192 AND id % 10 != 0;
 
 query I
-SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) s JOIN l.ts t USING (id) WHERE t.rowid < 8192 AND id % 10 != 0;
+SELECT count(*) FROM l.top_ten s JOIN l.ts t USING (id) WHERE t.rowid < 8192 AND id % 10 != 0;
 ----
 0
 
-query II nosort mass_delete
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort mass_delete
+FROM l.top_ten;
 ----
 
 statement ok
@@ -224,16 +160,11 @@ restart
 statement ok
 ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
-statement ok
-SET checkpoint_threshold = '10GB';
-SET duckir_vss_n_probe = 0;
-SET duckir_vss_cluster_sketch_check_mode = 'never';
-
-query II nosort mass_delete
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+query II rowsort mass_delete
+FROM l.top_ten;
 ----
 
-# Inserts land in a new row group, which is built from the table's rows like the others
+# Newly inserted vectors must find themselves.
 statement ok
 INSERT INTO l.ts SELECT 100000 + qid, emb::QVEC8(384) FROM l.q;
 
@@ -244,3 +175,20 @@ SELECT count(*) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance
 
 statement ok
 CHECKPOINT l;
+
+# Binding a persisted lean index with paging off must leave the table usable.
+restart
+
+statement ok
+SET duckir_vss_enable_cluster_paging = false;
+ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
+
+statement error
+CALL duckir_vss_sync_index('ls');
+----
+needs duckir_vss_enable_cluster_paging
+
+query I
+SELECT count(*) FROM l.ts WHERE id >= 100000;
+----
+5

@@ -35,26 +35,24 @@ void VSSLeanSource::ForEachRecord(const ROW_ID *row_ids, const idx_t count, ROW_
 				i++;
 			}
 			if (validity.RowIsValid(fetched)) {
-				row(start + i, records[fetched]);
+				row(start + i, QVec8Type::GetRecord(records[fetched], codec.num_dimensions));
 			}
 		}
 	}
 }
 
 void VSSLeanSource::FetchRows(const uint32_t *row_ids, const size_t count, const RowFunction &row) {
-	ForEachRecord(row_ids, count, [&](const idx_t i, const string_t &value) {
-		const auto record = QVec8Type::GetRecord(value, codec.num_dimensions);
-		row(i, record.params, record.codes);
-	});
+	ForEachRecord(row_ids, count,
+	              [&](const idx_t i, const PDX::LVQRecord &record) { row(i, record.params, record.codes); });
 }
 
-void VSSLeanSource::ReadEmbeddings(const row_t *row_ids, const idx_t count, float *out) {
+void VSSLeanSource::ReadEmbeddings(const std::vector<size_t> &row_ids, float *out) const {
 	idx_t num_read = 0;
-	ForEachRecord(row_ids, count, [&](const idx_t i, const string_t &value) {
-		codec.Decode(QVec8Type::GetRecord(value, codec.num_dimensions), out + i * codec.num_dimensions);
+	ForEachRecord(row_ids.data(), row_ids.size(), [&](const idx_t i, const PDX::LVQRecord &record) {
+		codec.Decode(record, out + i * codec.num_dimensions);
 		num_read++;
 	});
-	if (num_read != count) {
+	if (num_read != row_ids.size()) {
 		throw InternalException("DuckIR VSS: the table no longer holds a row of a lean row group");
 	}
 }

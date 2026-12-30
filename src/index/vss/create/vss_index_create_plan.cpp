@@ -45,10 +45,7 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 		    PDX::PDX_MAX_DIMS, arr_dims);
 	}
 
-	VSSIndexOptions::Validate(create_index.info->options, arr_dims);
-	if (VSSIndexOptions::Parse(create_index.info->options).lean && !QVec8Type::Is(arr_type)) {
-		throw BinderException("DuckIR VSS index quantization 'u2' needs a QVEC8(N) column");
-	}
+	VSSIndexOptions::Validate(create_index.info->options, arr_type);
 
 	// Projection to execute expressions on the key columns
 	vector<LogicalType> new_column_types;

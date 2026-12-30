@@ -64,9 +64,22 @@ Additionally, we opt out of SAQ's dynamic bit allocation at lower dimensionaliti
 
 ### `'u2'` (lean mode)
 
-The local IVF index budgets 128 bits of SAQ codes per 64-dimensional chunk, counting a partial last chunk as a full one. For vectors of up to 128 dimensions it uses 256 bits per chunk.
-For a 768-dimensional vector, IVF computes and codes the first 576 PCA components.
-DuckIR ranks the survivors on all 768 dimensions of the table's [QVEC8 column](design/LEAN_MODE.md). This requires cluster paging.
+Lean mode requires a `QVEC8(N)` column, at least 64 dimensions and cluster paging. Cluster sketches default to off.
+The IVF mirrors share one SAQ fit. They prune candidates using only the leading PCA components.
+For a 768-dimensional vector, PDX projects 576 components, codes the first 192 with four bits each and the next
+384 with two bits each. At fit time it scales the projection to preserve the sample's total variance.
+
+The budget counts 64-dimensional chunks, rounding up a partial chunk. The first and last quarters of the chunks
+(both rounded up) use four and zero bits per component, respectively. The middle uses two. Vectors up to 128
+dimensions use four bits throughout. Each row also stores an additive factor and a scale per coded segment.
+
+DuckIR fetches the survivors by row ID. PDX ranks their LVQ8 codes across all dimensions with an int8 query
+prepared once per search. Flat mirrors also use all dimensions. New QVEC8 columns default to uncompressed
+storage to avoid decompressing a segment for each lookup.
+
+Updating an indexed vector deletes a row and inserts a new one. Deletes leave tombstones in paged mirrors.
+A checkpoint keeps their chains and DuckIR reconciles them on reload. Appending to a paged lean mirror requires
+rebuilding it from the table.
 
 ## Cluster Order
 

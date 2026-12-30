@@ -260,10 +260,10 @@ private:
 public:
 	// todo@gropaul: Should become a virtual of RGPartitionedIndex, implemented by each index
 	// Takes the `count` rows of `chunk` that `sel` selects, all of them if it is unset.
-	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count) const;
+	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count);
 	// todo@gropaul: Becomes a virtual of RGPartitionedIndex, implemented by each index
 	// A sink state for `sink_input.num_rows` rows of one row group.
-	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input) const;
+	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input);
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// Builds the state's row group from the rows it took. Two states of one row group (a row group DuckDB split over
 	// scan tasks) append the second's rows.
@@ -277,7 +277,7 @@ private:
 	// without HAS_SEL.
 	template <bool HAS_SEL>
 	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *scanned_embeddings,
-	                            idx_t indexable_count) const;
+	                            idx_t indexable_count);
 	// As of the last published commit, or with `all_committed` of every commit, published or not.
 	TransactionData GetCommittedSnapshot(bool all_committed = false) const;
 	// The columns a TableRangeScanner of the indexed rows reads: the indexed column and the row ids.
@@ -459,8 +459,7 @@ public:
 	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
 	                                                           const float *preprocessed_query_embedding,
 	                                                           const PDX::CentroidRankingQuery *ranking_query);
-	// The transformed query encoded once for the centroids of every index it ranks. Null before the u4 fit, while
-	// every mirror is Flat.
+	// All IVF mirrors share the projected query. Flat mirrors always need the full normalized query.
 	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding,
 	                                                            const float *normalized) const {
 		if (vss_wrapper->NeedsSAQFit()) {
@@ -484,7 +483,7 @@ public:
 		auto saq_query = make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model);
 		if (vss_wrapper->lean_source) {
 			const auto &codec = vss_wrapper->lean_source->codec;
-			auto fetched_rows_query = make_unsafe_uniq_array<float>(codec.num_dimensions);
+			auto fetched_rows_query = make_unsafe_uniq_array_uninitialized<float>(codec.num_dimensions);
 			codec.Rotate(normalized_query, fetched_rows_query.get());
 			saq_query->SetFetchedRowsQuery(fetched_rows_query.get(), codec.num_dimensions);
 		}

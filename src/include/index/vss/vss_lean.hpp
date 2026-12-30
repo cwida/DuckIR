@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace duckdb {
 
@@ -14,8 +15,6 @@ class DataTable;
 // PDX ranks the candidates left by SAQ on the QVEC8 records fetched from the table.
 class VSSLeanSource : public PDX::IRowSource {
 public:
-	static constexpr uint32_t LEAN_SAQ_BITS_PER_DIMENSION = 2;
-
 	VSSLeanSource(vector<StorageIndex> column_ids, vector<LogicalType> types)
 	    : codec(QVec8Type::GetNumDimensions(types[0])), column_ids(std::move(column_ids)), types(std::move(types)) {
 	}
@@ -26,7 +25,7 @@ public:
 
 	void FetchRows(const uint32_t *row_ids, size_t count, const RowFunction &row) override;
 	// Rebuilding a paged mirror needs the original, unrotated vectors.
-	void ReadEmbeddings(const row_t *row_ids, idx_t count, float *out);
+	void ReadEmbeddings(const std::vector<size_t> &row_ids, float *out) const;
 
 	const PDX::LVQ8Codec codec;
 
