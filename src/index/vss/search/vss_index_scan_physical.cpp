@@ -67,9 +67,10 @@ public:
 		// The cursor goes before FinishTask, after which the search can end.
 		{
 			auto &scan_state = g_state.scan_state;
-			const auto &index = scan_state.guard->index;
-			const auto &mirror = index.GetRowGroupIndex(row_group_id);
-			const auto rows = index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id);
+			const auto &guard = *scan_state.guard;
+			const auto &mirror = guard.index.GetRowGroupIndex(row_group_id);
+			const auto rows = guard.index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id,
+			                                               guard.has_own_transaction_deletes);
 			auto search_cursor = scan_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
 			search_cursor->Next(ScaleNProbeByLiveRows(scan_state.n_probe, mirror));
 		}

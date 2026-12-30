@@ -428,7 +428,7 @@ public:
 
 	// Under the search guard. No filter if every row is visible, an empty filter if none are.
 	std::optional<std::vector<size_t>> GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
-	                                                    idx_t row_group_idx) const;
+	                                                    idx_t row_group_idx, bool has_own_transaction_deletes) const;
 
 	// Every row of the index's row group at row_group_idx was deleted.
 	bool IsEmptyRowGroup(idx_t row_group_idx) const;

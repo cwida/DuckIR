@@ -231,11 +231,12 @@ VSSRowRange VSSIndex::GetRowGroupRange(const idx_t row_group_idx) const {
 }
 
 std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
-                                                              const idx_t row_group_idx) const {
+                                                              const idx_t row_group_idx,
+                                                              const bool has_own_transaction_deletes) const {
 	const auto &mirror =
 	    DispatchWrapper([&](auto &wrapper) -> const PDXRowGroup & { return wrapper.GetRowGroup(row_group_idx); });
 	// Sync applied committed deletes. Only newer inserts in this mirror or the reader's own deletes need filtering.
-	if (transaction.IsReadOnly() && transaction.GetSnapshotView().Sees(mirror.max_insert_commit)) {
+	if (!has_own_transaction_deletes && transaction.GetSnapshotView().Sees(mirror.max_insert_commit)) {
 		return std::nullopt;
 	}
 	const auto start = static_cast<idx_t>(mirror.row_start);

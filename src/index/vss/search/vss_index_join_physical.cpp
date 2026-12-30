@@ -60,7 +60,8 @@ public:
 			auto &storage = op.table.GetStorage();
 			for (idx_t i = 0; i < shared_predicate_evaluators.size(); i++) {
 				const auto &mirror = index.GetRowGroupIndex(i);
-				if (const auto rows = index.GetVisibleRowIds(transaction, storage, i)) {
+				if (const auto rows =
+				        index.GetVisibleRowIds(transaction, storage, i, guard->has_own_transaction_deletes)) {
 					shared_predicate_evaluators[i] = mirror.CreateSharedPredicateEvaluator(*rows);
 				}
 				n_probe_per_row_group.push_back(ScaleNProbeByLiveRows(clusters_to_probe_on_first_iteration, mirror));
