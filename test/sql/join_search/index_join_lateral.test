@@ -105,6 +105,12 @@ EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_di
 ----
 physical_plan	<!REGEX>:.*CROSS_PRODUCT.*
 
+# The results join back to the query rows on their row number, not on the query vector.
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+----
+physical_plan	<REGEX>:.*delim_index IS NOT DISTINCT FROM.*delim_index.*
+
 statement ok
 CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
 

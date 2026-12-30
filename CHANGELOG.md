@@ -36,6 +36,7 @@ Types of changes:
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
 - u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
 - u4 searches keep their recall on row groups with many deleted rows.
+- Faster `LATERAL` searches: results are joined back to the query rows on a row number instead of the query vector. Duplicate query vectors are now searched once per row.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

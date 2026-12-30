@@ -18,6 +18,7 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cross_product.hpp"
+#include "duckdb/planner/operator/logical_dependent_join.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
@@ -25,11 +26,13 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/data_table.hpp"
 
 #include "index/vss/vss_blob_codec.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/settings.hpp"
 
 #include "index/vss/vss_module.hpp"
 #include "index/vss/vss_index.hpp"
@@ -321,6 +324,11 @@ namespace duckdb {
  * arrive. Projections of a view or subquery over the table, which forward its
  * columns and the query vector, stay between the projection and the index join.
  *
+ * KeyQueryRowsByNumber makes DuckDB number the rows of q before it decorrelates
+ * such a search. The groups, partitions and join keys above are then that
+ * number instead of the query vector, and the DELIM_GET emits each row of q,
+ * with its number, also when several rows have the same query vector.
+ *
  * K is at most STANDARD_VECTOR_SIZE (LIMIT + OFFSET), so a query's rows fill at
  * most one output chunk. Descending orders, several ORDER BY keys, NULLS FIRST,
  * predicates that read the query row (e.g. `WHERE table.cat = q.cat`), query
@@ -494,7 +502,9 @@ public:
 		bool all_traced = true;
 		for (auto &expression : projection.expressions) {
 			ExpressionIterator::EnumerateExpression(expression, [&](Expression &child) {
-				if (child.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+				// Before decorrelation, an outer column (depth > 0) comes from the query row, not from the table.
+				if (child.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+				    child.Cast<BoundColumnRefExpression>().Depth() > 0) {
 					return;
 				}
 				const auto binding = child.Cast<BoundColumnRefExpression>().Binding();
@@ -1184,6 +1194,54 @@ public:
 		return true;
 	}
 
+	// Whether `op`, the subquery of a LATERAL join before DuckDB decorrelates it, holds an ORDER BY distance LIMIT K
+	// that an index can answer, with a correlated column of `join` as the query vector.
+	static bool HasCorrelatedSearch(ClientContext &context, const LogicalDependentJoin &join, LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_LIMIT &&
+		    op.children[0]->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+			const auto is_correlated_column = [&](const Expression &argument) {
+				return argument.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+				       std::any_of(join.correlated_columns.begin(), join.correlated_columns.end(),
+				                   [&](const CorrelatedColumnInfo &column) {
+					                   return column.binding == argument.Cast<BoundColumnRefExpression>().Binding();
+				                   });
+			};
+			auto &order = op.children[0]->Cast<LogicalOrder>();
+			IndexSearchMatch match;
+			return TryMatchIndexSearch(context, order.orders, *order.children[0], is_correlated_column, match);
+		}
+		return std::any_of(op.children.begin(), op.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+			return HasCorrelatedSearch(context, join, *child);
+		});
+	}
+
+	// Runs after binding, before DuckDB decorrelates the LATERAL joins. By default DuckDB groups and joins the results
+	// on the correlated columns, so every result row hashes and compares its whole query vector. For a search it now
+	// numbers the query rows and uses that number as the key, as it does itself for LIST columns
+	// (PerformDuplicateElimination in plan_subquery.cpp). Equal query vectors are then searched once per row.
+	static void KeyQueryRowsByNumber(ClientContext &context, Binder &binder, LogicalOperator &op) {
+		for (auto &child : op.children) {
+			KeyQueryRowsByNumber(context, binder, *child);
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+			return;
+		}
+		auto &join = op.Cast<LogicalDependentJoin>();
+		if (!join.perform_delim || join.any_join || !HasCorrelatedSearch(context, join, *join.children[1])) {
+			return;
+		}
+		const ColumnBinding row_number(binder.GenerateTableIndex(), ProjectionIndex(0));
+		join.correlated_columns.AddColumn(CorrelatedColumnInfo(row_number, LogicalType::BIGINT, "delim_index", 0));
+		join.correlated_columns.SetDelimIndexToZero();
+		join.perform_delim = false;
+	}
+
+	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+		if (statement.plan && Settings::Get<EnableOptimizerSetting>(input.context)) {
+			KeyQueryRowsByNumber(input.context, input.binder, *statement.plan);
+		}
+	}
+
 	// Finds the top K per query of a LATERAL join (scenario 4). DuckDB turns the `ORDER BY distance LIMIT K` of the
 	// subquery into a ROW_NUMBER window partitioned by the query row, and a FILTER on the row number. Its TopN window
 	// elimination then makes an AGGREGATE of them, grouped by the query row: `arg_min(payload, distance, K)` (or
@@ -1776,6 +1834,9 @@ public:
 void VSSModule::RegisterScanOptimizer(DatabaseInstance &db) {
 	// Register the optimizer extension
 	OptimizerExtension::Register(db.config, DuckIRScanOptimizer());
+	PlannerExtension planner_extension;
+	planner_extension.post_bind_function = DuckIRScanOptimizer::PostBind;
+	PlannerExtension::Register(db.config, std::move(planner_extension));
 }
 
 } // namespace duckdb
