@@ -260,13 +260,12 @@ private:
 public:
 	// todo@gropaul: Should become a virtual of RGPartitionedIndex, implemented by each index
 	// Takes the `count` rows of `chunk` that `sel` selects, all of them if it is unset.
-	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count);
+	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count) const;
 	// todo@gropaul: Becomes a virtual of RGPartitionedIndex, implemented by each index
 	// A sink state for `sink_input.num_rows` rows of one row group.
-	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
-	                                                    bool rotate = true);
+	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input) const;
 	// Cluster the INSERT's rows for locality. Sync builds the mirror from committed storage.
-	void SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order);
+	void SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) const;
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// Builds the state's row group from the rows it took. Two states of one row group (a row group DuckDB split over
 	// scan tasks) append the second's rows.
@@ -280,7 +279,7 @@ private:
 	// without HAS_SEL.
 	template <bool HAS_SEL>
 	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *scanned_embeddings,
-	                            idx_t indexable_count);
+	                            idx_t indexable_count) const;
 	// As of the last published commit, or with `all_committed` of every commit, published or not.
 	TransactionData GetCommittedSnapshot(bool all_committed = false) const;
 	// The columns a TableRangeScanner of the indexed rows reads: the indexed column and the row ids.
@@ -392,6 +391,7 @@ public:
 	~VSSIndex() override;
 
 	static PhysicalOperator &CreatePlan(PlanIndexInput &input);
+	static TableIndexList &BindIndexes(ClientContext &context, DataTable &table);
 
 	/******************************************************************
 	 * Index creation and search methods specific to the parallel implementation
@@ -461,21 +461,21 @@ public:
 	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
 	                                                           const float *preprocessed_query_embedding,
 	                                                           const PDX::CentroidRankingQuery *ranking_query);
-	// The transformed query encoded once for the centroids of every index it ranks. Null before the u4 fit, while
-	// every mirror is Flat.
-	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding) const {
+	// All IVF mirrors share the projected query. Flat mirrors always need the full normalized query.
+	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding,
+	                                                            const float *normalized) const {
 		if (vss_wrapper->NeedsSAQFit()) {
 			return nullptr;
 		}
 		const auto saq_model = vss_wrapper->GetSAQModel();
-		return make_uniq<PDX::CentroidRankingQuery>(preprocessed_query_embedding, GetNumDimensions(),
-		                                            vss_wrapper->GetCentroidQuantization(),
-		                                            saq_model ? saq_model->rotated_mean.get() : nullptr);
+		auto ranking = make_uniq<PDX::CentroidRankingQuery>(
+		    preprocessed_query_embedding, vss_wrapper->GetPruner().GetOutputDimensions(),
+		    vss_wrapper->GetCentroidQuantization(), saq_model ? saq_model->rotated_mean.get() : nullptr);
+		ranking->flat_query = saq_model ? normalized : nullptr;
+		return ranking;
 	}
 	unique_ptr<PDX::ClusterSketchQueryTable> CreateSketchQueryTable(const float *preprocessed_query_embedding) const;
-	// The transformed query encoded once for the scans of every u4 mirror (null for f32 and u8, and before the fit).
-	// `normalized_query`: the query PreprocessEmbeddings normalized in place, which a lean index rotates as the rows
-	// its searches fetch (PDX::SAQQuery::SetFetchedRowsQuery).
+	// SAQ prunes in its own rotation. Lean ranks the survivors in the QVEC8 rotation.
 	unique_ptr<PDX::SAQQuery> CreateSAQQuery(const float *preprocessed_query_embedding,
 	                                         const float *normalized_query) const {
 		const auto saq_model = vss_wrapper->GetSAQModel();
@@ -485,9 +485,9 @@ public:
 		auto saq_query = make_uniq<PDX::SAQQuery>(preprocessed_query_embedding, *saq_model);
 		if (vss_wrapper->lean_source) {
 			const auto &codec = vss_wrapper->lean_source->codec;
-			auto fetched_rows_query = make_unsafe_uniq_array<float>(codec.num_dimensions);
+			auto fetched_rows_query = make_unsafe_uniq_array_uninitialized<float>(codec.num_dimensions);
 			codec.Rotate(normalized_query, fetched_rows_query.get());
-			saq_query->SetFetchedRowsQuery(fetched_rows_query.get());
+			saq_query->SetFetchedRowsQuery(fetched_rows_query.get(), codec.num_dimensions);
 		}
 		return saq_query;
 	}

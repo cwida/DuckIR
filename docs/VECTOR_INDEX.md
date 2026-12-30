@@ -4,6 +4,20 @@ DuckIR creates one local index per DuckDB row group, allowing for lightweight ma
 
 Our local indexes are `PDX-IVF` indexes, maintained with the [LIRE protocol](https://dl.acm.org/doi/pdf/10.1145/3600006.3613166).
 
+## Query vectors from text
+
+Pass a bracketed string as a single SQL literal or bind a `VARCHAR` parameter as `?::QVEC8(3)`.
+
+```sql
+SELECT id FROM t
+ORDER BY embedding <-> '[0, 2.6, 255]'::QVEC8(3)
+LIMIT 10;
+```
+
+The cast parses exactly three finite, non-NULL floats in this example. It quantizes them inside the cast,
+so constant folding produces a single QVEC8 record. Casting to `VARCHAR` formats the decoded values
+as a float array. Use `BLOB` to preserve the exact quantized record.
+
 ## PDX-IVF
 
 PDX-IVF is an IVF index whose vectors within each cluster are stored in the PDX layout. The [PDX layout](https://dl.acm.org/doi/pdf/10.1145/3725333) is a data layout for vector embeddings specialized for dimension pruning.
@@ -21,18 +35,20 @@ with at least 2,048 indexable vectors, including its last partial batch. This ex
 vectors together so a search can fetch them from fewer disk blocks. Workers can combine several scan batches,
 so rows can move between physical row groups and the order can vary between runs.
 
-DuckIR budgets half the memory limit for sorting. A worker that exceeds its estimate passes its remaining
-rows through without sorting. With sorting disabled, DuckDB uses its ordinary INSERT plan.
+DuckIR uses half the memory limit to estimate how many workers can buffer rows and their decoded vectors.
+It checks the size of each worker's buffer after appending a chunk. A worker that exceeds its budget emits
+the buffered rows in input order and passes the rest through. Wide rows can exceed the estimate during buffering.
 
-Sorting applies to ordinary INSERTs without a column mapping, RETURNING or conflict handling. It does not reorder
-existing rows. DuckDB determines the physical row groups at commit. The next sync builds mirrors from those rows,
-just as it does for unsorted inserts.
+Sorting applies to ordinary INSERTs after DuckDB resolves the target columns. It skips `RETURNING` and conflict
+handling. If several indexes enable sorting, the last one in DuckDB's index list determines the order.
+Existing rows stay in place. DuckDB determines the physical row groups at commit. The next sync builds mirrors
+from those rows as usual.
 
 ## Quantization
 
 **Centroids**: In PDX-IVF, centroids are quantized to 8 bits using [LVQ](https://arxiv.org/pdf/2304.04759).
 
-**Embeddings**: We support three quantization schemes:
+DuckIR supports four storage options for embeddings.
 
 ### `'f32'`: No compression
 
@@ -61,6 +77,25 @@ We have made SAQ's speed competitive:
 **Our PDX scan is 1.5-3.0× faster** than SAQ's own kernels with AVX-512 across 6 vector embedding datasets (OpenAI/1536, MXBAI/1024, arXiv/768, GIST/960, CLIP/512, and Yandex/200).
 
 Additionally, we opt out of SAQ's dynamic bit allocation at lower dimensionalities ($d < 256$), where we observe SAQ brings no benefit over plain 4-bit RaBitQ.
+
+### `'u2'` (lean mode)
+
+Lean mode requires a `QVEC8(N)` column, at least 64 dimensions and cluster paging. Cluster sketches default to off.
+The IVF mirrors share one SAQ fit. They prune candidates using only the leading PCA components.
+For a 768-dimensional vector, PDX projects 576 components, codes the first 192 with four bits each and the next
+384 with two bits each. At fit time it scales the projection to preserve the sample's total variance.
+
+The budget counts 64-dimensional chunks, rounding up a partial chunk. The first and last quarters of the chunks
+(both rounded up) use four and zero bits per component, respectively. The middle uses two. Vectors up to 128
+dimensions use four bits throughout. Each row also stores an additive factor and a scale per coded segment.
+
+DuckIR fetches the survivors by row ID. PDX ranks their LVQ8 codes across all dimensions with an int8 query
+prepared once per search. Flat mirrors also use all dimensions. New QVEC8 columns default to uncompressed
+storage to avoid decompressing a segment for each lookup.
+
+Updating an indexed vector deletes a row and inserts a new one. Deletes leave tombstones in paged mirrors.
+A checkpoint keeps their chains and DuckIR reconciles them on reload. Appending to a paged lean mirror requires
+rebuilding it from the table.
 
 ## Cluster Order
 

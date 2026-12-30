@@ -162,46 +162,43 @@ Available index options:
   - `'f32'`: full precision, no compression.
   - `'u8'`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `'f32'`.
   - `'u4'`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `'u8'` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
+  - `'u2'` ([lean mode](/docs/VECTOR_INDEX.md#u2-lean-mode)) prunes with two-bit SAQ codes on average and ranks candidates on the full `QVEC8(N)` column. Requires cluster paging and at least 64 dimensions. Vectors up to 128 dimensions use four-bit codes.
 - `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe` (see below).
   - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to probe all clusters.
 - `seed`
   - `[-2147483647, 2147483647]`. *Default* is random.
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
-  - `true` (*default*) or `false`.
+  - Defaults to `false` for `u2` and `true` otherwise.
 - `sort_rows` (default `false`) clusters batches of 2,048 or more indexable vectors per INSERT worker for [disk locality](/docs/VECTOR_INDEX.md#insertion-order). This can change row order.
 
 ### Quantized Embedding Columns
 
-A `QVEC8(N)` column stores an embedding in 1 byte per dimension instead of 4, which makes the table ~4x smaller and
-brute-force scans and index builds read ~4x less. It is a BLOB holding the embedding in PDX's LVQ8 (12 + N bytes): base,
-step and squared norm as little-endian float32, then the N codes.
-Dimension `i` is `base + step * codes[i]`. DuckIR stores `QVEC8(N)` columns uncompressed
-(DuckDB's string compressions find nothing to share between rows of codes, and fetching a compressed row decompresses
-it): `CREATE TABLE`, `CREATE TABLE ... AS` and `ALTER TABLE ... ADD COLUMN` give them `USING COMPRESSION uncompressed`,
-unless the statement names a compression. A column that `ALTER COLUMN ... TYPE QVEC8(N)` converts keeps its
-compression.
+A `QVEC8(N)` column stores each vector in N + 12 bytes. For example, a 768-dimensional vector occupies
+780 bytes, compared with 3,072 bytes for `FLOAT[768]`. The cast is lossy.
 
 ```sql
 CREATE TABLE t2 (id INTEGER, embedding QVEC8(1536));
-INSERT INTO t2 SELECT id, embedding FROM t1;  -- FLOAT[1536] values are quantized on insert
+INSERT INTO t2 SELECT id, embedding FROM t1;  -- Quantize FLOAT[1536] on insert
 CREATE INDEX t2_idx ON t2 USING DUCKIR_VSS (embedding);
 SELECT id FROM t2 ORDER BY array_distance(embedding, q) LIMIT 10;
 ```
 
-- Casts: `FLOAT[N]` to `QVEC8(N)` and back, explicitly or by an `INSERT`. Each row gets its own base (its minimum) and
-  step (its range / 255), so a vector always gets the same codes. A `QVEC8(N)` casts to a BLOB as is, and a BLOB of
-  12 + N bytes to a `QVEC8(N)`.
-- Rotation: when N is a multiple of 32 from 64 to 65,536, the cast first applies a fixed random rotation (a fast
-  Walsh-Hadamard block rotation, SuperKMeans' `FhtBlockRotator`, about 1.3 µs per row at 768 dimensions), and the codes
-  hold the rotated vector; the cast back un-rotates. Real embeddings often have a few outlier dimensions that make a
-  row's range, and so its `step`, much larger than the other dimensions need; the rotation spreads them over all
-  dimensions. On Cohere's 768-dimension embeddings it cuts the reconstruction error to a third and lifts brute-force
-  top-10 recall from 0.982 to 0.997. Other N are stored unrotated. The rotation is the same on every platform and never
-  changes, since stored codes depend on it.
-- `array_distance`, `array_cosine_distance`, `<->` and `<=>` take a `QVEC8(N)` with a `FLOAT[N]` or `QVEC8(N)` query.
-  They compute `‖q‖² + ‖x‖² - 2·q·x` with PDX's LVQ8 kernels on the codes and the stored squared norm, so they match
-  the distance on the dequantized embeddings up to float rounding. A `QVEC8(N)` query is decoded once.
-- An index on a `QVEC8(N)` column indexes the dequantized embeddings, quantized again by its `quantization`.
+Cast a single string literal directly to a query vector, for example `'[0, 2.6, 255]'::QVEC8(3)`.
+Casting it back to `VARCHAR` prints the decoded floats (`[0.0, 3.0, 255.0]`).
+
+PDX quantizes each vector separately. For dimensions divisible by 32 between 64 and 65,536, a fixed
+Walsh-Hadamard rotation first spreads outliers across dimensions. Casting back to `FLOAT[N]` reverses
+the rotation. The BLOB representation contains three native-endian floats (minimum, range / 255 and
+squared norm of the decoded vector) followed by N one-byte codes. The decoded value of a component
+is `minimum + code * range / 255`. A cast from BLOB checks the record length.
+
+`array_distance`, `array_cosine_distance`, `<->` and `<=>` accept `FLOAT[N]` or `QVEC8(N)` queries.
+PDX computes the dot product directly from the codes and uses the stored squared norm for both distances.
+Index construction decodes the vectors before applying the index's quantization.
+
+Lean searches fetch individual vectors from the table. To keep these lookups cheap, DuckIR defaults to
+uncompressed storage for all `QVEC8` columns created with `CREATE TABLE`, `CREATE TABLE AS` or `ADD COLUMN`.
+Explicit compression settings take precedence. `ALTER COLUMN ... TYPE` keeps the column's compression setting.
 
 ### Vector Search
 

@@ -107,9 +107,19 @@ DROP INDEX IF EXISTS idx;
 
 endloop
 
-# u4 needs at least 64 dimensions
+# Both SAQ modes require at least 64 dimensions. Lean also requires a QVEC8 column.
+statement error
+CREATE INDEX idx ON t1 USING DUCKIR_VSS (emb) WITH (quantization = 'u2');
+----
+needs a QVEC8(N) column
+
 statement ok
-CREATE TABLE t63 (emb FLOAT[63]);
+CREATE TABLE t63 (emb FLOAT[63], qv QVEC8(63));
+
+statement error
+CREATE INDEX idx63 ON t63 USING DUCKIR_VSS (qv) WITH (quantization = 'U2');
+----
+quantization 'u2' needs at least 64 dimensions, got 63
 
 statement error
 CREATE INDEX idx63 ON t63 USING DUCKIR_VSS (emb) WITH (quantization = 'u4');

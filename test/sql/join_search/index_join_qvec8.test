@@ -1,5 +1,5 @@
 # name: test/sql/join_search/index_join_qvec8.test
-# description: LATERAL joins and constant queries with QVEC8(N) on either side (an index on a QVEC8 column searched with FLOAT queries, and an index on a FLOAT column searched with QVEC8 queries) return the rows of the single-query index searches.
+# description: Compare LATERAL joins with single index searches for QVEC8 columns and queries
 # group: [join_search]
 
 require parquet
@@ -50,45 +50,6 @@ CREATE INDEX t_idx ON t USING DUCKIR_VSS (emb) WITH (metric = 'l2sq', quantizati
 statement ok
 CREATE INDEX t_q_idx ON t_q USING DUCKIR_VSS (qv) WITH (metric = 'l2sq', quantization = 'u8', seed = 0);
 
-# ============================================
-# 1. An index on a QVEC8 column, FLOAT queries
-# ============================================
-
-query II
-EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t_q.id FROM t_q ORDER BY array_distance(t_q.qv, q.vec) LIMIT 10) s;
-----
-physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_JOIN.*
-
-statement ok
-CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t_q.id FROM t_q ORDER BY array_distance(t_q.qv, q.vec) LIMIT 10) s;
-
-statement ok
-CREATE OR REPLACE TABLE single_result AS FROM join_result LIMIT 0;
-
-loop i 0 10
-
-statement ok
-SET VARIABLE query_vector = (SELECT vec FROM q WHERE qid = {i});
-
-statement ok
-INSERT INTO single_result SELECT {i}, id FROM t_q ORDER BY array_distance(qv, getvariable('query_vector')) LIMIT 10;
-
-endloop
-
-query I
-SELECT count(*) FROM join_result;
-----
-100
-
-query I
-SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
-----
-0
-
-# ============================================
-# 2. An index on a FLOAT column, QVEC8 queries (a column, and a constant)
-# ============================================
-
 statement ok
 SET VARIABLE query_qvec = (SELECT qvec FROM q WHERE qid = 0);
 
@@ -104,13 +65,15 @@ JOIN (SELECT id FROM t ORDER BY array_distance(emb, (SELECT qvec::FLOAT[128] FRO
 ----
 true
 
+foreach tbl,col,query t_q,qv,vec t,emb,qvec
+
 query II
-EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.qvec) LIMIT 10) s;
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT x.id FROM {tbl} x ORDER BY array_distance(x.{col}, q.{query}) LIMIT 10) s;
 ----
 physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_JOIN.*
 
 statement ok
-CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.qvec) LIMIT 10) s;
+CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT x.id FROM {tbl} x ORDER BY array_distance(x.{col}, q.{query}) LIMIT 10) s;
 
 statement ok
 CREATE OR REPLACE TABLE single_result AS FROM join_result LIMIT 0;
@@ -118,10 +81,10 @@ CREATE OR REPLACE TABLE single_result AS FROM join_result LIMIT 0;
 loop i 0 10
 
 statement ok
-SET VARIABLE query_qvec = (SELECT qvec FROM q WHERE qid = {i});
+SET VARIABLE query_vector = (SELECT {query} FROM q WHERE qid = {i});
 
 statement ok
-INSERT INTO single_result SELECT {i}, id FROM t ORDER BY array_distance(emb, getvariable('query_qvec')) LIMIT 10;
+INSERT INTO single_result SELECT {i}, id FROM {tbl} ORDER BY array_distance({col}, getvariable('query_vector')) LIMIT 10;
 
 endloop
 
@@ -134,3 +97,5 @@ query I
 SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM single_result));
 ----
 0
+
+endloop

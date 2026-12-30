@@ -7,6 +7,7 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -16,7 +17,9 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -26,6 +29,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/data_table.hpp"
 
@@ -819,12 +823,10 @@ public:
 	static bool TryMatchIndex(ClientContext &context, LogicalGet &get, const vector<reference<LogicalOperator>> &chain,
 	                          const unique_ptr<Expression> &distance_expression,
 	                          const std::function<bool(const Expression &)> &is_query_argument, IndexMatch &match) {
-		auto &table_info = *get.GetTable()->GetStorage().GetDataTableInfo();
 		vector<reference<Expression>> bindings;
 		unique_ptr<VSSSearchGuard> matched_index;
 
-		table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
-		for (auto entry : table_info.GetIndexes().IndexEntries()) {
+		for (auto entry : VSSIndex::BindIndexes(context, get.GetTable()->GetStorage()).IndexEntries()) {
 			if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME) {
 				continue;
 			}
@@ -870,8 +872,7 @@ public:
 					continue;
 				}
 			}
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
+			matched_index = make_uniq<VSSSearchGuard>(index);
 			match.index_info.oid = entry->GetIndexOid();
 			match.query_argument = query_expr_ref.get();
 			if (index_expr_ref.get().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
@@ -897,11 +898,8 @@ public:
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
 		if (QVec8Type::Is(query.type())) {
-			const auto &record = StringValue::Get(query);
-			QVec8Codec(num_dimensions)
-			    .Decode(
-			        QVec8Type::GetRecord(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions),
-			        query_embedding.get());
+			PDX::LVQ8Codec(num_dimensions)
+			    .Decode(QVec8Type::GetRecord(StringValue::Get(query), num_dimensions), query_embedding.get());
 		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);
@@ -1768,7 +1766,27 @@ public:
 		}
 	}
 
+	// QVEC8 codes compress poorly. Avoid decompression at each random fetch unless the user chose a compression.
+	static void StoreUncompressed(ColumnDefinition &column) {
+		if (QVec8Type::Is(column.Type()) && !column.Generated() &&
+		    column.CompressionType() == CompressionType::COMPRESSION_AUTO) {
+			column.SetCompressionType(CompressionType::COMPRESSION_UNCOMPRESSED);
+		}
+	}
+
 	static void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+		if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+			auto &columns = plan->Cast<LogicalCreateTable>().info->Base().columns;
+			for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
+				StoreUncompressed(columns.GetColumnMutable(PhysicalIndex(i)));
+			}
+		} else if (plan->type == LogicalOperatorType::LOGICAL_ALTER) {
+			auto &alter = *plan->Cast<LogicalAlter>().info;
+			if (alter.type == AlterType::ALTER_TABLE &&
+			    alter.Cast<AlterTableInfo>().alter_table_type == AlterTableType::ADD_COLUMN) {
+				StoreUncompressed(alter.Cast<AddColumnInfo>().new_column);
+			}
+		}
 		TryDisableLateMaterialization(input.context, *plan);
 		for (auto &child : plan->children) {
 			PreOptimize(input, child);

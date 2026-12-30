@@ -8,7 +8,6 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/index_entry.hpp"
-#include "duckdb/storage/table/table_index_list.hpp"
 
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_module.hpp"
@@ -16,7 +15,7 @@
 
 namespace duckdb {
 
-// The last index created with sort_rows enabled determines the order.
+// The last index with sort_rows enabled in DuckDB's index list determines the order.
 struct VSSSortRowsTarget {
 	DuckTableEntry &table;
 	idx_t index_oid;
@@ -36,16 +35,18 @@ struct VSSSortRowsTarget {
 	}
 };
 
-void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) {
+void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) const {
+	if (bind_error.HasError()) {
+		// A persisted index that failed to load may have no rotation. Sync reports the error.
+		return;
+	}
 	const auto count = rows.size();
 	const auto &embeddings = rows.data[GetColumnIds()[0]];
 	// An explicit selection makes Sink copy cosine arrays before normalizing them in place.
 	const auto sel = IsNormalized() && !QVec8Type::Is(embeddings.GetType())
 	                     ? SelectionVector(idx_t(0), STANDARD_VECTOR_SIZE)
 	                     : SelectionVector();
-	// SAQ's rotation may not be fitted yet. Cluster normalized rows without SuperKMeans pruning in that case.
-	const bool rotate = GetOptions().quantization != PDX::SAQ;
-	auto sink = InitializeIndexSinkState(context, IndexSinkInput({0, count}, count, 1), rotate);
+	auto sink = InitializeIndexSinkState(context, IndexSinkInput({0, count}, count, 1));
 	auto &state = sink->Cast<VSSIndexSinkState>();
 	DataChunk chunk;
 	chunk.Initialize(context, GetScanTypes(), {false, true});
@@ -67,7 +68,7 @@ void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, Selec
 	    PDX::IVFUtils(*config.executor, config.allocator)
 	        .ComputeKMeans(state.embeddings, state.count, config.num_dimensions, config.num_clusters,
 	                       config.distance_metric, config.seed, IsNormalized(), config.sampling_fraction,
-	                       config.kmeans_iters, config.hierarchical_indexing, rotate);
+	                       config.kmeans_iters, config.hierarchical_indexing, state.rotate);
 	order.Initialize(count);
 	// Use the prefix as scratch to put skipped rows (NULL or non-finite) at the end.
 	if (state.count < count) {
@@ -91,7 +92,7 @@ public:
 	VSSSortRowsGlobalState(ClientContext &context, DataTable &table, const LogicalType &type)
 	    : row_group_size(table.GetRowGroupSize()) {
 		const auto dims = GetEmbeddingDimensions(type);
-		const auto row_bytes = QVec8Type::Is(type) ? QVec8Type::GetRecordSize(dims) : dims * sizeof(float);
+		const auto row_bytes = QVec8Type::Is(type) ? PDX::LVQRecord::GetRecordSize(dims) : dims * sizeof(float);
 		const auto float_bytes = row_group_size * dims * sizeof(float);
 		const auto memory = BufferManager::GetBufferManager(context).GetMaxMemory() / 2;
 		const auto groups = memory / (row_group_size * row_bytes + float_bytes);
@@ -168,7 +169,11 @@ public:
 		auto &rows = s.rows;
 		const auto count = input.size();
 		if (s.offset && s.offset == rows.size()) {
-			rows.Reset();
+			if (s.budget) {
+				rows.Reset();
+			} else {
+				rows.Destroy();
+			}
 			s.offset = 0;
 		}
 		if (!s.offset) {
@@ -245,17 +250,7 @@ void VSSModule::SortInsertedRows(ClientContext &context, LogicalInsert &insert) 
 	}
 	auto &table = insert.table.Cast<DuckTableEntry>();
 	unique_ptr<LogicalVSSSortRows> sort;
-	auto &info = *table.GetStorage().GetDataTableInfo();
-	auto &indexes = info.GetIndexes();
-	// DuckDB binds by the exact type name persisted by CREATE INDEX.
-	if (indexes.HasUnbound()) {
-		for (const auto &type : indexes.DistinctIndexTypes()) {
-			if (StringUtil::CIEquals(type, VSSIndex::TYPE_NAME)) {
-				info.BindIndexes(context, type);
-			}
-		}
-	}
-	for (auto entry : indexes.IndexEntries()) {
+	for (auto entry : VSSIndex::BindIndexes(context, table.GetStorage()).IndexEntries()) {
 		if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME) {
 			continue;
 		}

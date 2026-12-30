@@ -43,8 +43,7 @@ struct VSSIndexOptions {
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool enable_cluster_sketches;
-	// Quantization 'u2': an SAQ index on a QVEC8 column that codes a prefix of the dimensions, and ranks what survives
-	// it on the table's values (VSSLeanSource)
+	// u2 prunes with SAQ and ranks on the QVEC8 column.
 	const bool lean;
 	// Cluster incoming rows for disk locality.
 	const bool sort_rows;
@@ -55,7 +54,7 @@ struct VSSIndexOptions {
 	string QuantizationToString() const;
 
 	// Validates user-supplied WITH (...) options when creating the index for the first time (VSSIndex::CreatePlan).
-	static void Validate(const case_insensitive_map_t<Value> &options, idx_t num_dimensions);
+	static void Validate(const case_insensitive_map_t<Value> &options, const LogicalType &arr_type);
 	// Parses options when constructing a VSSIndex: used on CREATE INDEX and when loading a persisted index.
 	static VSSIndexOptions Parse(const case_insensitive_map_t<Value> &options);
 	// Writes the options into IndexStorageInfo for WAL and checkpoint persistence (VSSIndex::MakeStorageInfo).
