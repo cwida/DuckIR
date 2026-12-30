@@ -4,7 +4,7 @@ Status: prototype (`WITH (quantization = 'u2')`). It needs PDX's stored SAQ pref
 
 ## Summary
 
-A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan stretches the widths 6, 4, 2, 1, 0, 0 over the chunks of 64 dimensions, each chunk taking the width at its middle, and stores no chunk of width 0: over half of the dimensions, at least 256, at 2 to 2.5 bits per dimension. On Cohere's 768 dimensions that is 128 dimensions at each width and nothing on the last 256 (2.17 bits per dimension). Below 384 dimensions it stretches 4, 4, 2, 1, 1 instead and stores every chunk; the survivors are still fetched and ranked on their QVEC8 values. SAQ concentrates the variance in the first dimensions, so the 6-bit head prunes most rows. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds each row's LVQ8 parameters and codes, and PDX computes their distances with its LVQ8 kernel for an int8 query: every calculation is 8-bit. DuckIR does the fetching and PDX does the distances.
+A lean index is an SAQ index on a QVEC8(N) column at a budget of 2 bits per dimension, without cluster sketches. At 2 bits, PDX's SAQ plan gives the first quarter of the chunks of 64 dimensions 4 bits, the middle 2 bits and the last quarter none, with quarters rounded up, and stores no chunk without bits. On Cohere's 768 dimensions that is 4 bits on the first 192 dimensions, 2 bits on the next 384 and nothing on the last 192. Below 3 chunks every chunk gets 4 bits; the survivors are still fetched and ranked on their QVEC8 values. SAQ concentrates the variance in the first dimensions, so the 4-bit head prunes most rows. A row survives the prefix when its estimate is within one standard deviation of the code error of the k-th distance, which PDX computes per query from the chunk widths. The rows that survive the prefix are fetched from the table's QVEC8 column, which holds each row's LVQ8 parameters and codes, and PDX computes their distances with its LVQ8 kernel for an int8 query: every calculation is 8-bit. DuckIR does the fetching and PDX does the distances.
 
 ## Search
 
@@ -29,7 +29,7 @@ The query for the fetched rows is the query in QVEC8's rotation, normalized for 
 
 ## Measurements
 
-Cohere 768-d, 245,760 rows (two row groups, 960 clusters), cosine, n_probe 24, through the index join, one thread, table and index in memory. The index size is the database's used blocks minus those of the table alone. Per query over 6,000 queries, best of three runs (the machine was loaded, so compare cycles only within one run):
+Cohere 768-d, 245,760 rows (two row groups, 960 clusters), cosine, n_probe 24, through the index join, one thread, table and index in memory. The index size is the database's used blocks minus those of the table alone. Per query over 6,000 queries, best of three runs (the machine was loaded, so compare cycles only within one run), measured with the earlier plan of 6, 4, 2 and 1 bits on 128 dimensions each:
 
 | | Index size | Recall | Instructions | Cycles | Rows fetched |
 | --- | --- | --- | --- | --- | --- |
