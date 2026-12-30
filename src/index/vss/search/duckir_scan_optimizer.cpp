@@ -13,6 +13,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression/expression_barrier.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -328,6 +329,9 @@ namespace duckdb {
  * such a search. The groups, partitions and join keys above are then that
  * number instead of the query vector, and the DELIM_GET emits each row of q,
  * with its number, also when several rows have the same query vector.
+ * Predicates of a WHERE outside the LATERAL that read only q filter its rows
+ * before they are numbered (TryMoveToQueryRows). Query rows that
+ * come out of another LATERAL join keep the query vector as their key.
  *
  * K is at most STANDARD_VECTOR_SIZE (LIMIT + OFFSET), so a query's rows fill at
  * most one output chunk. Descending orders, several ORDER BY keys, NULLS FIRST,
@@ -1215,19 +1219,86 @@ public:
 		});
 	}
 
+	static bool HasDependentJoin(const LogicalOperator &op) {
+		return op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		       std::any_of(op.children.begin(), op.children.end(),
+		                   [](const unique_ptr<LogicalOperator> &child) { return HasDependentJoin(*child); });
+	}
+
+	// Whether KeyQueryRowsByNumber makes DuckDB number the query rows of `join`: those of a search, unless they hold
+	// another LATERAL join or correlated subquery. A LATERAL join repeats each of its query rows (a search for each
+	// row it finds), and a second search over them would search once for each copy.
+	static bool IsNumberedSearchJoin(ClientContext &context, const LogicalDependentJoin &join) {
+		return join.perform_delim && !join.any_join && HasCorrelatedSearch(context, join, *join.children[1]) &&
+		       !HasDependentJoin(*join.children[0]);
+	}
+
+	// DuckDB pushes no filter below the numbering of a search join's query rows (see KeyQueryRowsByNumber). So this
+	// moves `predicate`, of a FILTER above `op`, onto those rows if it reads only them. It passes what
+	// PushEligibleFiltersIntoDelimJoinInputs in DuckDB's delim_join_cte_rewriter.cpp passes too, but that runs after
+	// the numbering: projections that forward its columns, and LATERAL joins and subqueries, which keep their left
+	// rows.
+	static bool TryMoveToQueryRows(ClientContext &context, unique_ptr<Expression> &predicate, LogicalOperator &op) {
+		bool can_move = true;
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			can_move = !predicate->CanThrow();
+			ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+			    predicate, [&](BoundColumnRefExpression &column, unique_ptr<Expression> &) {
+				    if (column.Depth() > 0 || op.expressions[column.Binding().column_index]->GetExpressionType() !=
+				                                  ExpressionType::BOUND_COLUMN_REF) {
+					    can_move = false;
+					    return;
+				    }
+				    column.BindingMutable() =
+				        op.expressions[column.Binding().column_index]->Cast<BoundColumnRefExpression>().Binding();
+			    });
+		} else if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+			const auto left_columns = op.children[0]->GetColumnBindings();
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *predicate, [&](const BoundColumnRefExpression &column) {
+				    can_move &=
+				        std::find(left_columns.begin(), left_columns.end(), column.Binding()) != left_columns.end();
+			    });
+			if (can_move && IsNumberedSearchJoin(context, op.Cast<LogicalDependentJoin>())) {
+				auto filter = make_uniq<LogicalFilter>(std::move(predicate));
+				filter->children.push_back(std::move(op.children[0]));
+				op.children[0] = std::move(filter);
+				return true;
+			}
+		} else if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+			return false;
+		}
+		return can_move && TryMoveToQueryRows(context, predicate, *op.children[0]);
+	}
+
 	// Runs after binding, before DuckDB decorrelates the LATERAL joins. By default DuckDB groups and joins the results
 	// on the correlated columns, so every result row hashes and compares its whole query vector. For a search it now
 	// numbers the query rows and uses that number as the key, as it does itself for LIST columns
 	// (PerformDuplicateElimination in plan_subquery.cpp). Equal query vectors are then searched once per row.
-	static void KeyQueryRowsByNumber(ClientContext &context, Binder &binder, LogicalOperator &op) {
-		for (auto &child : op.children) {
-			KeyQueryRowsByNumber(context, binder, *child);
+	static void KeyQueryRowsByNumber(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &op) {
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER) {
+			LogicalFilter::SplitPredicates(op->expressions);
+			for (idx_t i = op->expressions.size(); i-- > 0;) {
+				auto predicate = op->expressions[i]->Copy();
+				if (!predicate->IsVolatile() && !predicate->HasSubquery() && !ExpressionBarrier::Contains(*predicate) &&
+				    TryMoveToQueryRows(context, predicate, *op->children[0])) {
+					op->expressions.erase_at(i);
+				}
+			}
 		}
-		if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		for (auto &child : op->children) {
+			KeyQueryRowsByNumber(context, binder, child);
+		}
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER && op->expressions.empty()) {
+			// All its predicates moved to query rows.
+			op = std::move(op->children[0]);
 			return;
 		}
-		auto &join = op.Cast<LogicalDependentJoin>();
-		if (!join.perform_delim || join.any_join || !HasCorrelatedSearch(context, join, *join.children[1])) {
+		if (op->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+			return;
+		}
+		auto &join = op->Cast<LogicalDependentJoin>();
+		if (!IsNumberedSearchJoin(context, join)) {
 			return;
 		}
 		const ColumnBinding row_number(binder.GenerateTableIndex(), ProjectionIndex(0));
@@ -1238,7 +1309,7 @@ public:
 
 	static void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		if (statement.plan && Settings::Get<EnableOptimizerSetting>(input.context)) {
-			KeyQueryRowsByNumber(input.context, input.binder, *statement.plan);
+			KeyQueryRowsByNumber(input.context, input.binder, statement.plan);
 		}
 	}
 
