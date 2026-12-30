@@ -1,4 +1,5 @@
 #include "index/vss/search/vss_index_scan_physical.hpp"
+#include "index/vss/search/vss_query_state.hpp"
 #include "duckdb/parallel/event.hpp"
 #include "index/vss/vss_index.hpp"
 #include "index/vss/vss_index_utils.hpp"
@@ -26,8 +27,8 @@ public:
 	VSSScanGlobalSourceState(ClientContext &context, const PhysicalVSSIndexScan &op,
 	                         const VSSIndexScanBindData &bind_data)
 	    : context(context), op(op), table(bind_data.table.GetStorage()),
-	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)), limit(bind_data.limit),
-	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
+	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)),
+	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true),
 	      search_started(false), search_completed(false), vss_row_ids(nullptr), vss_row_ids_idx(0) {
 	}
 
@@ -35,19 +36,13 @@ public:
 	void StartSearch(const VSSIndexScanBindData &bind_data) {
 		guard = AcquireSearchGuard(context, bind_data.table, bind_data.index_info.oid);
 		auto &index = guard->index;
-		index.PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
-		ranking_query = index.EncodeQueryForRanking(preprocessed_query_embedding.get());
-		sketch_query_table = index.CreateSketchQueryTable(preprocessed_query_embedding.get());
-		saq_query = index.CreateSAQQuery(preprocessed_query_embedding.get());
-
+		query_state.SetQuery(index, bind_data.query_embedding.get());
 		num_clusters_to_probe_per_row_group = index.GetEffectiveNProbe(context);
 	}
 
 	// Drops the guard once the result row ids are known.
 	void EndSearch() {
-		saq_query.reset();
-		sketch_query_table.reset();
-		ranking_query.reset();
+		query_state.ClearQuery();
 		guard.reset();
 	}
 
@@ -59,16 +54,8 @@ public:
 	const PhysicalVSSIndexScan &op;
 	DataTable &table;
 	DuckTransaction &transaction;
-	// The limit (the K in KNN search).
-	const idx_t limit;
-
-	const unique_ptr<float[]> preprocessed_query_embedding;
-	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
-	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
-	unique_ptr<PDX::SAQQuery> saq_query;
-
-	// Top-k heap shared by the searches of all row groups (and threads).
-	PDX::TopKHeap top_k_heap {/*thread_safe=*/true};
+	// Shared by the searches of all row groups (and threads).
+	VSSQueryState query_state;
 
 	idx_t num_clusters_to_probe_per_row_group {0};
 
@@ -97,14 +84,11 @@ public:
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		// The cursor goes before FinishTask, after which the search can end.
 		{
-			auto &index = g_state.guard->index;
+			const auto &index = g_state.guard->index;
+			const auto &mirror = index.GetRowGroupIndex(row_group_id);
 			const auto rows = index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id);
-			auto search_cursor = index.BeginSearchForRowGroup(
-			    row_group_id, g_state.preprocessed_query_embedding.get(), g_state.limit, g_state.top_k_heap,
-			    rows ? &*rows : nullptr, nullptr, g_state.ranking_query.get(), g_state.sketch_query_table.get(),
-			    g_state.saq_query.get());
-			search_cursor->Next(ScaleNProbeByLiveRows(g_state.num_clusters_to_probe_per_row_group,
-			                                          index.GetRowGroupIndex(row_group_id)));
+			auto search_cursor = g_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
+			search_cursor->Next(ScaleNProbeByLiveRows(g_state.num_clusters_to_probe_per_row_group, mirror));
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -145,7 +129,8 @@ public:
 
 	void FinishEvent() override {
 		// Store PDXearch result into the source state.
-		const auto result_rowids = PDX::BuildResultSetFromHeap(g_state.limit, g_state.top_k_heap.heap);
+		auto &query_state = g_state.query_state;
+		const auto result_rowids = PDX::BuildResultSetFromHeap(query_state.limit, query_state.heap.heap);
 		g_state.vss_row_ids = make_uniq<std::vector<row_t>>(result_rowids.size());
 		for (size_t i = 0; i < result_rowids.size(); i++) {
 			(*g_state.vss_row_ids)[i] = result_rowids[i].index;

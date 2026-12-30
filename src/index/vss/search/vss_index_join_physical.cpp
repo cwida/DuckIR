@@ -1,4 +1,5 @@
 #include "index/vss/search/vss_index_join_physical.hpp"
+#include "index/vss/search/vss_query_state.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/parallel/meta_pipeline.hpp"
@@ -461,34 +462,16 @@ class VSSIndexJoinOperatorState : public OperatorState {
 public:
 	VSSIndexJoinOperatorState(ClientContext &context, const PhysicalVSSIndexJoin &op)
 	    : num_dimensions(op.index_info.num_dimensions), raw_query(make_uniq_array<float>(num_dimensions)),
-	      query(make_uniq_array<float>(num_dimensions)), row_ids(LogicalType::ROW_TYPE) {
+	      query_state(num_dimensions, op.limit, /*is_parallel=*/false), row_ids(LogicalType::ROW_TYPE) {
 		// The operator's last columns are the fetched table columns.
 		const vector<LogicalType> fetch_types(op.types.end() - static_cast<std::ptrdiff_t>(op.fetch_column_ids.size()),
 		                                      op.types.end());
 		fetched.Initialize(Allocator::Get(context), fetch_types);
 	}
 
-	std::unique_ptr<PDX::IIterativeSearch> BeginSearch(const PDX::IPDXIndex &index, const idx_t limit,
-	                                                   const PDX::PredicateEvaluator *evaluator,
-	                                                   const PDX::ClustersAccessOrder *order = nullptr) {
-		const auto k = static_cast<uint32_t>(limit);
-		if (evaluator) {
-			return index.BeginIterativeSearchWithSharedEvaluator(
-			    query.get(), k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
-			    sketch_query_table.get(), saq_query.get());
-		}
-		return index.BeginIterativeSearch(query.get(), k, heap, nullptr, /*is_query_transformed=*/true, order,
-		                                  ranking_query.get(), sketch_query_table.get(), saq_query.get());
-	}
-
 	const idx_t num_dimensions;
 	const unique_ptr<float[]> raw_query;
-	const unique_ptr<float[]> query;
-	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
-	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
-	unique_ptr<PDX::SAQQuery> saq_query;
-	PDX::TopKHeap heap;
-	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
+	VSSQueryState query_state;
 
 	PDX::ClustersAccessOrder clusters_access_order;
 	std::vector<std::pair<float, idx_t>> clusters_ranked_across_row_groups;
@@ -549,25 +532,25 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 }
 
 // Starts a cursor on index (on the shared evaluator when there is one) that queues its clusters nearest to the query
-// first, and adds the clusters it queues to the ranking across indexes. The cursor stays in state.search_cursors.
-static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state,
-                                       const PDX::IPDXIndex &index, const PDX::PredicateEvaluator *evaluator,
-                                       const float probe_cost) {
+// first, and adds the clusters it queues to the ranking across indexes. The cursor stays in query_state.cursors.
+static void BeginSearchAndRankClusters(VSSIndexJoinOperatorState &state, const PDX::IPDXIndex &index,
+                                       const PDX::PredicateEvaluator *evaluator, const float probe_cost) {
+	auto &query_state = state.query_state;
 	state.probe_costs.push_back(probe_cost);
 	const uint32_t num_clusters = index.GetNumClusters();
 	auto &clusters_access_order = state.clusters_access_order;
 	auto &distances = clusters_access_order.distances_to_centroids;
 	distances.resize(num_clusters);
-	index.GetDistancesToCentroids(state.query.get(), /*is_query_transformed=*/true, distances.data(),
-	                              state.ranking_query.get());
+	index.GetDistancesToCentroids(query_state.query.get(), /*is_query_transformed=*/true, distances.data(),
+	                              query_state.ranking_query.get());
 	auto &cluster_ids = clusters_access_order.cluster_ids;
 	cluster_ids.resize(num_clusters);
 	std::iota(cluster_ids.begin(), cluster_ids.end(), 0);
 	std::sort(cluster_ids.begin(), cluster_ids.end(),
 	          [&distances](const uint32_t a, const uint32_t b) { return distances[a] < distances[b]; });
 	// The cursor copies the order, so the scratch vectors serve the next index.
-	const idx_t cursor_idx = state.search_cursors.size();
-	state.search_cursors.push_back(state.BeginSearch(index, search.limit, evaluator, &clusters_access_order));
+	const idx_t cursor_idx = query_state.cursors.size();
+	query_state.cursors.push_back(query_state.BeginSearch(index, nullptr, &clusters_access_order, evaluator));
 	// The clusters the cursor queues: not empty and, when filtered, with passing rows.
 	for (uint32_t cluster_id = 0; cluster_id < num_clusters; cluster_id++) {
 		if (index.GetClusterSize(cluster_id) > 0 && (!evaluator || evaluator->n_passing_tuples[cluster_id] > 0)) {
@@ -594,7 +577,7 @@ static void ProbeNearestRankedClusters(VSSIndexJoinOperatorState &state, const i
 	float spent = 0;
 	for (idx_t i = 0; i < max_clusters_to_probe && spent < budget; i++) {
 		const idx_t cursor_idx = clusters_ranked[i].second;
-		state.search_cursors[cursor_idx]->Next(1);
+		state.query_state.cursors[cursor_idx]->Next(1);
 		spent += state.probe_costs[cursor_idx];
 	}
 }
@@ -614,16 +597,16 @@ static void ProbeRowGroups(const VSSIndexJoinSearch &search, VSSIndexJoinOperato
 		if (search.enable_global_cluster_ranking) {
 			// The extra probes of a row group that lost many rows never go to the others
 			const float probe_cost = static_cast<float>(base_n_probe) / static_cast<float>(n_probe);
-			BeginSearchAndRankClusters(search, state, index, evaluator, probe_cost);
+			BeginSearchAndRankClusters(state, index, evaluator, probe_cost);
 		} else {
-			auto cursor = state.BeginSearch(index, search.limit, evaluator);
+			auto cursor = state.query_state.BeginSearch(index, nullptr, nullptr, evaluator);
 			cursor->Next(n_probe);
-			state.search_cursors.push_back(std::move(cursor));
+			state.query_state.cursors.push_back(std::move(cursor));
 		}
 	}
 	if (search.enable_global_cluster_ranking) {
 		// One cursor per searched row group contributes its probe budget to the global ranking.
-		ProbeNearestRankedClusters(state, base_n_probe * state.search_cursors.size());
+		ProbeNearestRankedClusters(state, base_n_probe * state.query_state.cursors.size());
 	}
 }
 
@@ -634,7 +617,7 @@ static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &
 	state.clusters_ranked_across_row_groups.clear();
 	state.probe_costs.clear();
 	for (const auto &on_the_fly_index : search.on_the_fly_indexes) {
-		BeginSearchAndRankClusters(search, state, *on_the_fly_index, nullptr, /*probe_cost=*/1);
+		BeginSearchAndRankClusters(state, *on_the_fly_index, nullptr, /*probe_cost=*/1);
 	}
 	ProbeNearestRankedClusters(state, search.on_the_fly_indexes_clusters_to_probe);
 }
@@ -642,16 +625,9 @@ static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &
 // Searches the index for the query in raw_query, and writes the row ids of its nearest rows (nearest first) to
 // row_ids. Returns their number, at most K.
 static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
-	// Normalizes raw_query in place for the cosine distance: our copy, not the input the operators above read.
-	search.index.PreprocessEmbeddings(state.raw_query.get(), state.query.get(), 1);
-	state.ranking_query = search.index.EncodeQueryForRanking(state.query.get());
-	state.saq_query = search.index.CreateSAQQuery(state.query.get());
-
-	state.heap.Clear();
-	state.search_cursors.clear();
+	auto &query_state = state.query_state;
 	// The indexes built on the fly have no sketches
-	state.sketch_query_table =
-	    search.on_the_fly_indexes.empty() ? search.index.CreateSketchQueryTable(state.query.get()) : nullptr;
+	query_state.SetQuery(search.index, state.raw_query.get(), /*use_sketches=*/search.on_the_fly_indexes.empty());
 	if (!search.on_the_fly_indexes.empty()) {
 		ProbeNearestClustersAcrossOnTheFlyIndexes(search, state);
 	} else {
@@ -659,9 +635,9 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	}
 	if (search.is_filtered) {
 		// Then more clusters until the heap holds K rows or no cluster with passing rows is left.
-		while (state.heap.heap.size() < search.limit) {
+		while (query_state.heap.heap.size() < search.limit) {
 			bool probed = false;
-			for (auto &search_cursor : state.search_cursors) {
+			for (auto &search_cursor : query_state.cursors) {
 				if (!search_cursor->Done()) {
 					search_cursor->Next(VSSIndexJoinSearch::CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION);
 					probed = true;
@@ -673,17 +649,14 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 		}
 	}
 
-	const auto nearest = PDX::BuildResultSetFromHeap(search.limit, state.heap.heap);
+	const auto nearest = PDX::BuildResultSetFromHeap(search.limit, query_state.heap.heap);
 	const auto row_ids = FlatVector::GetDataMutable<row_t>(state.row_ids);
 	for (size_t i = 0; i < nearest.size(); i++) {
 		row_ids[i] =
 		    search.on_the_fly_indexes.empty() ? nearest[i].index : search.on_the_fly_indexes_row_ids[nearest[i].index];
 	}
 	// The state keeps nothing of the index: OperatorFinalize can drop the guard before DuckDB destroys the state.
-	state.search_cursors.clear();
-	state.saq_query.reset();
-	state.sketch_query_table.reset();
-	state.ranking_query.reset();
+	query_state.ClearQuery();
 	return nearest.size();
 }
 

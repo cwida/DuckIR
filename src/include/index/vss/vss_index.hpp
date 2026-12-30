@@ -442,19 +442,6 @@ public:
 	void ReserveTableScanMetadata(idx_t num_rows);
 	uint64_t EstimateBuildPeakBytes(idx_t num_embeddings) const;
 
-	// !`passing_row_ids` are size_t because they go straight into PDX's IPDXIndex::BeginIterativeSearch.
-	// `clusters_access_order`: the row group's GetClustersAccessOrderForRowGroup for this query (nullptr: rank).
-	// `ranking_query`: the query's EncodeQueryForRanking. `sketch_query_table`: its CreateSketchQueryTable.
-	// `saq_query`: its CreateSAQQuery.
-	unique_ptr<PDX::IIterativeSearch>
-	BeginSearchForRowGroup(idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit,
-	                       PDX::TopKHeap &top_k_heap, const std::vector<size_t> *passing_row_ids,
-	                       const PDX::ClustersAccessOrder *clusters_access_order,
-	                       const PDX::CentroidRankingQuery *ranking_query,
-	                       const PDX::ClusterSketchQueryTable *sketch_query_table, const PDX::SAQQuery *saq_query);
-	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
-	                                                           const float *preprocessed_query_embedding,
-	                                                           const PDX::CentroidRankingQuery *ranking_query);
 	// The transformed query encoded once for the centroids of every index it ranks. Null before the u4 fit, while
 	// every mirror is Flat.
 	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding) const {

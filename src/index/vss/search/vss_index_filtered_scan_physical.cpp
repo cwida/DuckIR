@@ -1,4 +1,5 @@
 #include "index/vss/search/vss_index_filtered_scan_physical.hpp"
+#include "index/vss/search/vss_query_state.hpp"
 #include "duckdb/parallel/event.hpp"
 #include "index/vss/vss_index.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -27,8 +28,8 @@ class PhysicalFilteredScanGlobalSinkState : public GlobalSinkState {
 public:
 	PhysicalFilteredScanGlobalSinkState(ClientContext &context, const PhysicalVSSIndexFilteredScan &op,
 	                                    const VSSIndexScanBindData &bind_data)
-	    : context(context), op(op), bind_data(bind_data), limit(bind_data.limit),
-	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
+	    : context(context), op(op), bind_data(bind_data),
+	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true),
 	      vss_row_ids(nullptr) {
 	}
 
@@ -36,19 +37,14 @@ public:
 	void StartSearch(ClientContext &client) {
 		guard = AcquireSearchGuard(client, bind_data.table, bind_data.index_info.oid);
 		index = &guard->index;
-		// Preprocess the query embedding.
-		index->PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
-		ranking_query = index->EncodeQueryForRanking(preprocessed_query_embedding.get());
-		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
-		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get());
-
+		query_state.SetQuery(*index, bind_data.query_embedding.get());
 		partitions_to_probe_per_row_group_on_first_iteration = index->GetEffectiveNProbe(client);
 
 		auto &identity_cluster_ids = identity_clusters_access_order.cluster_ids;
 		identity_cluster_ids.resize(index->GetMaxNumClusters());
 		std::iota(identity_cluster_ids.begin(), identity_cluster_ids.end(), 0);
 
-		search_cursors.reserve(index->GetNumRowGroups());
+		query_state.cursors.reserve(index->GetNumRowGroups());
 		clusters_access_orders.resize(index->GetNumRowGroups());
 		clusters_access_orders_once = make_uniq_array<std::once_flag>(index->GetNumRowGroups());
 		search_started = make_uniq_array<std::atomic<bool>>(index->GetNumRowGroups());
@@ -57,10 +53,7 @@ public:
 
 	// Drops the guard once the result row ids are known.
 	void EndSearch() {
-		search_cursors.clear();
-		saq_query.reset();
-		sketch_query_table.reset();
-		ranking_query.reset();
+		query_state.ClearQuery();
 		index = nullptr;
 		guard.reset();
 	}
@@ -73,17 +66,10 @@ public:
 	const ClientContext &context;
 	const PhysicalVSSIndexFilteredScan &op;
 	const VSSIndexScanBindData &bind_data;
-	// The limit (the K in KNN search).
-	const idx_t limit;
 	optional_ptr<VSSIndex> index;
 
-	const unique_ptr<float[]> preprocessed_query_embedding;
-	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
-	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
-	unique_ptr<PDX::SAQQuery> saq_query;
-
-	// Top-k heap shared by the searches of all row groups (and threads).
-	PDX::TopKHeap top_k_heap {/*thread_safe=*/true};
+	// Shared by the searches of all row groups (and threads).
+	VSSQueryState query_state;
 
 	// For iteration support:
 	// Based on the n_probe.
@@ -91,10 +77,10 @@ public:
 	// The partitions to probe per iteration for each row group for all iterations except the first one. Note: the
 	// number of partitions to probe on the first iteration is determined by n_probe.
 	static constexpr idx_t PARTITIONS_TO_PROBE_PER_ROW_GROUP_PER_FOLLOW_UP_ITERATION = 5;
-	// One search cursor per row group that had tuples passing the filter. A cursor tracks which of its clusters were
-	// already probed and reports `Done()` once no cluster with passing tuples is left, so follow-up iterations only
-	// schedule the cursors that still have work. Filled by Combine(), read-only afterwards.
-	std::vector<unique_ptr<PDX::IIterativeSearch>> search_cursors;
+	// `query_state.cursors` holds one search cursor per row group that had tuples passing the filter. A cursor tracks
+	// which of its clusters were already probed and reports `Done()` once no cluster with passing tuples is left, so
+	// follow-up iterations only schedule the cursors that still have work. Filled by Combine(), read-only afterwards.
+
 	// Per row group, the clusters nearest to the query first: ranked by the row group's first search and reused by its
 	// other searches (several when a hash join below spills). Written once, under the row group's once_flag.
 	std::vector<PDX::ClustersAccessOrder> clusters_access_orders;
@@ -135,8 +121,8 @@ public:
 	// sequential scan operator). size_t because they are handed to PDX as-is.
 	std::vector<size_t> current_row_group_passing_rowids;
 
-	// The search cursors started by this thread. Moved into the global sink state's `search_cursors` in Combine().
-	std::vector<unique_ptr<PDX::IIterativeSearch>> search_cursors;
+	// The search cursors started by this thread. Moved into the global sink state's `query_state` in Combine().
+	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
 };
 
 unique_ptr<LocalSinkState> PhysicalVSSIndexFilteredScan::GetLocalSinkState(ExecutionContext &context) const {
@@ -147,34 +133,31 @@ unique_ptr<LocalSinkState> PhysicalVSSIndexFilteredScan::GetLocalSinkState(Execu
 // iteration: the n_probe (scaled by the inverse selectivity) nearest clusters that hold passing tuples. The row group's
 // clusters are ranked once for the query and shared by all of its searches. A row group with at most n_probe passing
 // rows is not ranked: they are in at most n_probe clusters, which the first iteration probes in any order.
-static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &index,
-                                                                      PhysicalFilteredScanGlobalSinkState &g_sink,
-                                                                      const idx_t row_group_idx,
-                                                                      const std::vector<size_t> &passing_rowids) {
+static std::unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(const VSSIndex &index,
+                                                                           PhysicalFilteredScanGlobalSinkState &g_sink,
+                                                                           const idx_t row_group_idx,
+                                                                           const std::vector<size_t> &passing_rowids) {
+	const auto &mirror = index.GetRowGroupIndex(row_group_idx);
+	auto &query_state = g_sink.query_state;
 	if (passing_rowids.size() <= g_sink.partitions_to_probe_per_row_group_on_first_iteration) {
 		// Codes around leaf centroids need the query-to-centroid distances to compute query-to-point distances
-		const auto preset_order = index.GetRowGroupIndex(row_group_idx).HasCodesAroundLeafCentroids()
-		                              ? nullptr
-		                              : &g_sink.identity_clusters_access_order;
-		auto search_cursor = index.BeginSearchForRowGroup(
-		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap, &passing_rowids,
-		    preset_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get(), g_sink.saq_query.get());
+		const auto preset_order =
+		    mirror.HasCodesAroundLeafCentroids() ? nullptr : &g_sink.identity_clusters_access_order;
+		auto search_cursor = query_state.BeginSearch(mirror, &passing_rowids, preset_order);
 		search_cursor->Next(search_cursor->ClustersRemaining());
 		return search_cursor;
 	}
 	auto &clusters_access_order = g_sink.clusters_access_orders[row_group_idx];
 	std::call_once(g_sink.clusters_access_orders_once[row_group_idx], [&]() {
-		clusters_access_order = index.GetClustersAccessOrderForRowGroup(
-		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.ranking_query.get());
+		clusters_access_order = mirror.GetClustersAccessOrder(query_state.query.get(), /*is_query_transformed=*/true,
+		                                                      query_state.ranking_query.get());
 	});
 	const auto row_group_range = index.GetRowGroupRange(row_group_idx);
 	const auto row_group_rows = static_cast<idx_t>(row_group_range.end - row_group_range.start);
 	// Every row id in the row group's range passed, so all of its indexed rows did: search it unfiltered.
 	const bool all_rows_pass = passing_rowids.size() == row_group_rows;
-	auto search_cursor = index.BeginSearchForRowGroup(
-	    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap,
-	    all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order, g_sink.ranking_query.get(),
-	    g_sink.sketch_query_table.get(), g_sink.saq_query.get());
+	auto search_cursor =
+	    query_state.BeginSearch(mirror, all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order);
 	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.partitions_to_probe_per_row_group_on_first_iteration,
 	                                             row_group_rows, passing_rowids.size()));
 	return search_cursor;
@@ -271,7 +254,7 @@ SinkCombineResultType PhysicalVSSIndexFilteredScan::Combine(ExecutionContext &co
 	// Merge this thread's search cursors into the global sink state.
 	const annotated_lock_guard<annotated_mutex> guard(g_sink.lock);
 	for (auto &search_cursor : l_sink.search_cursors) {
-		g_sink.search_cursors.push_back(std::move(search_cursor));
+		g_sink.query_state.cursors.push_back(std::move(search_cursor));
 	}
 	l_sink.search_cursors.clear();
 
@@ -321,7 +304,7 @@ public:
 		auto &context = pipeline->GetClientContext();
 
 		vector<shared_ptr<Task>> tasks;
-		for (auto &search_cursor : g_sink.search_cursors) {
+		for (auto &search_cursor : g_sink.query_state.cursors) {
 			if (search_cursor->Done()) {
 				continue;
 			}
@@ -353,7 +336,7 @@ public:
 		std::vector<size_t>().swap(late_passing_rowids);
 		{
 			const annotated_lock_guard<annotated_mutex> guard(g_sink.lock);
-			g_sink.search_cursors.push_back(std::move(search_cursor));
+			g_sink.query_state.cursors.push_back(std::move(search_cursor));
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -419,16 +402,17 @@ SinkFinalizeType PhysicalVSSIndexFilteredScan::Finalize(Pipeline &pipeline, Even
 // phase and run another search iteration, which will probe the next X clusters of each row group that has some left.
 void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipeline, Event &event) {
 	// All search tasks of the previous iteration have finished, so nothing else touches the heap or the cursors here.
-	D_ASSERT(top_k_heap.heap.size() <= limit);
+	auto &heap = query_state.heap.heap;
+	D_ASSERT(heap.size() <= query_state.limit);
 
-	const bool is_heap_filled_with_k_results = top_k_heap.heap.size() == limit;
+	const bool is_heap_filled_with_k_results = heap.size() == query_state.limit;
 	const bool are_all_partitions_probed =
-	    std::all_of(search_cursors.begin(), search_cursors.end(),
-	                [](const unique_ptr<PDX::IIterativeSearch> &search_cursor) { return search_cursor->Done(); });
+	    std::all_of(query_state.cursors.begin(), query_state.cursors.end(),
+	                [](const std::unique_ptr<PDX::IIterativeSearch> &search_cursor) { return search_cursor->Done(); });
 
 	if (is_heap_filled_with_k_results || are_all_partitions_probed) {
 		// If we are done, then prepare emission of the results by moving the result row ids into the Source state.
-		const auto result_rowids = PDX::BuildResultSetFromHeap(limit, top_k_heap.heap);
+		const auto result_rowids = PDX::BuildResultSetFromHeap(query_state.limit, heap);
 		this->vss_row_ids = make_uniq<std::vector<row_t>>(result_rowids.size());
 		for (size_t i = 0; i < result_rowids.size(); i++) {
 			(*this->vss_row_ids)[i] = result_rowids[i].index;
