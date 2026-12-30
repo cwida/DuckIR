@@ -448,19 +448,6 @@ public:
 	void ReserveTableScanMetadata(idx_t num_rows);
 	uint64_t EstimateBuildPeakBytes(idx_t num_embeddings) const;
 
-	// !`passing_row_ids` are size_t because they go straight into PDX's IPDXIndex::BeginIterativeSearch.
-	// `clusters_access_order`: the row group's GetClustersAccessOrderForRowGroup for this query (nullptr: rank).
-	// `ranking_query`: the query's EncodeQueryForRanking. `sketch_query_table`: its CreateSketchQueryTable.
-	// `saq_query`: its CreateSAQQuery.
-	unique_ptr<PDX::IIterativeSearch>
-	BeginSearchForRowGroup(idx_t row_group_idx, const float *preprocessed_query_embedding, idx_t limit,
-	                       PDX::TopKHeap &top_k_heap, const std::vector<size_t> *passing_row_ids,
-	                       const PDX::ClustersAccessOrder *clusters_access_order,
-	                       const PDX::CentroidRankingQuery *ranking_query,
-	                       const PDX::ClusterSketchQueryTable *sketch_query_table, const PDX::SAQQuery *saq_query);
-	PDX::ClustersAccessOrder GetClustersAccessOrderForRowGroup(idx_t row_group_idx,
-	                                                           const float *preprocessed_query_embedding,
-	                                                           const PDX::CentroidRankingQuery *ranking_query);
 	// All IVF mirrors share the projected query. Flat mirrors always need the full normalized query.
 	unique_ptr<PDX::CentroidRankingQuery> EncodeQueryForRanking(const float *preprocessed_query_embedding,
 	                                                            const float *normalized) const {
@@ -590,7 +577,8 @@ public:
 		return vss_wrapper->IsNormalized();
 	}
 
-	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default.
+	// N_probe precedence: runtime setting (duckir_vss_n_probe) > index setting (n_probe) > default. At most the
+	// clusters of the largest row group: smaller ones clamp it internally.
 	idx_t GetEffectiveNProbe(const ClientContext &context) const;
 
 	PDX::MemoryAllocator &GetMemoryAllocator() {
@@ -612,6 +600,12 @@ public:
 		return vss_wrapper->MakePDXIndexConfig(num_clusters, executor, base_row_id);
 	}
 };
+
+// The storage columns a search fetches by rowid, with the struct fields DuckDB pushed into the scan.
+vector<StorageIndex> GetFetchColumnIds(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids);
+
+void AppendColumnTypes(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids,
+                       vector<LogicalType> &types);
 
 // The table columns a search fetches by rowid, for EXPLAIN: one name per line, like a SEQ_SCAN's projections.
 string ColumnNamesToString(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids);
