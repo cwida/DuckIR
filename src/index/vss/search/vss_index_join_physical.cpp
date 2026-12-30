@@ -425,7 +425,8 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 	            static_cast<double>(num_clusters_of_row_groups_with_passing_rows)) {
 		if (BuildOnTheFlyIndexes(search, passing_row_ids_per_row_group.size(), /*build_flat=*/true,
 		                         /*executor=*/nullptr)) {
-			search.search_flat_index_in_bulk = true;
+			// No index is built when the mirrors hold none of the passing rows.
+			search.search_flat_index_in_bulk = !search.on_the_fly_indexes.empty();
 			return search.on_the_fly_indexes.empty() ? SinkFinalizeType::NO_OUTPUT_POSSIBLE : SinkFinalizeType::READY;
 		}
 	}

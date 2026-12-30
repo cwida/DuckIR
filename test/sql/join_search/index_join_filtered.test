@@ -587,3 +587,28 @@ RESET duckir_vss_join_on_the_fly_indexing_max_passing_rows_per_query;
 
 statement ok
 RESET duckir_vss_join_on_the_fly_indexing_max_row_groups_per_index;
+
+# ============================================
+# Rows pass the filter, but the index holds none of them (NULL embeddings): the same results as when no row passes.
+# ============================================
+
+statement ok
+CREATE TABLE t_nulls AS SELECT id, CASE WHEN id % 1000 <> 7 THEN emb END AS emb FROM t;
+
+statement ok
+CREATE INDEX t_nulls_idx ON t_nulls USING DUCKIR_VSS (emb) WITH (metric = 'l2sq', seed = 0);
+
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t_nulls t WHERE t.id % 1000 = 7 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+----
+physical_plan	<REGEX>:.*DUCKIR_VSS_INDEX_JOIN.*
+
+query I
+SELECT count(*) FROM q, LATERAL (SELECT t.id FROM t_nulls t WHERE t.id % 1000 = 7 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+----
+0
+
+query II
+SELECT count(*), count(s.id) FROM q LEFT JOIN LATERAL (SELECT t.id FROM t_nulls t WHERE t.id % 1000 = 7 ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s ON true;
+----
+10	0

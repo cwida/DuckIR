@@ -34,8 +34,10 @@ Types of changes:
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
-- u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
-- u4 searches keep their recall on row groups with many deleted rows.
+- u4 indexes are much more accurate on closed row groups via per-leaf residual encoding [(#126)](https://github.com/cwida/DuckIR/pull/126).
+- u4 searches keep their recall on row groups with many deleted rows [(#128)](https://github.com/cwida/DuckIR/pull/128).
+- Fixed a crash that invalidated the database when a filtered `LATERAL` search matched only rows that are not in the
+  index (e.g., embeddings with `NULL`) [(#134)](https://github.com/cwida/DuckIR/pull/134).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
