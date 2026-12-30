@@ -7,6 +7,13 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 
 project(${TARGET_NAME})
 
+# Strip directory-wide EXT_VERSION_DUCKIR so commits don't invalidate cached
+# objects (DuckIR doesn't read the macro). If we do ever want to use it (e.g.,
+# to use in a function or to gate #ifdef logic on it), then make sure to specify
+# the files that need it: e.g., `set_extension_version_sources(${TARGET_NAME}
+# src/duckir_extension.cpp)`
+set_extension_version_sources(${TARGET_NAME})
+
 include_directories(src/include)
 set(EXTENSION_SOURCES src/duckir_extension.cpp)
 add_subdirectory(src/index)
@@ -45,8 +52,7 @@ foreach(CPUINFO_TARGET cpuinfo cpuinfo_internals)
   endif()
 endforeach()
 
-build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
-build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
+build_extension_library(${TARGET_NAME} ${EXTENSION_SOURCES})
 
 # Kept out of the exported interface: the static extension is in DuckDB's export
 # set, PDX and its dependencies are not
