@@ -84,7 +84,6 @@ public:
 	idx_t clusters_to_probe_on_first_iteration {0};
 	// Scaled by the live rows. Empty when filtered: the selectivity already counts deleted rows as not passing.
 	std::vector<idx_t> n_probe_per_row_group;
-	static constexpr idx_t CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION = 5;
 	const bool enable_global_cluster_ranking;
 	const double flat_search_max_passing_rows_per_cluster;
 	const idx_t flat_search_max_passing_rows;
@@ -634,21 +633,7 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 	} else {
 		ProbeRowGroups(search, state);
 	}
-	if (search.is_filtered) {
-		// Then more clusters until the heap holds K rows or no cluster with passing rows is left.
-		while (query_state.heap.heap.size() < search.limit) {
-			bool probed = false;
-			for (auto &search_cursor : query_state.cursors) {
-				if (!search_cursor->Done()) {
-					search_cursor->Next(VSSIndexJoinSearch::CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION);
-					probed = true;
-				}
-			}
-			if (!probed) {
-				break;
-			}
-		}
-	}
+	query_state.ProbeUntilFull();
 
 	const auto nearest = PDX::BuildResultSetFromHeap(search.limit, query_state.heap.heap);
 	const auto row_ids = FlatVector::GetDataMutable<row_t>(state.row_ids);
