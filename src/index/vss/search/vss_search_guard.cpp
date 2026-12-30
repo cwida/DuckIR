@@ -32,6 +32,14 @@ VSSSearchGuard::~VSSSearchGuard() {
 void VSSSearchGuardRegistry::QueryEnd(ClientContext &context) {
 	const lock_guard<mutex> registry_lock(lock);
 	guards.clear();
+	num_own_transaction_rows.clear();
+}
+
+void RecordOwnTransactionRows(ClientContext &context, DuckTableEntry &table, const idx_t index_oid) {
+	auto registry = context.registered_state->GetOrCreate<VSSSearchGuardRegistry>(SEARCH_GUARD_REGISTRY_KEY);
+	auto local_table = DuckTransaction::Get(context, table.catalog).GetLocalStorage().GetStorage(table.GetStorage());
+	const lock_guard<mutex> registry_lock(registry->lock);
+	registry->num_own_transaction_rows[index_oid] = local_table ? local_table->GetCollection().GetNextRowId() : 0;
 }
 
 shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableEntry &table, const idx_t index_oid) {
@@ -61,7 +69,10 @@ shared_ptr<VSSSearchGuard> AcquireSearchGuard(ClientContext &context, DuckTableE
 	}
 	// Outside the index list's lock, which commits take while they wait for the search lock.
 	guard->search_lock = guard->index.SyncAndLockForSearch(context, storage);
-	guard->has_own_transaction_deletes = DuckTransaction::Get(context, table.catalog).GetUndoProperties().has_deletes;
+	auto &transaction = DuckTransaction::Get(context, table.catalog);
+	guard->has_own_transaction_deletes = transaction.GetUndoProperties().has_deletes;
+	guard->row_ids_outside_index =
+	    guard->index.GetRowIdsOutsideIndex(transaction, storage, registry->num_own_transaction_rows[index_oid]);
 	registered_guard = guard;
 	return guard;
 }

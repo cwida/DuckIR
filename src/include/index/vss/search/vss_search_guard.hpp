@@ -32,6 +32,9 @@ public:
 	unique_ptr<StorageLockKey> search_lock;
 	// The mirrors still hold the rows that the query's own transaction deleted.
 	bool has_own_transaction_deletes = false;
+	// The rows that the query's transaction sees and the index does not hold, ascending. Searches read them from the
+	// table.
+	vector<row_t> row_ids_outside_index;
 };
 
 // The running query's search guards, by index oid.
@@ -41,7 +44,13 @@ public:
 
 	mutex lock;
 	unordered_map<idx_t, weak_ptr<VSSSearchGuard>> guards;
+	// The rows that the transaction inserted before this query, by index oid.
+	unordered_map<idx_t, idx_t> num_own_transaction_rows;
 };
+
+// Sets num_own_transaction_rows for the index with this oid. Called while the query's pipelines are built, before any
+// of them runs.
+void RecordOwnTransactionRows(ClientContext &context, DuckTableEntry &table, idx_t index_oid);
 
 // The running query's guard on the index with this oid, synced with the table: the first operator that asks creates it.
 // Throws a TransactionException when a concurrent transaction dropped the index.
