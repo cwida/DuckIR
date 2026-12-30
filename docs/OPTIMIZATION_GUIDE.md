@@ -143,6 +143,9 @@ FROM (VALUES
 ORDER BY qs.qid, d.distance;
 ```
 
+- Each row of the query table is searched, also when several rows hold the same query vector. If yours has many duplicates, search the `DISTINCT` vectors and join the results back.
+- To search with only some rows of the query table, filter its columns in a `WHERE` outside the `LATERAL` or in a subquery (`FROM (SELECT * FROM queries WHERE ...) q, LATERAL ...`). A filter that needs another table goes in that subquery: an `IN (SELECT ...)` in the outer `WHERE`, or a join with a table after the `LATERAL`, is applied after all query rows were searched.
+
 ### Slow Queries?
 
 Make sure the index is being used by prepending `EXPLAIN` to your query and checking that a `DUCKIR_VSS` or `Duckir Vss` operator is in the plan. If it's missing for a query you think the index should serve, please [open an issue](https://github.com/cwida/DuckIR/issues).

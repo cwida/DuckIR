@@ -105,6 +105,12 @@ EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_di
 ----
 physical_plan	<!REGEX>:.*CROSS_PRODUCT.*
 
+# The results join back to the query rows on their row number, not on the query vector.
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
+----
+physical_plan	<REGEX>:.*delim_index IS NOT DISTINCT FROM.*delim_index.*
+
 statement ok
 CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s;
 
@@ -395,6 +401,130 @@ query I
 SELECT count(*) FROM ((FROM k10_result WHERE qid % 2 = 0 EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM k10_result WHERE qid % 2 = 0));
 ----
 0
+
+# ============================================
+# A WHERE outside the LATERAL: its predicates on the query rows filter them before they are numbered (in their scan),
+# also above a subquery's projection, above two searches, and when they join the query rows. Predicates on the search's
+# rows stay above the join. The queries' rows are those of K = 10 above.
+# ============================================
+
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3;
+----
+physical_plan	<REGEX>:.*Filters: qid < 3.*DUCKIR_VSS_INDEX_JOIN.*
+
+statement ok
+CREATE OR REPLACE TABLE join_result AS SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3;
+
+query I
+SELECT count(*) FROM join_result;
+----
+30
+
+query I
+SELECT count(*) FROM ((FROM k10_result WHERE qid < 3 EXCEPT ALL FROM join_result) UNION ALL (FROM join_result EXCEPT ALL FROM k10_result WHERE qid < 3));
+----
+0
+
+query II
+EXPLAIN SELECT * FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v WHERE v.qid < 3;
+----
+physical_plan	<REGEX>:.*Filters: qid < 3.*DUCKIR_VSS_INDEX_JOIN.*
+
+query I
+SELECT count(*) FROM ((FROM k10_result WHERE qid < 3 EXCEPT ALL SELECT * FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v WHERE v.qid < 3) UNION ALL (SELECT * FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v WHERE v.qid < 3 EXCEPT ALL FROM k10_result WHERE qid < 3));
+----
+0
+
+# Two searches: the second one's query rows are the result of the first, 10 copies of each query row. It joins back on
+# the query vector, DuckDB's key, which is searched once for all its copies.
+query II
+EXPLAIN SELECT q.qid, s.id, r.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) r WHERE q.qid < 3;
+----
+physical_plan	<REGEX>:.*vec IS NOT DISTINCT FROM vec.*delim_index IS NOT DISTINCT FROM.*Filters: qid < 3.*DUCKIR_VSS_INDEX_JOIN.*DUCKIR_VSS_INDEX_JOIN.*
+
+query I
+SELECT count(*) FROM ((SELECT a.qid, a.id, b.id FROM k10_result a JOIN k10_result b USING (qid) WHERE a.qid < 3 EXCEPT ALL SELECT q.qid, s.id, r.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) r WHERE q.qid < 3) UNION ALL (SELECT q.qid, s.id, r.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) r WHERE q.qid < 3 EXCEPT ALL SELECT a.qid, a.id, b.id FROM k10_result a JOIN k10_result b USING (qid) WHERE a.qid < 3));
+----
+0
+
+# A LATERAL join above a subquery over the search: of its WHERE, only the predicate on the query rows moves below both.
+query II
+EXPLAIN SELECT v.qid, v.id, u.x FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v, LATERAL (SELECT unnest([v.qid, v.id]) AS x) u WHERE u.x < 3 AND v.qid < 3;
+----
+physical_plan	<REGEX>:.*Filters: qid < 3.*DUCKIR_VSS_INDEX_JOIN.*
+
+query I
+SELECT count(*) FROM ((SELECT qid, id, x FROM (SELECT qid, id, unnest([qid, id]) AS x FROM k10_result WHERE qid < 3) WHERE x < 3 EXCEPT ALL SELECT v.qid, v.id, u.x FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v, LATERAL (SELECT unnest([v.qid, v.id]) AS x) u WHERE u.x < 3 AND v.qid < 3) UNION ALL (SELECT v.qid, v.id, u.x FROM (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v, LATERAL (SELECT unnest([v.qid, v.id]) AS x) u WHERE u.x < 3 AND v.qid < 3 EXCEPT ALL SELECT qid, id, x FROM (SELECT qid, id, unnest([qid, id]) AS x FROM k10_result WHERE qid < 3) WHERE x < 3));
+----
+0
+
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, q_extra e, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE e.qid = q.qid + 100;
+----
+physical_plan	<!REGEX>:.*CROSS_PRODUCT.*
+
+query I
+SELECT count(*) FROM ((FROM k10_result WHERE qid < 3 EXCEPT ALL SELECT q.qid, s.id FROM q, q_extra e, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE e.qid = q.qid + 100) UNION ALL (SELECT q.qid, s.id FROM q, q_extra e, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE e.qid = q.qid + 100 EXCEPT ALL FROM k10_result WHERE qid < 3));
+----
+0
+
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3 AND s.id % 2 = 0;
+----
+physical_plan	<REGEX>:.*Expression: \(id % 2\) = 0.*Filters: qid < 3.*DUCKIR_VSS_INDEX_JOIN.*
+
+query I
+SELECT count(*) FROM ((FROM k10_result WHERE qid < 3 AND id % 2 = 0 EXCEPT ALL SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3 AND s.id % 2 = 0) UNION ALL (SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3 AND s.id % 2 = 0 EXCEPT ALL FROM k10_result WHERE qid < 3 AND id % 2 = 0));
+----
+0
+
+# A LEFT LATERAL: the row without a query vector is padded with NULLs, which a predicate on the search's rows reads.
+query II
+EXPLAIN SELECT q_extra.qid, s.id FROM q_extra LEFT JOIN LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q_extra.vec) LIMIT 10) s ON true WHERE q_extra.qid >= 99;
+----
+physical_plan	<REGEX>:.*Filters: qid >= 99.*DUCKIR_VSS_INDEX_JOIN.*
+
+query II
+SELECT count(*), count(s.id) FROM q_extra LEFT JOIN LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q_extra.vec) LIMIT 10) s ON true WHERE q_extra.qid >= 99;
+----
+31	30
+
+query II
+SELECT q_extra.qid, s.id FROM q_extra LEFT JOIN LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q_extra.vec) LIMIT 10) s ON true WHERE q_extra.qid >= 99 AND s.id IS NULL;
+----
+99	NULL
+
+# A volatile predicate is evaluated for each result row: it stays above the numbering.
+query II
+EXPLAIN SELECT q.qid, s.id FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3 + floor(random())::INTEGER;
+----
+physical_plan	<!REGEX>:.*WINDOW.*FILTER.*
+
+query I
+SELECT count(*) FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s WHERE q.qid < 3 + floor(random())::INTEGER;
+----
+30
+
+# A row_number() of the query's own keeps its values: below the search it numbers all query rows, and above it all
+# result rows, also those that the WHERE drops.
+query II
+SELECT DISTINCT q2.qid, q2.rn FROM (SELECT qid, vec, row_number() OVER (ORDER BY qid DESC) AS rn FROM q) q2, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q2.vec) LIMIT 10) s WHERE q2.qid < 3 ORDER BY q2.qid;
+----
+0	10
+1	9
+2	8
+
+query III
+SELECT min(rn), max(rn), count(*) FROM (SELECT q.qid, s.id, row_number() OVER (ORDER BY q.qid DESC, s.id) AS rn FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 10) s) v WHERE v.qid < 3;
+----
+71	100	30
+
+# A LATERAL join that is not a search keeps DuckDB's plan: the WHERE stays above the numbering of its volatile subquery.
+query II
+EXPLAIN SELECT q.qid, s.r FROM q, LATERAL (SELECT q.qid + random() AS r) s WHERE q.qid < 3;
+----
+physical_plan	<!REGEX>:.*Filters:.*
 
 # ============================================
 # Query rows DuckDB inlines (a VALUES list, a constant subquery) and a recursive CTE whose step has a WHERE: no CTE scan
