@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/create/u8.benchmark
+# description: create with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/create.benchmark.in
+DATASET=sift
+QUANTIZATION=u8

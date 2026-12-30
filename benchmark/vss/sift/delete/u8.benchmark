@@ -1,0 +1,7 @@
+# name: benchmark/vss/sift/delete/u8.benchmark
+# description: delete with u8 quantization
+# group: [vss]
+
+template benchmark/vss/templates/delete.benchmark.in
+DATASET=sift
+QUANTIZATION=u8

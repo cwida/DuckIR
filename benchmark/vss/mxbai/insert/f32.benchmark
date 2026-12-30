@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/insert/f32.benchmark
+# description: insert with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/insert.benchmark.in
+DATASET=mxbai
+QUANTIZATION=f32
