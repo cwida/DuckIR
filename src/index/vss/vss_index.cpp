@@ -917,25 +917,6 @@ VSSIndex::CreateSketchQueryTable(const float *const preprocessed_query_embedding
 	return DispatchWrapper([&](auto &wrapper) { return wrapper.CreateSketchQueryTable(preprocessed_query_embedding); });
 }
 
-unique_ptr<PDX::IIterativeSearch> VSSIndex::BeginSearchForRowGroup(
-    const idx_t row_group_idx, const float *const preprocessed_query, const idx_t limit, PDX::TopKHeap &top_k_heap,
-    const std::vector<size_t> *const passing_row_ids, const PDX::ClustersAccessOrder *const clusters_access_order,
-    const PDX::CentroidRankingQuery *const ranking_query, const PDX::ClusterSketchQueryTable *const sketch_query_table,
-    const PDX::SAQQuery *const saq_query) {
-	return DispatchWrapper([&](auto &wrapper) {
-		return wrapper.BeginSearchForRowGroup(row_group_idx, preprocessed_query, limit, top_k_heap, passing_row_ids,
-		                                      clusters_access_order, ranking_query, sketch_query_table, saq_query);
-	});
-}
-
-PDX::ClustersAccessOrder
-VSSIndex::GetClustersAccessOrderForRowGroup(const idx_t row_group_idx, const float *const preprocessed_query,
-                                            const PDX::CentroidRankingQuery *const ranking_query) {
-	return DispatchWrapper([&](auto &wrapper) {
-		return wrapper.GetClustersAccessOrderForRowGroup(row_group_idx, preprocessed_query, ranking_query);
-	});
-}
-
 /******************************************************************
  * Index maintenance
  ******************************************************************/
@@ -1520,7 +1501,10 @@ bool VSSIndex::TryBindIndexExpression(LogicalGet &get, unique_ptr<Expression> &r
 
 idx_t VSSIndex::GetEffectiveNProbe(const ClientContext &context) const {
 	const auto n_probe_override = VSSSettings::TryGetNProbe(context);
-	return n_probe_override.IsValid() ? n_probe_override.GetIndex() : static_cast<idx_t>(vss_wrapper->options.n_probe);
+	const auto n_probe =
+	    n_probe_override.IsValid() ? n_probe_override.GetIndex() : static_cast<idx_t>(vss_wrapper->options.n_probe);
+	const auto max_num_clusters = GetMaxNumClusters();
+	return n_probe == 0 ? max_num_clusters : MinValue<idx_t>(n_probe, max_num_clusters);
 }
 
 unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vss_wrapper) {
@@ -1558,6 +1542,28 @@ unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vs
 	matcher->matchers.push_back(std::move(rhs_matcher));
 
 	return std::move(matcher);
+}
+
+vector<StorageIndex> GetFetchColumnIds(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids) {
+	vector<StorageIndex> result;
+	for (auto &column_id : column_ids) {
+		result.push_back(table.GetStorageIndex(column_id));
+	}
+	return result;
+}
+
+void AppendColumnTypes(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids,
+                       vector<LogicalType> &types) {
+	for (auto &column_id : column_ids) {
+		if (column_id.IsRowIdColumn()) {
+			types.push_back(LogicalType::ROW_TYPE);
+		} else if (column_id.HasType()) {
+			// A struct field DuckDB pushed into the scan: the scan returns the field.
+			types.push_back(column_id.GetScanType());
+		} else {
+			types.push_back(table.GetColumn(LogicalIndex(column_id.GetPrimaryIndex())).Type());
+		}
+	}
 }
 
 string ColumnNamesToString(const TableCatalogEntry &table, const vector<ColumnIndex> &column_ids) {

@@ -1502,8 +1502,7 @@ public:
 	// Keeps only the columns of an index scan that `projection` reads: once MergeProjections has dropped an unread
 	// distance, the embedding is no longer fetched. Any change to the binding list is safe: the projection resolves
 	// its column references by binding.
-	template <class INDEX_SCAN>
-	static void DropUnreadColumns(INDEX_SCAN &index_scan, LogicalProjection &projection) {
+	static void DropUnreadColumns(LogicalVSSIndexScan &index_scan, LogicalProjection &projection) {
 		const auto read_bindings = CollectReadBindings(projection);
 		vector<ColumnIndex> column_ids;
 		vector<ColumnBinding> column_bindings;
@@ -1548,11 +1547,7 @@ public:
 		for (idx_t i = 1; i < projections.size(); i++) {
 			DropUnreadExpressions(projections[i - 1], projections[i]);
 		}
-		if (op.GetName() == "DUCKIR_VSS_INDEX_SCAN") {
-			DropUnreadColumns(op.Cast<LogicalVSSIndexScan>(), projections.back());
-		} else {
-			DropUnreadColumns(op.Cast<LogicalVSSIndexFilteredScan>(), projections.back());
-		}
+		DropUnreadColumns(op.Cast<LogicalVSSIndexScan>(), projections.back());
 	}
 
 	// The top K per query above an index join (scenario 4), as DuckDB's TopN window elimination leaves it: `projection`
