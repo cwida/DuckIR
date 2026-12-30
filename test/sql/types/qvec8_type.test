@@ -35,7 +35,7 @@ SELECT NULL::QVEC8;
 ----
 QVEC8
 
-# Only FLOAT[N] casts
+# Only FLOAT[N] array casts
 statement error
 SELECT [1, 2, 3, 4]::QVEC8(4);
 ----
@@ -71,6 +71,30 @@ query I
 SELECT count(*) FROM f JOIN q USING (id)
 WHERE max_error(f.emb, q.qv) > (list_max(f.emb) - list_min(f.emb)) / 255 / 2 * 1.0001
    OR (q.qv::FLOAT[8])[list_position(f.emb, list_min(f.emb))] != list_min(f.emb);
+----
+0
+
+# String input quantizes like FLOAT[N]. Output shows decoded values, including quantization loss.
+query II
+SELECT v = [0, 2.6, 255]::FLOAT[3]::QVEC8(3), v::VARCHAR
+FROM (SELECT '[0, 2.6, 2.55e2]'::QVEC8(3) AS v);
+----
+true	[0.0, 3.0, 255.0]
+
+query I
+SELECT TRY_CAST(s AS QVEC8(2))::VARCHAR
+FROM (VALUES ('[1, 2]'), ('[1]'), ('[1, x]'), ('[NULL, 2]'), ('[inf, 2]'), (NULL), ('[3, 4]')) t(s);
+----
+[1.0, 2.0]
+NULL
+NULL
+NULL
+NULL
+NULL
+[3.0, 4.0]
+
+query I
+SELECT count(*) FROM q WHERE qv::VARCHAR IS DISTINCT FROM qv::FLOAT[8]::VARCHAR;
 ----
 0
 
@@ -188,6 +212,13 @@ WHERE max_error(f.emb, c.qv) > (list_max(f.emb) - list_min(f.emb)) / 255 / 2 * 1
 ----
 0
 
+# Read a rotated record written by the original DuckIR encoder.
+query I
+SELECT array_distance(from_hex('00D813C23A3A7A3E82DA2246A56FB966A2ACAE8FC4B3AC5A7A66FF97A4A6AFB8B7F8A4885F784FD73C566D698995C9BB00838DD553CAC70477904DB1AAAD50AD856EA381446586AE6EE2AFEE')::QVEC8(64)::FLOAT[64],
+                      [i * i % 37 - 13 FOR i IN range(64)]::FLOAT[64]) < 1;
+----
+true
+
 # Stored uncompressed: the column definition says so, unless the statement names a compression. A generated column is
 # not stored.
 query I
@@ -226,26 +257,3 @@ SELECT column_name, compression, count(*) > 0 FROM pragma_storage_info('c_explic
 ----
 added	Uncompressed	true
 qv	DICT_FSST	true
-
-# ============================================
-# 6. Rotation: for N a multiple of 32 from 64, the cast rotates first, and a cast back un-rotates
-# ============================================
-
-statement ok
-CREATE TABLE f128 AS SELECT i AS id, [CASE WHEN d % 37 = 0 THEN 20 * sin(i + d) ELSE sin(i * 128 + d) END FOR d IN range(128)]::FLOAT[128] AS emb FROM range(1000) t(i);
-
-statement ok
-CREATE TABLE q128 AS SELECT id, emb::QVEC8(128) AS qv FROM f128;
-
-# Round trip: a small relative error, smaller than without the rotation despite the outlier dimensions (every 37th)
-query I
-SELECT avg(array_distance(q128.qv::FLOAT[128], f128.emb) / sqrt(array_inner_product(f128.emb, f128.emb))) < 0.01 FROM f128 JOIN q128 USING (id);
-----
-true
-
-# Distances on the codes equal those on the cast back
-query I
-SELECT count(*) FROM q128 a JOIN q128 b ON b.id = (a.id * 7 + 1) % 1000
-WHERE abs(array_distance(a.qv, b.qv) - array_distance(a.qv::FLOAT[128], b.qv::FLOAT[128])) > 1e-3 * (1 + array_distance(a.qv::FLOAT[128], b.qv::FLOAT[128]));
-----
-0

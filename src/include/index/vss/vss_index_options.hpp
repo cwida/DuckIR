@@ -41,8 +41,7 @@ struct VSSIndexOptions {
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool enable_cluster_sketches;
-	// Quantization 'u2': an SAQ index on a QVEC8 column that codes a prefix of the dimensions, and ranks what survives
-	// it on the table's values (VSSLeanSource)
+	// u2 prunes with SAQ and ranks on the QVEC8 column.
 	const bool lean;
 
 	static string DistanceMetricToString(PDX::DistanceMetric metric);

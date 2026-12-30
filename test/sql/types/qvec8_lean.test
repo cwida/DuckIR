@@ -1,5 +1,5 @@
 # name: test/sql/types/qvec8_lean.test
-# description: Lean mode: an index with quantization 'u2' is a 2-bit SAQ index without cluster sketches that codes a prefix of the dimensions, ranks the rows that survive it on the table's QVEC8 rows, and returns the same rows after checkpoints, restarts, deletes and inserts
+# description: Lean indexes fetch QVEC8 candidates across updates, checkpoints and restarts
 # group: [types]
 
 require duckir
@@ -51,7 +51,7 @@ SELECT enable_cluster_sketches FROM duckir_vss_index_info() WHERE index_name = '
 false
 
 # From cold caches the lean index reads less than 60% of the bytes of the 4-bit one (at 384 dimensions SAQ's factors
-# and row ids weigh more than at 768), with the same clusters
+# and row ids weigh more than at 768).
 statement ok
 SELECT qid, list(id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid;
 
@@ -70,19 +70,7 @@ SET duckir_vss_enable_cluster_paging_counters = false;
 statement ok
 DROP INDEX l.full_index;
 
-query I
-SELECT avg(len(list_intersect(r.ids, b.ids))) >= 9 FROM
-(SELECT qid, list(id) AS ids FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN
-(SELECT qid, list(id) AS ids FROM (SELECT qid, id, array_distance(qv, emb) AS d FROM l.q q, l.ts QUALIFY row_number() OVER (PARTITION BY qid ORDER BY d) <= 10) GROUP BY qid) b USING (qid);
-----
-true
-
-query II nosort lean
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
-----
-
-# A build that DuckDB splits over several tasks appends to a lean row group after it was paged, which rebuilds the
-# row group from the table: the same rows
+# Splitting a row group over several tasks appends to a mirror after it was paged.
 statement ok
 CREATE TABLE l.tp AS SELECT * FROM l.t;
 
@@ -95,12 +83,39 @@ CREATE INDEX lp ON l.tp USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 
 statement ok
 PRAGMA disable_verify_parallelism;
 
+# Check the first row of each batch appended to the mirror. With k = 1, SAQ can prune the row itself.
+query I
+SELECT countif(id = nearest) FROM (
+    SELECT q.id, arg_min(r.id, r.d) AS nearest FROM (SELECT id, qv::FLOAT[384] AS emb FROM l.t WHERE id % 2048 = 0) q,
+    LATERAL (SELECT id, array_distance(qv, q.emb) AS d FROM l.tp ORDER BY d LIMIT 10) r GROUP BY q.id);
+----
+6
+
+# Independent builds can prune different candidates. Check both against the unindexed table.
+foreach tbl ts tp
+
+query I
+SELECT avg(len(list_intersect(r.ids, b.ids))) >= 9 FROM
+(SELECT qid, list(id) AS ids FROM l.q q, LATERAL (SELECT id FROM l.{tbl} ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid) r JOIN
+(SELECT qid, list(id) AS ids FROM (SELECT qid, id, array_distance(qv, emb) AS d FROM l.q q, l.t QUALIFY row_number() OVER (PARTITION BY qid ORDER BY d) <= 10) GROUP BY qid) b USING (qid);
+----
+true
+
+endloop
+
 query II nosort lean
-SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.tp ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
+SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
 ----
 
 statement ok
 DROP TABLE l.tp;
+
+# Explicit sync can be the first reader of a paged, partially filled row group after restart.
+statement ok
+CREATE TABLE l.partial AS FROM l.t LIMIT 3072;
+
+statement ok
+CREATE INDEX partial_idx ON l.partial USING DUCKIR_VSS (qv) WITH (quantization = 'u2', seed = 1);
 
 statement ok
 CHECKPOINT l;
@@ -112,12 +127,19 @@ ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
 statement ok
 SET checkpoint_threshold = '10GB';
-
-statement ok
 SET duckir_vss_n_probe = 0;
+SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 statement ok
-SET duckir_vss_cluster_sketch_check_mode = 'never';
+INSERT INTO l.partial SELECT 200000, [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]::QVEC8(384);
+
+statement ok
+CALL duckir_vss_sync_index('partial_idx');
+
+query I
+SELECT id FROM l.partial ORDER BY array_distance(qv, [cos(d * 0.3) FOR d IN range(384)]::FLOAT[384]) LIMIT 1;
+----
+200000
 
 query II nosort lean
 SELECT qid, list(id ORDER BY id) FROM l.q q, LATERAL (SELECT id FROM l.ts ORDER BY array_distance(qv, q.emb) LIMIT 10) GROUP BY qid ORDER BY qid;
@@ -149,11 +171,7 @@ ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
 statement ok
 SET checkpoint_threshold = '10GB';
-
-statement ok
 SET duckir_vss_n_probe = 0;
-
-statement ok
 SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 query II nosort after_delete
@@ -208,11 +226,7 @@ ATTACH '{TEST_DIR}/qvec8_lean.db' AS l (ROW_GROUP_SIZE 4096);
 
 statement ok
 SET checkpoint_threshold = '10GB';
-
-statement ok
 SET duckir_vss_n_probe = 0;
-
-statement ok
 SET duckir_vss_cluster_sketch_check_mode = 'never';
 
 query II nosort mass_delete

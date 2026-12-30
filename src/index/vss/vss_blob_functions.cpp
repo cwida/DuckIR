@@ -4,6 +4,7 @@
 #include "index/vss/vss_qvec8.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -11,12 +12,10 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "pdx/quantizers/lvq.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <type_traits>
 
 namespace duckdb {
 
@@ -33,6 +32,11 @@ struct BlobDistanceOp {
 			dist += diff * diff;
 		}
 		return std::sqrt(dist);
+	}
+
+	static float Operation(const PDX::LVQQuantizer<8> &quantizer, const PDX::LVQFloatQuery &query,
+	                       const PDX::LVQRecord &row) {
+		return std::sqrt(std::max(0.0f, query.ComputeL2SQ(quantizer, row)));
 	}
 };
 
@@ -51,6 +55,18 @@ struct BlobCosineDistanceOp {
 			return static_cast<TYPE>(1.0) - ScaledSimilarity(lhs, rhs, count);
 		}
 		return static_cast<TYPE>(1.0) - Clamp(dot / std::sqrt(norm_product));
+	}
+
+	static float Operation(const PDX::LVQQuantizer<8> &quantizer, const PDX::LVQFloatQuery &query,
+	                       const PDX::LVQRecord &row) {
+		const double dot = query.ComputeDot(quantizer, row);
+		const double norm_product = static_cast<double>(row.params.dequantized_squared_norm) * query.squared_norm;
+		if (!std::isfinite(dot) || !std::isfinite(norm_product) || norm_product < std::numeric_limits<float>::min()) {
+			auto decoded = make_unsafe_uniq_array<float>(quantizer.num_dimensions);
+			quantizer.DequantizeEmbedding(row.codes, row.params, decoded.get());
+			return Operation<float>(decoded.get(), query.values, quantizer.num_dimensions);
+		}
+		return static_cast<float>(1.0 - Clamp(dot / std::sqrt(norm_product)));
 	}
 
 private:
@@ -364,64 +380,6 @@ static void QVec8DistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
 	    QVEC8_QUERY ? query_type : LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions);
 }
 
-// A query against QVEC8 rows, scored on the rows' codes with PDX's LVQ8 kernel (LVQQuantizer<8>::ComputeL2SQ): the
-// query in floats, rotated like the rows (a QVEC8 query decoded), and ‖q - x‖² = ‖q‖² + ‖x‖² - 2·q·x with the rows'
-// stored squared norms, so only q·x runs over the dimensions. Exact on the dequantized rows, which are never decoded.
-template <class OP>
-class QVec8Query {
-public:
-	explicit QVec8Query(const idx_t n) : codec(n), lvq(n), values(make_unsafe_uniq_array<float>(n)) {
-	}
-
-	void SetFloats(const float *query) {
-		codec.Rotate(query, values.get());
-		SetSums();
-	}
-
-	void SetRecord(const uint8_t *record) {
-		lvq.DequantizeEmbedding(QVec8Type::GetCodes(record), QVec8Type::GetParams(record), values.get());
-		SetSums();
-	}
-
-	float Distance(const uint8_t *record) {
-		const auto n = codec.num_dimensions;
-		const auto params = QVec8Type::GetParams(record);
-		const double squared_distance =
-		    lvq.ComputeL2SQ(values.get(), sum, query_squared_norm, QVec8Type::GetCodes(record), params);
-		if (!COSINE) {
-			return static_cast<float>(std::sqrt(std::max(0.0, squared_distance)));
-		}
-		const double row_squared_norm = params.dequantized_squared_norm;
-		const auto dot = (query_squared_norm + row_squared_norm - squared_distance) / 2;
-		const auto norm_product = row_squared_norm * query_squared_norm;
-		if (!std::isfinite(dot) || !std::isfinite(norm_product) || norm_product < std::numeric_limits<float>::min()) {
-			// Overflow, underflow, zero vectors or NaN: the float function on the row's values
-			auto row_values = make_unsafe_uniq_array<float>(n);
-			lvq.DequantizeEmbedding(QVec8Type::GetCodes(record), params, row_values.get());
-			return OP::template Operation<float>(row_values.get(), values.get(), n);
-		}
-		return static_cast<float>(1.0 - std::max(-1.0, std::min(dot / std::sqrt(norm_product), 1.0)));
-	}
-
-private:
-	static constexpr bool COSINE = std::is_same<OP, BlobCosineDistanceOp>::value;
-
-	void SetSums() {
-		sum = query_squared_norm = 0;
-		for (idx_t i = 0; i < codec.num_dimensions; i++) {
-			sum += values[i];
-			query_squared_norm += values[i] * values[i];
-		}
-	}
-
-	QVec8Codec codec;
-	const PDX::LVQQuantizer<8> lvq;
-	//! The query's values in the rows' rotation
-	unsafe_unique_array<float> values;
-	float sum = 0;
-	float query_squared_norm = 0;
-};
-
 // Execute: (QVEC8(N), FLOAT[N] | QVEC8(N)) and its mirror -> FLOAT, a vector at a time. The query is prepared once per
 // distinct query row (once per chunk for a constant query).
 template <class OP, idx_t ROWS_POSITION, bool QVEC8_QUERY>
@@ -434,45 +392,37 @@ static void QVec8DistanceExecute(DataChunk &args, ExpressionState &state, Vector
 		rows_position = 1;
 	}
 	auto &query_vector = args.data[1 - rows_position];
-	const QVec8VectorReader rows(args.data[rows_position]);
-	const auto num_dimensions = rows.codec.num_dimensions;
-	unique_ptr<QVec8VectorReader> query_records;
-	UnifiedVectorFormat query_format;
-	const float *query_floats = nullptr;
-	if (QVEC8_QUERY) {
-		query_records = make_uniq<QVec8VectorReader>(query_vector);
-	} else {
-		query_vector.ToUnifiedFormat(query_format);
-		query_floats = FlatVector::GetData<float>(ArrayVector::GetChild(query_vector));
-	}
-
+	auto &rows = args.data[rows_position];
+	const auto num_dimensions = QVec8Type::GetNumDimensions(rows.GetType());
+	UnifiedVectorFormat row_format, query_format;
+	rows.ToUnifiedFormat(row_format);
+	query_vector.ToUnifiedFormat(query_format);
+	const auto records = row_format.GetData<string_t>();
+	const auto query_records = QVEC8_QUERY ? query_format.GetData<string_t>() : nullptr;
+	const auto query_floats = QVEC8_QUERY ? nullptr : FlatVector::GetData<float>(ArrayVector::GetChild(query_vector));
 	auto res_data = FlatVector::GetDataMutable<float>(result);
-	QVec8Query<OP> query(num_dimensions);
-	// The query row prepared last: its record or its floats
-	const void *prepared = nullptr;
+	const PDX::LVQ8Codec codec(num_dimensions);
+	auto values = make_unsafe_uniq_array<float>(num_dimensions);
+	optional<PDX::LVQFloatQuery> query;
+	idx_t prepared = 0;
 	for (idx_t i = 0; i < count; i++) {
-		const auto record = rows.GetRecord(i);
-		const void *query_row;
-		if (QVEC8_QUERY) {
-			query_row = query_records->GetRecord(i);
-		} else {
-			const auto query_idx = query_format.sel->get_index(i);
-			query_row =
-			    query_format.validity.RowIsValid(query_idx) ? query_floats + query_idx * num_dimensions : nullptr;
-		}
-		if (!record || !query_row) {
+		const auto row = row_format.sel->get_index(i);
+		const auto idx = query_format.sel->get_index(i);
+		if (!row_format.validity.RowIsValid(row) || !query_format.validity.RowIsValid(idx)) {
 			FlatVector::SetNull(result, i, true);
 			continue;
 		}
-		if (query_row != prepared) {
-			if (QVEC8_QUERY) {
-				query.SetRecord(static_cast<const uint8_t *>(query_row));
+		if (!query || prepared != idx) {
+			if constexpr (QVEC8_QUERY) {
+				const auto record = QVec8Type::GetRecord(query_records[idx], num_dimensions);
+				codec.quantizer.DequantizeEmbedding(record.codes, record.params, values.get());
 			} else {
-				query.SetFloats(static_cast<const float *>(query_row));
+				codec.Rotate(query_floats + idx * num_dimensions, values.get());
 			}
-			prepared = query_row;
+			query.emplace(values.get(), num_dimensions);
+			prepared = idx;
 		}
-		res_data[i] = query.Distance(record);
+		res_data[i] = OP::Operation(codec.quantizer, *query, QVec8Type::GetRecord(records[row], num_dimensions));
 	}
 
 	if (count == 1) {
@@ -494,6 +444,7 @@ static void RegisterQVec8DistanceOverloads(ExtensionLoader &loader, const char *
 	                              const string &query) {
 		ScalarFunction function(func_name, {first, second}, LogicalType::FLOAT, std::move(execute));
 		function.SetResolveTypesCallback(resolve);
+		function.SetFallible();
 		function.GetSignature().GetParameter(0).SetName(first_name);
 		function.GetSignature().GetParameter(1).SetName(second_name);
 		FunctionDescription description;

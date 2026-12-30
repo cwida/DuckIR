@@ -818,12 +818,10 @@ public:
 	static bool TryMatchIndex(ClientContext &context, LogicalGet &get, const vector<reference<LogicalOperator>> &chain,
 	                          const unique_ptr<Expression> &distance_expression,
 	                          const std::function<bool(const Expression &)> &is_query_argument, IndexMatch &match) {
-		auto &table_info = *get.GetTable()->GetStorage().GetDataTableInfo();
 		vector<reference<Expression>> bindings;
 		unique_ptr<VSSSearchGuard> matched_index;
 
-		table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
-		for (auto entry : table_info.GetIndexes().IndexEntries()) {
+		for (auto entry : VSSIndex::BindIndexes(context, get.GetTable()->GetStorage()).IndexEntries()) {
 			if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME) {
 				continue;
 			}
@@ -869,8 +867,7 @@ public:
 					continue;
 				}
 			}
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
+			matched_index = make_uniq<VSSSearchGuard>(index);
 			match.index_info.oid = entry->GetIndexOid();
 			match.query_argument = query_expr_ref.get();
 			if (index_expr_ref.get().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
@@ -896,11 +893,8 @@ public:
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
 		if (QVec8Type::Is(query.type())) {
-			const auto &record = StringValue::Get(query);
-			QVec8Codec(num_dimensions)
-			    .Decode(
-			        QVec8Type::GetRecord(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions),
-			        query_embedding.get());
+			PDX::LVQ8Codec(num_dimensions)
+			    .Decode(QVec8Type::GetRecord(StringValue::Get(query), num_dimensions), query_embedding.get());
 		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);

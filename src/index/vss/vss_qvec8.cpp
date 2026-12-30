@@ -7,23 +7,18 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
-#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/type_constructor.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
-#include "pdx/quantizers/lvq.hpp"
-#include "superkmeans/pdx/fht_block_rotator.h"
 
 namespace duckdb {
-
-//------------------------------------------------------------------------------
-// Type
-//------------------------------------------------------------------------------
 
 LogicalType QVec8Type::Get(const idx_t num_dimensions) {
 	auto extension_info = make_uniq<ExtensionTypeInfo>();
@@ -40,101 +35,13 @@ idx_t QVec8Type::GetNumDimensions(const LogicalType &type) {
 	return type.GetExtensionInfo()->modifiers[0].value.GetValue<idx_t>();
 }
 
-const uint8_t *QVec8Type::GetRecord(const string_t &value, const idx_t num_dimensions) {
-	const auto record_size = GetRecordSize(num_dimensions);
+PDX::LVQRecord QVec8Type::GetRecord(const string_t &value, const idx_t num_dimensions) {
+	const auto record_size = PDX::LVQRecord::GetRecordSize(num_dimensions);
 	if (value.GetSize() != record_size) {
 		throw InvalidInputException("A %s(%llu) holds %llu bytes, not %llu", NAME, num_dimensions, record_size,
 		                            value.GetSize());
 	}
-	return const_data_ptr_cast(value.GetData());
-}
-
-// Matches every QVEC8(N) in the cast map: a type without extension info equals one with any
-static LogicalType AnyQVec8() {
-	return LogicalType(LogicalTypeId::BLOB).WithAlias(QVec8Type::NAME);
-}
-
-//------------------------------------------------------------------------------
-// Codec
-//------------------------------------------------------------------------------
-
-static bool IsRotated(const idx_t num_dimensions) {
-	return num_dimensions >= skmeans::FHT_BLOCK_MIN_DIMS && num_dimensions <= skmeans::FHT_BLOCK_MAX_DIMS &&
-	       num_dimensions % skmeans::FHT_BLOCK_DIM_MULTIPLE == 0;
-}
-
-// The rotation's signs: splitmix64 from a fixed seed. Stored codes depend on them, so this must never change.
-static std::vector<uint8_t> RotationSigns(const idx_t num_dimensions) {
-	std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(static_cast<uint32_t>(num_dimensions)));
-	uint64_t state = 0x5145564338ULL; // "QVEC8"
-	for (auto &byte : signs) {
-		state += 0x9E3779B97F4A7C15ULL;
-		uint64_t z = state;
-		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-		byte = static_cast<uint8_t>(z ^ (z >> 31));
-	}
-	return signs;
-}
-
-QVec8Codec::QVec8Codec(const idx_t num_dimensions_p) : num_dimensions(num_dimensions_p), quantizer(num_dimensions_p) {
-	if (IsRotated(num_dimensions)) {
-		rotator =
-		    make_uniq<skmeans::FhtBlockRotator>(static_cast<uint32_t>(num_dimensions), RotationSigns(num_dimensions));
-		rotated = make_unsafe_uniq_array<float>(num_dimensions);
-	}
-}
-
-QVec8Codec::~QVec8Codec() = default;
-
-void QVec8Codec::Encode(const float *vector, uint8_t *record) {
-	if (rotator) {
-		rotator->Rotate(vector, rotated.get(), 1);
-		vector = rotated.get();
-	}
-	const auto params = quantizer.QuantizeEmbedding(vector, record + sizeof(PDX::LVQParams));
-	memcpy(record, &params, sizeof(PDX::LVQParams));
-}
-
-void QVec8Codec::Decode(const uint8_t *record, float *output) const {
-	quantizer.DequantizeEmbedding(QVec8Type::GetCodes(record), QVec8Type::GetParams(record), output);
-	if (rotator) {
-		rotator->Unrotate(output, output, 1);
-	}
-}
-
-void QVec8Codec::Rotate(const float *vector, float *output) const {
-	if (rotator) {
-		rotator->Rotate(vector, output, 1);
-	} else if (output != vector) {
-		memcpy(output, vector, num_dimensions * sizeof(float));
-	}
-}
-
-//------------------------------------------------------------------------------
-// Reader
-//------------------------------------------------------------------------------
-
-QVec8VectorReader::QVec8VectorReader(Vector &vector) : codec(QVec8Type::GetNumDimensions(vector.GetType())) {
-	vector.ToUnifiedFormat(format);
-	records = UnifiedVectorFormat::GetData<string_t>(format);
-}
-
-const uint8_t *QVec8VectorReader::GetRecord(const idx_t row) const {
-	const auto idx = format.sel->get_index(row);
-	if (!format.validity.RowIsValid(idx)) {
-		return nullptr;
-	}
-	return QVec8Type::GetRecord(records[idx], codec.num_dimensions);
-}
-
-bool QVec8VectorReader::Dequantize(const idx_t row, float *output) const {
-	const auto record = GetRecord(row);
-	if (!record) {
-		return false;
-	}
-	codec.Decode(record, output);
-	return true;
+	return PDX::LVQRecord(const_data_ptr_cast(value.GetData()));
 }
 
 static LogicalType BindQVec8Type(BindLogicalTypeInput &input) {
@@ -146,11 +53,6 @@ static LogicalType BindQVec8Type(BindLogicalTypeInput &input) {
 	return QVec8Type::Get(static_cast<idx_t>(num_dimensions));
 }
 
-//------------------------------------------------------------------------------
-// Casts: FLOAT[N] <-> QVEC8(N)
-//------------------------------------------------------------------------------
-
-// Every row gets its own parameters, as in PDX's LVQ8: base the minimum, step the range / 255
 static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	const auto num_dimensions = QVec8Type::GetNumDimensions(result.GetType());
 	UnifiedVectorFormat input_format;
@@ -159,7 +61,7 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 	const auto values = FlatVector::GetData<float>(child);
 	const auto &child_validity = FlatVector::Validity(child);
 	auto records = FlatVector::GetDataMutable<string_t>(result);
-	QVec8Codec codec(num_dimensions);
+	PDX::LVQ8Codec codec(num_dimensions);
 	bool all_ok = true;
 	for (idx_t i = 0; i < count; i++) {
 		const auto idx = input_format.sel->get_index(i);
@@ -176,11 +78,11 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 				error = "the array has a NaN or infinite element";
 			}
 		}
-		auto record = StringVector::EmptyString(result, QVec8Type::GetRecordSize(num_dimensions));
+		auto record = StringVector::EmptyString(result, PDX::LVQRecord::GetRecordSize(num_dimensions));
 		const auto record_data = data_ptr_cast(record.GetDataWriteable());
 		if (!error) {
-			codec.Encode(row_values, record_data);
-			if (!std::isfinite(QVec8Type::GetParams(record_data).quantization_step)) {
+			const auto params = codec.Encode(row_values, record_data);
+			if (!std::isfinite(params.quantization_step)) {
 				error = "the range of the values is too large for FLOAT";
 			}
 		}
@@ -198,71 +100,65 @@ static bool QuantizeCast(Vector &source, Vector &result, idx_t count, CastParame
 }
 
 static bool DequantizeCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	const QVec8VectorReader reader(source);
+	const PDX::LVQ8Codec codec(QVec8Type::GetNumDimensions(source.GetType()));
+	UnifiedVectorFormat format;
+	source.ToUnifiedFormat(format);
+	const auto records = format.GetData<string_t>();
 	auto output = FlatVector::GetDataMutable<float>(ArrayVector::GetChildMutable(result));
 	for (idx_t i = 0; i < count; i++) {
-		if (!reader.Dequantize(i, output + i * reader.codec.num_dimensions)) {
+		const auto idx = format.sel->get_index(i);
+		if (format.validity.RowIsValid(idx)) {
+			codec.Decode(QVec8Type::GetRecord(records[idx], codec.num_dimensions), output + i * codec.num_dimensions);
+		} else {
 			FlatVector::SetNull(result, i, true);
 		}
 	}
 	return true;
 }
 
-// The other side of the cast must be FLOAT[N]
-static void CheckFloatArray(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-                            const LogicalType &array, const LogicalType &qvec8) {
-	if (array != LogicalType::ARRAY(LogicalType::FLOAT, QVec8Type::GetNumDimensions(qvec8))) {
+static bool StringToQVec8Cast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	const auto num_dimensions = QVec8Type::GetNumDimensions(result.GetType());
+	Vector values(LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions), count);
+	const auto parsed =
+	    VectorOperations::DefaultTryCast(source, values, count, parameters.error_message, parameters.strict);
+	return QuantizeCast(values, result, count, parameters) && parsed;
+}
+
+static bool QVec8ToStringCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	const auto num_dimensions = QVec8Type::GetNumDimensions(source.GetType());
+	Vector values(LogicalType::ARRAY(LogicalType::FLOAT, num_dimensions), count);
+	DequantizeCast(source, values, count, parameters);
+	return VectorOperations::DefaultTryCast(values, result, count, parameters.error_message, parameters.strict);
+}
+
+static BoundCastInfo CheckFloatArray(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
+	const bool encode = source.id() == LogicalTypeId::ARRAY;
+	const auto &qvec8 = encode ? target : source;
+	if (!QVec8Type::Is(qvec8)) {
+		return BoundCastInfo(nullptr);
+	}
+	const auto expected = LogicalType::ARRAY(LogicalType::FLOAT, QVec8Type::GetNumDimensions(qvec8));
+	if ((encode ? source : target) != expected) {
 		throw BinderException(input.query_location, "Cannot cast %s to %s: a %s casts only to and from %s",
-		                      source.ToString(), target.ToString(), qvec8.ToString(),
-		                      LogicalType::ARRAY(LogicalType::FLOAT, QVec8Type::GetNumDimensions(qvec8)).ToString());
+		                      source.ToString(), target.ToString(), qvec8.ToString(), expected.ToString());
 	}
+	return BoundCastInfo(encode ? QuantizeCast : DequantizeCast);
 }
-
-static BoundCastInfo BindToQVec8Cast(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
-	if (!QVec8Type::Is(target)) {
-		return BoundCastInfo(nullptr);
-	}
-	CheckFloatArray(input, source, target, source, target);
-	return BoundCastInfo(QuantizeCast);
-}
-
-static BoundCastInfo BindFromQVec8Cast(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
-	if (!QVec8Type::Is(source)) {
-		return BoundCastInfo(nullptr);
-	}
-	CheckFloatArray(input, source, target, target, source);
-	return BoundCastInfo(DequantizeCast);
-}
-
-//------------------------------------------------------------------------------
-// Casts: BLOB -> QVEC8(N), and QVEC8(M) -> QVEC8(N)
-//------------------------------------------------------------------------------
 
 // A BLOB becomes a QVEC8(N) as is, if it has the size of one
 static bool CheckRecordCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	const auto record_size = QVec8Type::GetRecordSize(QVec8Type::GetNumDimensions(result.GetType()));
-	UnifiedVectorFormat format;
-	source.ToUnifiedFormat(format);
-	const auto blobs = UnifiedVectorFormat::GetData<string_t>(format);
-	auto records = FlatVector::GetDataMutable<string_t>(result);
+	const auto record_size = PDX::LVQRecord::GetRecordSize(QVec8Type::GetNumDimensions(result.GetType()));
 	bool all_ok = true;
-	for (idx_t i = 0; i < count; i++) {
-		const auto idx = format.sel->get_index(i);
-		if (!format.validity.RowIsValid(idx)) {
-			FlatVector::SetNull(result, i, true);
-			continue;
+	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t blob) -> optional<string_t> {
+		if (blob.GetSize() == record_size) {
+			return blob;
 		}
-		if (blobs[idx].GetSize() != record_size) {
-			HandleCastError::AssignError(StringUtil::Format("Cannot cast a BLOB of %llu bytes to %s, which holds %llu",
-			                                                blobs[idx].GetSize(), result.GetType().ToString(),
-			                                                record_size),
-			                             parameters);
-			FlatVector::SetNull(result, i, true);
-			all_ok = false;
-			continue;
-		}
-		records[i] = blobs[idx];
-	}
+		HandleCastError::AssignError(StringUtil::Format("Cannot cast a BLOB of %llu bytes to %s, which holds %llu",
+		                                                blob.GetSize(), result.GetType().ToString(), record_size),
+		                             parameters);
+		all_ok = false;
+		return nullopt;
+	});
 	StringVector::AddHeapReference(result, source);
 	return all_ok;
 }
@@ -279,14 +175,7 @@ static BoundCastInfo BindToQVec8FromBlobCast(BindCastInput &input, const Logical
 	return BoundCastInfo(CheckRecordCast);
 }
 
-//------------------------------------------------------------------------------
-// Storage: QVEC8 columns are stored uncompressed
-//------------------------------------------------------------------------------
-
-// DuckDB's string compressions (dictionary, FSST, ZSTD) find nothing to share between rows of codes, and a compressed
-// row is decompressed on every fetch. So a stored column declared QVEC8 gets `USING COMPRESSION uncompressed`, which
-// the table's definition keeps, unless its statement names a compression. A column that ALTER COLUMN ... TYPE turns
-// into a QVEC8 keeps its compression: that statement holds no column definition.
+// QVEC8 codes compress poorly. Avoid decompression at each random fetch unless the user chose a compression.
 static void StoreUncompressed(ColumnDefinition &column) {
 	if (QVec8Type::Is(column.Type()) && !column.Generated() &&
 	    column.CompressionType() == CompressionType::COMPRESSION_AUTO) {
@@ -312,24 +201,21 @@ static void StoreQVec8ColumnsUncompressed(OptimizerExtensionInput &input, unique
 	}
 }
 
-//------------------------------------------------------------------------------
-// Registration
-//------------------------------------------------------------------------------
-
-void QVec8Type::Register(ExtensionLoader &loader) {
-	TypeConstructorSet constructors {Identifier(NAME)};
+void VSSModule::RegisterQVec8(ExtensionLoader &loader) {
+	const auto name = QVec8Type::NAME;
+	TypeConstructorSet constructors {Identifier(name)};
 	auto signature = TypeConstructor::Signature();
 	signature.AddParameter("dimensions", LogicalType::BIGINT);
-	constructors.AddFunction(TypeConstructor(Identifier(NAME), std::move(signature), BindQVec8Type));
-	loader.RegisterType(NAME, QVec8Type::Get(1), std::move(constructors));
+	constructors.AddFunction(TypeConstructor(Identifier(name), std::move(signature), BindQVec8Type));
+	loader.RegisterType(name, QVec8Type::Get(1), std::move(constructors));
 
-	// Explicit casts only (cost -1), like DuckDB's rules for these type pairs: an implicit cast to BLOB would let a
-	// QVEC8 into the overloads that read a BLOB as float32 values. A QVEC8 casts to a BLOB as is; a BLOB, or a QVEC8 of
-	// other dimensions, casts to one only if it has the size of one.
-	const auto any_qvec8 = AnyQVec8();
+	// Match any dimension in the cast map. Keep casts explicit so QVEC8 cannot bind as a float32 BLOB.
+	const auto any_qvec8 = LogicalType(LogicalTypeId::BLOB).WithAlias(name);
 	const auto any_array = LogicalType::ARRAY(LogicalType::ANY, optional_idx());
-	loader.RegisterCastFunction(any_array, any_qvec8, BindToQVec8Cast, -1);
-	loader.RegisterCastFunction(any_qvec8, any_array, BindFromQVec8Cast, -1);
+	loader.RegisterCastFunction(LogicalType::VARCHAR, any_qvec8, BoundCastInfo(StringToQVec8Cast), -1);
+	loader.RegisterCastFunction(any_qvec8, LogicalType::VARCHAR, BoundCastInfo(QVec8ToStringCast), -1);
+	loader.RegisterCastFunction(any_array, any_qvec8, CheckFloatArray, -1);
+	loader.RegisterCastFunction(any_qvec8, any_array, CheckFloatArray, -1);
 	loader.RegisterCastFunction(LogicalType::BLOB, any_qvec8, BindToQVec8FromBlobCast, -1);
 	loader.RegisterCastFunction(any_qvec8, any_qvec8, BindToQVec8FromBlobCast, -1);
 	loader.RegisterCastFunction(any_qvec8, LogicalType(LogicalTypeId::BLOB),
@@ -338,10 +224,6 @@ void QVec8Type::Register(ExtensionLoader &loader) {
 	OptimizerExtension storage;
 	storage.pre_optimize_function = StoreQVec8ColumnsUncompressed;
 	OptimizerExtension::Register(loader.GetDatabaseInstance().config, std::move(storage));
-}
-
-void VSSModule::RegisterQVec8(ExtensionLoader &loader) {
-	QVec8Type::Register(loader);
 }
 
 } // namespace duckdb

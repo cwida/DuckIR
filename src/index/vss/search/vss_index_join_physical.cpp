@@ -419,8 +419,8 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 			    search.index.GetRowGroupIndex(row_group_idx).GetNumClusters();
 		}
 	}
-	// When there are few passing rows, we build a Flat index for a flat search.
-	if (num_passing_rows <= search.flat_search_max_passing_rows &&
+	// Reconstructed SAQ codes cannot be mixed with full-width Flat rows.
+	if (search.index.GetOptions().quantization != PDX::SAQ && num_passing_rows <= search.flat_search_max_passing_rows &&
 	    static_cast<double>(num_passing_rows) <=
 	        search.flat_search_max_passing_rows_per_cluster *
 	            static_cast<double>(num_clusters_of_row_groups_with_passing_rows)) {
@@ -474,8 +474,7 @@ SinkFinalizeType PhysicalVSSIndexJoin::Finalize(Pipeline &pipeline, Event &event
 class VSSIndexJoinOperatorState : public OperatorState {
 public:
 	VSSIndexJoinOperatorState(ClientContext &context, const PhysicalVSSIndexJoin &op)
-	    : num_dimensions(op.index_info.num_dimensions), raw_query(make_uniq_array<float>(num_dimensions)),
-	      query(make_uniq_array<float>(num_dimensions)), row_ids(LogicalType::ROW_TYPE) {
+	    : num_dimensions(op.index_info.num_dimensions), row_ids(LogicalType::ROW_TYPE) {
 		// The operator's last columns are the fetched table columns.
 		const vector<LogicalType> fetch_types(op.types.end() - static_cast<std::ptrdiff_t>(op.fetch_column_ids.size()),
 		                                      op.types.end());
@@ -488,16 +487,15 @@ public:
 		const auto k = static_cast<uint32_t>(limit);
 		if (evaluator) {
 			return index.BeginIterativeSearchWithSharedEvaluator(
-			    query.get(), k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
+			    query, k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
 			    sketch_query_table.get(), saq_query.get());
 		}
-		return index.BeginIterativeSearch(query.get(), k, heap, nullptr, /*is_query_transformed=*/true, order,
+		return index.BeginIterativeSearch(query, k, heap, nullptr, /*is_query_transformed=*/true, order,
 		                                  ranking_query.get(), sketch_query_table.get(), saq_query.get());
 	}
 
 	const idx_t num_dimensions;
-	const unique_ptr<float[]> raw_query;
-	const unique_ptr<float[]> query;
+	const float *query = nullptr;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
 	unique_ptr<PDX::SAQQuery> saq_query;
@@ -510,15 +508,13 @@ public:
 	std::vector<float> probe_costs;
 
 	// The input chunk being processed: its query column, and the next row to search.
-	bool input_started {false};
 	UnifiedVectorFormat query_format;
 	// Reads the query column when it is a QVEC8.
-	unique_ptr<QVec8VectorReader> query_reader;
+	unique_ptr<PDX::LVQ8Codec> query_reader;
 	idx_t next_input_row {0};
 
-	// The input chunk's queries searched in bulk, and each input row's nearest rows (none for a NULL query).
-	unique_ptr<float[]> chunk_raw_queries;
-	unique_ptr<float[]> chunk_queries;
+	// The non-NULL queries, first normalized and then rotated, in the same order as chunk_query_rows.
+	AllocatedData chunk_queries;
 	std::vector<idx_t> chunk_query_rows;
 	std::vector<std::vector<PDX::KNNCandidate>> chunk_nearest;
 
@@ -541,11 +537,12 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 		return false;
 	}
 	const auto num_dimensions = state.num_dimensions;
-	if (state.query_reader) {
-		return state.query_reader->Dequantize(row, raw_query);
-	}
 	if (query_vector.GetType().id() == LogicalTypeId::BLOB) {
-		const auto &blob = UnifiedVectorFormat::GetData<string_t>(state.query_format)[query_idx];
+		const auto &blob = state.query_format.GetData<string_t>()[query_idx];
+		if (state.query_reader) {
+			state.query_reader->Decode(QVec8Type::GetRecord(blob, num_dimensions), raw_query);
+			return true;
+		}
 		if (blob.GetSize() != num_dimensions * sizeof(float)) {
 			// The error of the distance function, which gets the same query for each row we return.
 			throw InvalidInputException("BLOB of %llu bytes does not hold the %llu float32 values of the array",
@@ -577,7 +574,7 @@ static void BeginSearchAndRankClusters(const VSSIndexJoinSearch &search, VSSInde
 	auto &clusters_access_order = state.clusters_access_order;
 	auto &distances = clusters_access_order.distances_to_centroids;
 	distances.resize(num_clusters);
-	index.GetDistancesToCentroids(state.query.get(), /*is_query_transformed=*/true, distances.data(),
+	index.GetDistancesToCentroids(state.query, /*is_query_transformed=*/true, distances.data(),
 	                              state.ranking_query.get());
 	auto &cluster_ids = clusters_access_order.cluster_ids;
 	cluster_ids.resize(num_clusters);
@@ -658,19 +655,21 @@ static void ProbeNearestClustersAcrossOnTheFlyIndexes(const VSSIndexJoinSearch &
 	ProbeNearestRankedClusters(state, search.on_the_fly_indexes_clusters_to_probe);
 }
 
-// Searches the index for the query in raw_query, and writes the row ids of its nearest rows (nearest first) to
-// row_ids. Returns their number, at most K.
-static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state) {
-	// Normalizes raw_query in place for the cosine distance: our copy, not the input the operators above read.
-	search.index.PreprocessEmbeddings(state.raw_query.get(), state.query.get(), 1);
-	state.ranking_query = search.index.EncodeQueryForRanking(state.query.get());
-	state.saq_query = search.index.CreateSAQQuery(state.query.get(), state.raw_query.get());
+// The next query's nearest rows, nearest first.
+static std::vector<PDX::KNNCandidate> SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorState &state,
+                                                  idx_t i) {
+	const auto raw_query = reinterpret_cast<const float *>(state.chunk_queries.get()) + i * state.num_dimensions;
+	state.query = reinterpret_cast<const float *>(state.chunk_queries.get()) +
+	              state.chunk_query_rows.size() * state.num_dimensions +
+	              i * search.index.GetPruner().GetOutputDimensions();
+	state.ranking_query = search.index.EncodeQueryForRanking(state.query, raw_query);
+	state.saq_query = search.index.CreateSAQQuery(state.query, raw_query);
 
 	state.heap.Clear();
 	state.search_cursors.clear();
 	// The indexes built on the fly have no sketches
 	state.sketch_query_table =
-	    search.on_the_fly_indexes.empty() ? search.index.CreateSketchQueryTable(state.query.get()) : nullptr;
+	    search.on_the_fly_indexes.empty() ? search.index.CreateSketchQueryTable(state.query) : nullptr;
 	if (!search.on_the_fly_indexes.empty()) {
 		ProbeNearestClustersAcrossOnTheFlyIndexes(search, state);
 	} else {
@@ -692,46 +691,38 @@ static idx_t SearchQuery(const VSSIndexJoinSearch &search, VSSIndexJoinOperatorS
 		}
 	}
 
-	const auto nearest = PDX::BuildResultSetFromHeap(search.limit, state.heap.heap);
-	const auto row_ids = FlatVector::GetDataMutable<row_t>(state.row_ids);
-	for (size_t i = 0; i < nearest.size(); i++) {
-		row_ids[i] =
-		    search.on_the_fly_indexes.empty() ? nearest[i].index : search.on_the_fly_indexes_row_ids[nearest[i].index];
-	}
 	// The state keeps nothing of the index: OperatorFinalize can drop the guard before DuckDB destroys the state.
 	state.search_cursors.clear();
 	state.saq_query.reset();
 	state.sketch_query_table.reset();
 	state.ranking_query.reset();
-	return nearest.size();
+	return PDX::BuildResultSetFromHeap(search.limit, state.heap.heap);
 }
 
-// Searches all queries of the input chunk in the Flat index with one BulkSearch, serially: DuckDB already runs
-// the chunks on all threads. Keeps each input row's nearest rows in chunk_nearest.
-static void SearchChunkInBulk(const PhysicalVSSIndexJoin &op, const VSSIndexJoinSearch &search, DataChunk &input,
-                              VSSIndexJoinOperatorState &state) {
-	const idx_t num_dimensions = state.num_dimensions;
-	if (!state.chunk_queries) {
-		state.chunk_raw_queries = make_uniq_array<float>(STANDARD_VECTOR_SIZE * num_dimensions);
-		state.chunk_queries = make_uniq_array<float>(STANDARD_VECTOR_SIZE * num_dimensions);
+// One matrix multiplication per chunk for a dense rotation. Only Flat also searches in bulk.
+static void SearchChunkInBulk(ClientContext &context, const PhysicalVSSIndexJoin &op, const VSSIndexJoinSearch &search,
+                              DataChunk &input, VSSIndexJoinOperatorState &state) {
+	const auto count = input.size();
+	const auto size = 2 * count * state.num_dimensions * sizeof(float);
+	if (state.chunk_queries.GetSize() < size) {
+		state.chunk_queries = BufferAllocator::Get(context).Allocate(size);
 	}
+	const auto raw = reinterpret_cast<float *>(state.chunk_queries.get());
 	state.chunk_query_rows.clear();
-	for (idx_t row = 0; row < input.size(); row++) {
-		const auto raw_query = state.chunk_raw_queries.get() + state.chunk_query_rows.size() * num_dimensions;
-		if (TryReadQuery(op, input, row, state, raw_query)) {
+	for (idx_t row = 0; row < count; row++) {
+		if (TryReadQuery(op, input, row, state, raw + state.chunk_query_rows.size() * state.num_dimensions)) {
 			state.chunk_query_rows.push_back(row);
 		}
 	}
-	state.chunk_nearest.assign(input.size(), {});
-	const idx_t num_queries = state.chunk_query_rows.size();
-	if (num_queries == 0) {
+	const auto num_queries = state.chunk_query_rows.size();
+	if (!num_queries) {
 		return;
 	}
-	search.index.PreprocessEmbeddings(state.chunk_raw_queries.get(), state.chunk_queries.get(), num_queries);
-	auto nearest = search.on_the_fly_indexes[0]->BulkSearch(state.chunk_queries.get(), num_queries, search.limit,
-	                                                        /*is_query_transformed=*/true);
-	for (idx_t i = 0; i < num_queries; i++) {
-		state.chunk_nearest[state.chunk_query_rows[i]] = std::move(nearest[i]);
+	const auto queries = raw + num_queries * state.num_dimensions;
+	search.index.PreprocessEmbeddings(raw, queries, num_queries);
+	if (search.search_flat_index_in_bulk) {
+		state.chunk_nearest = search.on_the_fly_indexes[0]->BulkSearch(queries, num_queries, search.limit,
+		                                                               /*is_query_transformed=*/true);
 	}
 }
 
@@ -755,48 +746,33 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	if (!state.input_started) {
-		// The reader flattens the query column, so it comes before the column's unified format.
-		state.query_reader = QVec8Type::Is(input.data[query_column].GetType())
-		                         ? make_uniq<QVec8VectorReader>(input.data[query_column])
-		                         : nullptr;
-		input.data[query_column].ToUnifiedFormat(state.query_format);
-		state.next_input_row = 0;
-		state.input_started = true;
-		// Why we need to guard this?
-		// Because PDX doesn't implement bulk search for every index yet, only Flat.
-		if (search.search_flat_index_in_bulk) {
-			SearchChunkInBulk(*this, search, input, state);
+	if (!state.next_input_row) {
+		if (!state.query_reader && QVec8Type::Is(input.data[query_column].GetType())) {
+			state.query_reader = make_uniq<PDX::LVQ8Codec>(state.num_dimensions);
 		}
+		input.data[query_column].ToUnifiedFormat(state.query_format);
+		SearchChunkInBulk(context.client, *this, search, input, state);
 	}
 
 	// One query per call: the nearest rows of the next input row's query (at most K, which fits in one chunk), with the
 	// input row's columns. Fetch still checks visibility before emitting the rows.
 	// TODO: Bulk search for IVF
 	auto &transaction = DuckTransaction::Get(context.client, table.catalog);
-	while (state.next_input_row < input.size()) {
-		const auto row = state.next_input_row++;
-		idx_t num_nearest;
-		// The bulk search already happened, and the nearest rows are in state.chunk_nearest[row].
-		// Here we only need to copy the row ids of the neighbors to state.row_ids, and then fetch them.
-		if (search.search_flat_index_in_bulk) {
-			const auto &nearest = state.chunk_nearest[row];
-			const auto row_ids = FlatVector::GetDataMutable<row_t>(state.row_ids);
-			for (size_t i = 0; i < nearest.size(); i++) {
-				row_ids[i] = search.on_the_fly_indexes_row_ids[nearest[i].index];
-			}
-			num_nearest = nearest.size();
-		} else {
-			if (!TryReadQuery(*this, input, row, state, state.raw_query.get())) {
-				continue;
-			}
-			num_nearest = SearchQuery(search, state);
-		}
-		if (num_nearest == 0) {
+	while (state.next_input_row < state.chunk_query_rows.size()) {
+		const auto i = state.next_input_row++;
+		const auto row = state.chunk_query_rows[i];
+		const auto nearest =
+		    search.search_flat_index_in_bulk ? std::move(state.chunk_nearest[i]) : SearchQuery(search, state, i);
+		if (nearest.empty()) {
 			continue;
 		}
+		const auto row_ids = FlatVector::GetDataMutable<row_t>(state.row_ids);
+		for (idx_t j = 0; j < nearest.size(); j++) {
+			const auto id = nearest[j].index;
+			row_ids[j] = search.on_the_fly_indexes.empty() ? id : search.on_the_fly_indexes_row_ids[id];
+		}
 		state.fetched.Reset();
-		table.GetStorage().Fetch(transaction, state.fetched, fetch_column_ids, state.row_ids, num_nearest,
+		table.GetStorage().Fetch(transaction, state.fetched, fetch_column_ids, state.row_ids, nearest.size(),
 		                         state.fetch_state);
 		if (state.fetched.size() == 0) {
 			continue;
@@ -815,10 +791,10 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 		break;
 	}
 
-	if (state.next_input_row < input.size()) {
+	if (state.next_input_row < state.chunk_query_rows.size()) {
 		return OperatorResultType::HAVE_MORE_OUTPUT;
 	}
-	state.input_started = false;
+	state.next_input_row = 0;
 	return OperatorResultType::NEED_MORE_INPUT;
 }
 

@@ -138,7 +138,7 @@ static unique_ptr<GlobalTableFunctionState> VSSIndexInfoInitGlobal(ClientContext
 	for (auto &schema : schemas) {
 		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &index_entry = entry.Cast<IndexCatalogEntry>();
-			if (index_entry.index_type == VSSIndex::TYPE_NAME) {
+			if (StringUtil::CIEquals(index_entry.index_type, VSSIndex::TYPE_NAME)) {
 				result->entries.push_back(index_entry);
 			}
 		});
@@ -159,25 +159,11 @@ static void VSSIndexInfoExecute(ClientContext &context, TableFunctionInput &data
 		    context, QualifiedName(index_entry.schema.catalog.GetName(), index_entry.GetSchemaName(),
 		                           index_entry.GetTableName()));
 		auto &storage = table_entry.GetStorage();
-		auto &table_info = *storage.GetDataTableInfo();
-
-		table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
-		unique_ptr<VSSSearchGuard> matched_index;
-		for (auto entry : table_info.GetIndexes().IndexEntries()) {
-			if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME ||
-			    entry->GetName() != index_entry.name) {
-				continue;
-			}
-			auto index = entry->GetReadHandle<VSSIndex>();
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
-			break;
-		}
-
+		storage.GetDataTableInfo()->BindIndexes(context, index_entry.index_type);
+		auto matched_index = FindVSSIndex(storage, index_entry.oid);
 		if (!matched_index) {
 			throw BinderException("Index %s not found", index_entry.name);
 		}
-		// GetStats goes outside the loop, otherwise it contends with DuckDB's locks
 		auto stats = matched_index->index.GetStats(context);
 		IndexInfoColumnInput col_input {index_entry, table_entry, *stats};
 

@@ -46,7 +46,8 @@ public:
 		index = &guard->index;
 		// Preprocess the query embedding.
 		index->PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
-		ranking_query = index->EncodeQueryForRanking(preprocessed_query_embedding.get());
+		ranking_query =
+		    index->EncodeQueryForRanking(preprocessed_query_embedding.get(), bind_data.query_embedding.get());
 		sketch_query_table = index->CreateSketchQueryTable(preprocessed_query_embedding.get());
 		saq_query = index->CreateSAQQuery(preprocessed_query_embedding.get(), bind_data.query_embedding.get());
 

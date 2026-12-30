@@ -4,6 +4,20 @@ DuckIR creates one local index per DuckDB row group, allowing for lightweight ma
 
 Our local indexes are `PDX-IVF` indexes, maintained with the [LIRE protocol](https://dl.acm.org/doi/pdf/10.1145/3600006.3613166).
 
+## Query vectors from text
+
+Pass a bracketed string as a single SQL literal or bind a `VARCHAR` parameter as `?::QVEC8(3)`.
+
+```sql
+SELECT id FROM t
+ORDER BY embedding <-> '[0, 2.6, 255]'::QVEC8(3)
+LIMIT 10;
+```
+
+The cast parses exactly three finite, non-NULL floats in this example. It quantizes them inside the cast,
+so constant folding produces a single QVEC8 record. Casting to `VARCHAR` formats the decoded values
+as a float array. Use `BLOB` to preserve the exact quantized record.
+
 ## PDX-IVF
 
 PDX-IVF is an IVF index whose vectors within each cluster are stored in the PDX layout. The [PDX layout](https://dl.acm.org/doi/pdf/10.1145/3725333) is a data layout for vector embeddings specialized for dimension pruning.
@@ -18,7 +32,7 @@ PDX codebase: https://github.com/cwida/PDX
 
 **Centroids**: In PDX-IVF, centroids are quantized to 8 bits using [LVQ](https://arxiv.org/pdf/2304.04759).
 
-**Embeddings**: We support three quantization schemes:
+DuckIR supports four storage options for embeddings.
 
 ### `'f32'`: No compression
 
@@ -47,6 +61,12 @@ We have made SAQ's speed competitive:
 **Our PDX scan is 1.5-3.0× faster** than SAQ's own kernels with AVX-512 across 6 vector embedding datasets (OpenAI/1536, MXBAI/1024, arXiv/768, GIST/960, CLIP/512, and Yandex/200).
 
 Additionally, we opt out of SAQ's dynamic bit allocation at lower dimensionalities ($d < 256$), where we observe SAQ brings no benefit over plain 4-bit RaBitQ.
+
+### `'u2'` (lean mode)
+
+The local IVF index budgets 128 bits of SAQ codes per 64-dimensional chunk, counting a partial last chunk as a full one. For vectors of up to 128 dimensions it uses 256 bits per chunk.
+For a 768-dimensional vector, IVF computes and codes the first 576 PCA components.
+DuckIR ranks the survivors on all 768 dimensions of the table's [QVEC8 column](design/LEAN_MODE.md). This requires cluster paging.
 
 ## Cluster Order
 
