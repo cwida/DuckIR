@@ -3,6 +3,7 @@
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 
+#include "index/vss/search/vss_query_state.hpp"
 #include "index/vss/search/vss_search_guard.hpp"
 
 namespace duckdb {
@@ -20,6 +21,31 @@ struct VSSIndexScanBindData {
 	// The limit (the K in KNN search).
 	const idx_t limit;
 	unsafe_unique_array<float> query_embedding;
+};
+
+// The execution of an index scan, plain or filtered: its search, and the result rows until they are emitted.
+struct VSSIndexScanState {
+	explicit VSSIndexScanState(const VSSIndexScanBindData &bind_data)
+	    : bind_data(bind_data),
+	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true) {
+	}
+
+	// Takes the guard when the index search starts.
+	void StartSearch(ClientContext &context);
+	// Keeps the result row ids and drops the guard.
+	void EndSearch();
+
+	// The query's pin and shared search lock on the index, shared with its other operators on the index. Declared first
+	// so it is destroyed last, after the members that reference index state.
+	shared_ptr<VSSSearchGuard> guard;
+	const VSSIndexScanBindData &bind_data;
+	// Shared by the searches of all row groups (and threads).
+	VSSQueryState query_state;
+	// The clusters to probe per row group at first.
+	idx_t n_probe {0};
+	vector<row_t> result_row_ids;
+	idx_t num_emitted {0};
+	ColumnFetchState fetch_state;
 };
 
 class PhysicalVSSIndexScan : public PhysicalOperator {
@@ -52,6 +78,9 @@ public:
 	}
 
 protected:
+	// Fetches the next result rows (visible to the transaction) from storage.
+	SourceResultType EmitResults(ClientContext &context, VSSIndexScanState &state, DataChunk &chunk) const;
+
 	unique_ptr<VSSIndexScanBindData> bind_data;
 
 	// IDs of the columns to fetch from local storage for the (at most) top K

@@ -24,56 +24,30 @@ namespace duckdb {
 // Sink: State, and Sink and Combine methods.
 // ------------------------------
 
-class PhysicalFilteredScanGlobalSinkState : public GlobalSinkState {
+class PhysicalFilteredScanGlobalSinkState : public GlobalSinkState, public VSSIndexScanState {
 public:
-	PhysicalFilteredScanGlobalSinkState(ClientContext &context, const PhysicalVSSIndexFilteredScan &op,
-	                                    const VSSIndexScanBindData &bind_data)
-	    : context(context), op(op), bind_data(bind_data),
-	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true),
-	      vss_row_ids(nullptr) {
+	PhysicalFilteredScanGlobalSinkState(const PhysicalVSSIndexFilteredScan &op, const VSSIndexScanBindData &bind_data)
+	    : VSSIndexScanState(bind_data), op(op) {
 	}
 
-	// Takes the guard when the index search starts.
-	void StartSearch(ClientContext &client) {
-		guard = AcquireSearchGuard(client, bind_data.table, bind_data.index_info.oid);
-		index = &guard->index;
-		query_state.SetQuery(*index, bind_data.query_embedding.get());
-		partitions_to_probe_per_row_group_on_first_iteration = index->GetEffectiveNProbe(client);
-
+	void StartSearch(ClientContext &context) {
+		VSSIndexScanState::StartSearch(context);
+		const auto &index = guard->index;
 		auto &identity_cluster_ids = identity_clusters_access_order.cluster_ids;
-		identity_cluster_ids.resize(index->GetMaxNumClusters());
+		identity_cluster_ids.resize(index.GetMaxNumClusters());
 		std::iota(identity_cluster_ids.begin(), identity_cluster_ids.end(), 0);
 
-		query_state.cursors.reserve(index->GetNumRowGroups());
-		clusters_access_orders.resize(index->GetNumRowGroups());
-		clusters_access_orders_once = make_uniq_array<std::once_flag>(index->GetNumRowGroups());
-		search_started = make_uniq_array<std::atomic<bool>>(index->GetNumRowGroups());
-		late_passing_rowids.resize(index->GetNumRowGroups());
+		query_state.cursors.reserve(index.GetNumRowGroups());
+		clusters_access_orders.resize(index.GetNumRowGroups());
+		clusters_access_orders_once = make_uniq_array<std::once_flag>(index.GetNumRowGroups());
+		search_started = make_uniq_array<std::atomic<bool>>(index.GetNumRowGroups());
+		late_passing_rowids.resize(index.GetNumRowGroups());
 	}
 
-	// Drops the guard once the result row ids are known.
-	void EndSearch() {
-		query_state.ClearQuery();
-		index = nullptr;
-		guard.reset();
-	}
-
-	// The query's pin and shared search lock on the index, shared with its other operators on the index. Declared first
-	// so it is destroyed last, after the members that reference index state.
-	shared_ptr<VSSSearchGuard> guard;
+	const PhysicalVSSIndexFilteredScan &op;
 	std::once_flag start_search_once;
 
-	const ClientContext &context;
-	const PhysicalVSSIndexFilteredScan &op;
-	const VSSIndexScanBindData &bind_data;
-	optional_ptr<VSSIndex> index;
-
-	// Shared by the searches of all row groups (and threads).
-	VSSQueryState query_state;
-
 	// For iteration support:
-	// Based on the n_probe.
-	idx_t partitions_to_probe_per_row_group_on_first_iteration {0};
 	// The partitions to probe per iteration for each row group for all iterations except the first one. Note: the
 	// number of partitions to probe on the first iteration is determined by n_probe.
 	static constexpr idx_t PARTITIONS_TO_PROBE_PER_ROW_GROUP_PER_FOLLOW_UP_ITERATION = 5;
@@ -94,17 +68,10 @@ public:
 	unique_ptr<std::atomic<bool>[]> search_started;
 	std::vector<std::vector<size_t>> late_passing_rowids;
 	void TryFinalizeSinkPhase(Pipeline &pipeline, Event &event);
-
-	// Row ids of the final result of the filtered search. For these rows, during the Source phase, the projected
-	// columns are fetched from local storage and emitted to the next operator.
-	std::unique_ptr<std::vector<row_t>> vss_row_ids;
-	//! Current position in vss_rowids when emitting fetched rows. Used in case the operator has to emit multiple
-	//! chunks of results.
-	idx_t vss_row_ids_idx {0};
 };
 
 unique_ptr<GlobalSinkState> PhysicalVSSIndexFilteredScan::GetGlobalSinkState(ClientContext &context) const {
-	return make_uniq<PhysicalFilteredScanGlobalSinkState>(context, *this, *bind_data);
+	return make_uniq<PhysicalFilteredScanGlobalSinkState>(*this, *bind_data);
 }
 
 class PhysicalFilteredScanLocalSinkState : public LocalSinkState {
@@ -139,7 +106,7 @@ static std::unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(const
                                                                            const std::vector<size_t> &passing_rowids) {
 	const auto &mirror = index.GetRowGroupIndex(row_group_idx);
 	auto &query_state = g_sink.query_state;
-	if (passing_rowids.size() <= g_sink.partitions_to_probe_per_row_group_on_first_iteration) {
+	if (passing_rowids.size() <= g_sink.n_probe) {
 		// Codes around leaf centroids need the query-to-centroid distances to compute query-to-point distances
 		const auto preset_order =
 		    mirror.HasCodesAroundLeafCentroids() ? nullptr : &g_sink.identity_clusters_access_order;
@@ -158,8 +125,7 @@ static std::unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(const
 	const bool all_rows_pass = passing_rowids.size() == row_group_rows;
 	auto search_cursor =
 	    query_state.BeginSearch(mirror, all_rows_pass ? nullptr : &passing_rowids, &clusters_access_order);
-	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.partitions_to_probe_per_row_group_on_first_iteration,
-	                                             row_group_rows, passing_rowids.size()));
+	search_cursor->Next(ScaleNProbeBySelectivity(g_sink.n_probe, row_group_rows, passing_rowids.size()));
 	return search_cursor;
 }
 
@@ -187,7 +153,7 @@ SinkResultType PhysicalVSSIndexFilteredScan::Sink(ExecutionContext &context, Dat
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 	std::call_once(g_sink.start_search_once, [&]() { g_sink.StartSearch(context.client); });
-	auto &index = *g_sink.index;
+	auto &index = g_sink.guard->index;
 
 	// We control the query plan, so the input chunk format should always be valid.
 	D_ASSERT(input_chunk.ColumnCount() == 1);
@@ -248,7 +214,7 @@ SinkCombineResultType PhysicalVSSIndexFilteredScan::Combine(ExecutionContext &co
 
 	// The run of this thread's last row group ended: start its filtered search, or buffer its row ids.
 	if (!l_sink.current_row_group_passing_rowids.empty()) {
-		BeginSearchForRowGroupOrBufferRowIds(*g_sink.index, g_sink, l_sink);
+		BeginSearchForRowGroupOrBufferRowIds(g_sink.guard->index, g_sink, l_sink);
 	}
 
 	// Merge this thread's search cursors into the global sink state.
@@ -331,7 +297,8 @@ public:
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		auto &late_passing_rowids = g_sink.late_passing_rowids[row_group_idx];
-		auto search_cursor = BeginSearchForStagedRowGroup(*g_sink.index, g_sink, row_group_idx, late_passing_rowids);
+		auto search_cursor =
+		    BeginSearchForStagedRowGroup(g_sink.guard->index, g_sink, row_group_idx, late_passing_rowids);
 		// The search keeps its own copy of the filter.
 		std::vector<size_t>().swap(late_passing_rowids);
 		{
@@ -402,7 +369,7 @@ SinkFinalizeType PhysicalVSSIndexFilteredScan::Finalize(Pipeline &pipeline, Even
 // phase and run another search iteration, which will probe the next X clusters of each row group that has some left.
 void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipeline, Event &event) {
 	// All search tasks of the previous iteration have finished, so nothing else touches the heap or the cursors here.
-	auto &heap = query_state.heap.heap;
+	const auto &heap = query_state.heap.heap;
 	D_ASSERT(heap.size() <= query_state.limit);
 
 	const bool is_heap_filled_with_k_results = heap.size() == query_state.limit;
@@ -411,12 +378,6 @@ void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipelin
 	                [](const std::unique_ptr<PDX::IIterativeSearch> &search_cursor) { return search_cursor->Done(); });
 
 	if (is_heap_filled_with_k_results || are_all_partitions_probed) {
-		// If we are done, then prepare emission of the results by moving the result row ids into the Source state.
-		const auto result_rowids = PDX::BuildResultSetFromHeap(query_state.limit, heap);
-		this->vss_row_ids = make_uniq<std::vector<row_t>>(result_rowids.size());
-		for (size_t i = 0; i < result_rowids.size(); i++) {
-			(*this->vss_row_ids)[i] = result_rowids[i].index;
-		}
 		EndSearch();
 		// We return such that the Sink phase completes, allowing the Source phase to start.
 		return;
@@ -431,45 +392,13 @@ void PhysicalFilteredScanGlobalSinkState::TryFinalizeSinkPhase(Pipeline &pipelin
 // Source interface
 // ------------------------------
 
-class PhysicalFilteredScanGlobalSourceState : public GlobalSourceState {
-public:
-	ColumnFetchState fetch_state;
-};
-
 unique_ptr<GlobalSourceState> PhysicalVSSIndexFilteredScan::GetGlobalSourceState(ClientContext &context) const {
-	return make_uniq<PhysicalFilteredScanGlobalSourceState>();
+	return make_uniq<GlobalSourceState>();
 }
 
 SourceResultType PhysicalVSSIndexFilteredScan::GetDataInternal(ExecutionContext &context, DataChunk &output_chunk,
                                                                OperatorSourceInput &input) const {
-	auto &g_sink = sink_state->Cast<PhysicalFilteredScanGlobalSinkState>();
-	auto &g_source = input.global_state.Cast<PhysicalFilteredScanGlobalSourceState>();
-
-	D_ASSERT(g_sink.vss_row_ids);
-	D_ASSERT(g_sink.vss_row_ids_idx <= g_sink.vss_row_ids->size());
-
-	const idx_t num_results_to_emit =
-	    MinValue<idx_t>(STANDARD_VECTOR_SIZE, g_sink.vss_row_ids->size() - g_sink.vss_row_ids_idx);
-
-	if (num_results_to_emit == 0) {
-		return SourceResultType::FINISHED;
-	}
-
-	// Create vector of row ids that are part of the current output chunk.
-	Vector row_ids_vector(LogicalType::ROW_TYPE, num_results_to_emit);
-	auto row_ids_data = FlatVector::GetDataMutable<row_t>(row_ids_vector);
-	for (idx_t i = 0; i < num_results_to_emit; i++) {
-		row_ids_data[i] = g_sink.vss_row_ids->at(g_sink.vss_row_ids_idx + i);
-	}
-	g_sink.vss_row_ids_idx += num_results_to_emit;
-
-	// Fetch the data from storage.
-	auto &transaction = DuckTransaction::Get(context.client, bind_data->table.catalog);
-	bind_data->table.GetStorage().Fetch(transaction, output_chunk, fetch_column_ids, row_ids_vector,
-	                                    num_results_to_emit, g_source.fetch_state);
-	D_ASSERT(output_chunk.size() == num_results_to_emit);
-
-	return SourceResultType::HAVE_MORE_OUTPUT;
+	return EmitResults(context.client, sink_state->Cast<PhysicalFilteredScanGlobalSinkState>(), output_chunk);
 }
 
 } // namespace duckdb

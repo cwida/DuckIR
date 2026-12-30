@@ -22,56 +22,36 @@ PhysicalVSSIndexScan::PhysicalVSSIndexScan(PhysicalPlan &physical_plan, vector<L
       fetch_column_ids(GetFetchColumnIds(bind_data->table, column_ids)) {
 }
 
-class VSSScanGlobalSourceState : public GlobalSourceState {
+void VSSIndexScanState::StartSearch(ClientContext &context) {
+	guard = AcquireSearchGuard(context, bind_data.table, bind_data.index_info.oid);
+	query_state.SetQuery(guard->index, bind_data.query_embedding.get());
+	n_probe = guard->index.GetEffectiveNProbe(context);
+}
+
+void VSSIndexScanState::EndSearch() {
+	for (const auto &nearest : PDX::BuildResultSetFromHeap(query_state.limit, query_state.heap.heap)) {
+		result_row_ids.push_back(nearest.index);
+	}
+	query_state.ClearQuery();
+	guard.reset();
+}
+
+class VSSScanGlobalSourceState : public GlobalSourceState, public VSSIndexScanState {
 public:
 	VSSScanGlobalSourceState(ClientContext &context, const PhysicalVSSIndexScan &op,
 	                         const VSSIndexScanBindData &bind_data)
-	    : context(context), op(op), table(bind_data.table.GetStorage()),
-	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)),
-	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true),
-	      search_started(false), search_completed(false), vss_row_ids(nullptr), vss_row_ids_idx(0) {
+	    : VSSIndexScanState(bind_data), op(op), table(bind_data.table.GetStorage()),
+	      transaction(DuckTransaction::Get(context, bind_data.table.catalog)), search_started(false),
+	      search_completed(false) {
 	}
 
-	// Takes the guard when the index search starts.
-	void StartSearch(const VSSIndexScanBindData &bind_data) {
-		guard = AcquireSearchGuard(context, bind_data.table, bind_data.index_info.oid);
-		auto &index = guard->index;
-		query_state.SetQuery(index, bind_data.query_embedding.get());
-		num_clusters_to_probe_per_row_group = index.GetEffectiveNProbe(context);
-	}
-
-	// Drops the guard once the result row ids are known.
-	void EndSearch() {
-		query_state.ClearQuery();
-		guard.reset();
-	}
-
-	// The query's pin and shared search lock on the index, shared with its other operators on the index. Declared first
-	// so it is destroyed last, after the members that reference index state.
-	shared_ptr<VSSSearchGuard> guard;
-
-	ClientContext &context;
 	const PhysicalVSSIndexScan &op;
 	DataTable &table;
 	DuckTransaction &transaction;
-	// Shared by the searches of all row groups (and threads).
-	VSSQueryState query_state;
-
-	idx_t num_clusters_to_probe_per_row_group {0};
 
 	// For Source blocking coordination.
 	std::atomic<bool> search_started;
 	std::atomic<bool> search_completed;
-
-	// Row ids of the final result of the search. For these rows the projected columns are fetched from local storage
-	// and emitted through the Source interface.
-	std::unique_ptr<std::vector<row_t>> vss_row_ids;
-	//! Current position in vss_rowids when emitting fetched rows. Used in case the operator has to emit multiple
-	//! chunks of results.
-	idx_t vss_row_ids_idx;
-
-	// For fetching the result rows from storage.
-	ColumnFetchState fetch_state;
 };
 
 class VSSScanSearchTask : public ExecutorTask {
@@ -88,7 +68,7 @@ public:
 			const auto &mirror = index.GetRowGroupIndex(row_group_id);
 			const auto rows = index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id);
 			auto search_cursor = g_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
-			search_cursor->Next(ScaleNProbeByLiveRows(g_state.num_clusters_to_probe_per_row_group, mirror));
+			search_cursor->Next(ScaleNProbeByLiveRows(g_state.n_probe, mirror));
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -128,13 +108,6 @@ public:
 	}
 
 	void FinishEvent() override {
-		// Store PDXearch result into the source state.
-		auto &query_state = g_state.query_state;
-		const auto result_rowids = PDX::BuildResultSetFromHeap(query_state.limit, query_state.heap.heap);
-		g_state.vss_row_ids = make_uniq<std::vector<row_t>>(result_rowids.size());
-		for (size_t i = 0; i < result_rowids.size(); i++) {
-			(*g_state.vss_row_ids)[i] = result_rowids[i].index;
-		}
 		g_state.EndSearch();
 
 		g_state.search_completed = true;
@@ -154,7 +127,7 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 
 	// Trigger parallel search of all row groups.
 	if (!g_state.search_started.exchange(true)) {
-		g_state.StartSearch(*bind_data);
+		g_state.StartSearch(context.client);
 		auto &executor = Executor::Get(context.client);
 		auto event = make_shared_ptr<VSSScanSearchEvent>(executor, g_state);
 		executor.AddEvent(event);
@@ -167,30 +140,20 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 		return g_state.BlockSource(input.interrupt_state);
 	}
 
-	// Search is done, now fetch and emit results. Note that if K > STANDARD_VECTOR_SIZE, then GetData will be called
-	// multiple times and multiple chunks of results will be emitted.
-	D_ASSERT(g_state.vss_row_ids);
-	D_ASSERT(g_state.vss_row_ids_idx <= g_state.vss_row_ids->size());
+	return EmitResults(context.client, g_state, output_chunk);
+}
 
-	const idx_t num_results_to_emit =
-	    MinValue<idx_t>(STANDARD_VECTOR_SIZE, g_state.vss_row_ids->size() - g_state.vss_row_ids_idx);
-
-	if (num_results_to_emit == 0) {
+SourceResultType PhysicalVSSIndexScan::EmitResults(ClientContext &context, VSSIndexScanState &state,
+                                                   DataChunk &chunk) const {
+	// With K > STANDARD_VECTOR_SIZE, the source is called several times.
+	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.result_row_ids.size() - state.num_emitted);
+	if (count == 0) {
 		return SourceResultType::FINISHED;
 	}
-
-	// Create vector of row ids that are part of the current output chunk.
-	Vector row_ids_vector(LogicalType::ROW_TYPE, num_results_to_emit);
-	auto row_ids_data = FlatVector::GetDataMutable<row_t>(row_ids_vector);
-	for (idx_t i = 0; i < num_results_to_emit; i++) {
-		row_ids_data[i] = g_state.vss_row_ids->at(g_state.vss_row_ids_idx + i);
-	}
-	g_state.vss_row_ids_idx += num_results_to_emit;
-
-	// Fetch the data (visible to the transaction) from storage.
-	g_state.table.Fetch(g_state.transaction, output_chunk, fetch_column_ids, row_ids_vector, num_results_to_emit,
-	                    g_state.fetch_state);
-
+	const Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&state.result_row_ids[state.num_emitted]), count);
+	state.num_emitted += count;
+	auto &transaction = DuckTransaction::Get(context, bind_data->table.catalog);
+	bind_data->table.GetStorage().Fetch(transaction, chunk, fetch_column_ids, row_ids, count, state.fetch_state);
 	return SourceResultType::HAVE_MORE_OUTPUT;
 }
 
