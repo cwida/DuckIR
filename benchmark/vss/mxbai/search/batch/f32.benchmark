@@ -1,0 +1,7 @@
+# name: benchmark/vss/mxbai/search/batch/f32.benchmark
+# description: batch search (one LATERAL join) with f32 quantization
+# group: [vss]
+
+template benchmark/vss/templates/batch_search.benchmark.in
+DATASET=mxbai
+QUANTIZATION=f32

@@ -244,7 +244,8 @@ jobs:
 
           dir=extensions/duckir
           mkdir -p "$dir"
-          rsync -a --delete ../duckir/docs/community-extensions-mirror/ "$dir/"
+          # Exclude only the top-level mirror README.md (not any README.md in subdirectories).
+          rsync -a --delete --exclude='/README.md' ../duckir/docs/community-extensions-mirror/ "$dir/"
 
           f="$dir/description.yml"
           for anchor in VERSION_ANCHOR_DO_NOT_CHANGE_HERE REF_ANCHOR_DO_NOT_CHANGE_HERE; do

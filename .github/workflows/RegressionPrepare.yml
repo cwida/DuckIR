@@ -1,7 +1,6 @@
 #
-# Builds DuckDB's benchmark runner, with httpfs for benchmarks that download their data, for the regression test, and
-# lists its benchmark folders. Called by the main distribution pipeline in parallel with the extension builds;
-# RegressionTest.yml runs once both are done.
+# Builds DuckDB's benchmark runner, downloads the datasets for the regression test, and lists its jobs. Called by the
+# main distribution pipeline in parallel with the extension builds; RegressionTest.yml runs once both are done.
 #
 name: Regression Prepare
 on:
@@ -9,8 +8,8 @@ on:
     outputs:
       run_regression:
         value: ${{ jobs.benchmark-runner.outputs.run_regression }}
-      folders:
-        value: ${{ jobs.benchmark-runner.outputs.folders }}
+      jobs:
+        value: ${{ jobs.benchmark-runner.outputs.jobs }}
 
 jobs:
   # DuckDB's benchmark runner has no DuckIR code: it loads duckir.duckdb_extension, so the base and the PR share it when
@@ -20,15 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_regression: ${{ steps.changes.outputs.run_regression }}
-      folders: ${{ steps.changes.outputs.folders }}
+      jobs: ${{ steps.jobs.outputs.jobs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      # The regression runs when the PR changes build inputs or benchmarks. A push to main fills the cache and uploads
+      # The regression runs when the PR changes build inputs or benchmarks. A push to main fills the caches and uploads
       # the benchmark-runner artifact for DuckDB bump PRs.
-      - name: Detect changes and list the benchmark folders
+      - name: Detect changes
         id: changes
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -42,8 +41,22 @@ jobs:
             echo "run_regression=true" >> "$GITHUB_OUTPUT"
           fi
           echo "duckdb_commit=$(git rev-parse HEAD:duckdb)" >> "$GITHUB_OUTPUT"
+
+      # The jobs of settings.env as JSON, e.g. [{"name": "sift-search", "folders": "benchmark/vss/sift/create ..."}].
+      - name: List the regression jobs
+        id: jobs
+        run: |
           source .github/settings.env
-          echo "folders=$(find $REGRESSION_BENCHMARK_FOLDERS -name '*.benchmark' -exec dirname {} \; | sort -u | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+          for variable in $(compgen -v REGRESSION_JOB_); do
+            find ${!variable} -name '*.benchmark' >> listed.txt
+            name="$(echo "${variable#REGRESSION_JOB_}" | tr A-Z_ a-z-)"
+            jq -nc --arg name "$name" --arg folders "${!variable}" '{$name, $folders}' >> jobs.txt
+          done
+          if ! diff <(find benchmark -name '*.benchmark' | sort) <(sort listed.txt); then
+            echo "::error::Each .benchmark file must belong to exactly one REGRESSION_JOB_ of .github/settings.env: < is in none, > is in several."
+            exit 1
+          fi
+          echo "jobs=$(jq -sc . jobs.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Restore benchmark runner
         id: cache
@@ -56,11 +69,10 @@ jobs:
       - name: Build benchmark runner
         if: steps.changes.outputs.prepare == 'true' && steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev libcurl4-openssl-dev
+          sudo apt-get update && sudo apt-get install -y ninja-build
           git submodule update --init duckdb
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=1 \
-            -DDUCKDB_EXTENSION_CONFIGS="$PWD/duckdb/.github/config/extensions/httpfs.cmake" \
-            -DSTATICALLY_LINK_EXTENSIONS="core_functions;parquet;json;icu;httpfs" \
+            -DSTATICALLY_LINK_EXTENSIONS="core_functions;parquet;json;icu" \
             -DOVERRIDE_GIT_DESCRIBE="$(git -C duckdb describe --tags)" -S duckdb -B build/runner
           cmake --build build/runner --target benchmark_runner
           cp build/runner/benchmark/benchmark_runner benchmark_runner
@@ -70,3 +82,16 @@ jobs:
         with:
           name: benchmark-runner
           path: benchmark_runner
+
+      # RegressionTest.yml restores the datasets from this cache.
+      - name: Restore the datasets
+        id: datasets
+        if: steps.changes.outputs.prepare == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: duckdb_benchmark_data
+          key: regression-datasets-${{ hashFiles('.github/regression/prepare_datasets.py') }}
+
+      - name: Download the datasets
+        if: steps.changes.outputs.prepare == 'true' && steps.datasets.outputs.cache-hit != 'true'
+        run: pipx run .github/regression/prepare_datasets.py

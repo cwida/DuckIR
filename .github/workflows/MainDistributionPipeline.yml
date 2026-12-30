@@ -61,7 +61,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.regression-prepare.outputs.run_regression == 'true'
     uses: ./.github/workflows/RegressionTest.yml
     with:
-      folders: ${{ needs.regression-prepare.outputs.folders }}
+      jobs: ${{ needs.regression-prepare.outputs.jobs }}
     # A called workflow gets at most its caller's permissions; the regression job downloads the base's artifacts.
     permissions:
       actions: read

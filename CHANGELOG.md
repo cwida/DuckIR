@@ -26,7 +26,7 @@ Types of changes:
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
 - Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
 - Improved function documentation and made it accessible via `FROM
-  duckdb_functions()` [(#119)](https://github.com/cwida/DuckIR/pull/119).
+  duckdb_functions();` [(#119)](https://github.com/cwida/DuckIR/pull/119).
 - [BREAKING CHANGE] Renamed DuckIR settings and hid internal-only settings (see available settings with: `SELECT name,
   value, description FROM duckdb_settings() WHERE name LIKE 'duckir_%';`).
   [(#124)](https://github.com/cwida/DuckIR/pull/124).
@@ -34,6 +34,8 @@ Types of changes:
 - Improved index option and settings validation, improved scope handling (SESSION, GLOBAL) of settings, and polished
   setting documentation. Storage version bump: 11 -> 12. [(#124)](https://github.com/cwida/DuckIR/pull/124).
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
+- u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
+- u4 searches keep their recall on row groups with many deleted rows.
 - Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension as a BLOB of its PDX LVQ8 parameters and codes, in columns DuckIR stores uncompressed, with casts from and to `FLOAT[N]`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)

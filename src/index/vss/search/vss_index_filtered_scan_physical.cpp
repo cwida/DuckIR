@@ -166,10 +166,13 @@ static unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(VSSIndex &
                                                                       const idx_t row_group_idx,
                                                                       const std::vector<size_t> &passing_rowids) {
 	if (passing_rowids.size() <= g_sink.partitions_to_probe_per_row_group_on_first_iteration) {
+		// Codes around leaf centroids need the query-to-centroid distances to compute query-to-point distances
+		const auto preset_order = index.GetRowGroupIndex(row_group_idx).HasCodesAroundLeafCentroids()
+		                              ? nullptr
+		                              : &g_sink.identity_clusters_access_order;
 		auto search_cursor = index.BeginSearchForRowGroup(
 		    row_group_idx, g_sink.preprocessed_query_embedding.get(), g_sink.limit, g_sink.top_k_heap, &passing_rowids,
-		    &g_sink.identity_clusters_access_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get(),
-		    g_sink.saq_query.get());
+		    preset_order, g_sink.ranking_query.get(), g_sink.sketch_query_table.get(), g_sink.saq_query.get());
 		search_cursor->Next(search_cursor->ClustersRemaining());
 		return search_cursor;
 	}

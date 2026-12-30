@@ -1,0 +1,20 @@
+# name: benchmark/vss/templates/batch_search.benchmark.in
+# description: Batch search: top-10 searches for 1,000 test vectors in one statement, a LATERAL join (DUCKIR_VSS_INDEX_JOIN), on the index of search_index.benchmark.in
+# group: [vss]
+
+name Batch search (LATERAL join) DUCKIR_VSS ${QUANTIZATION}
+
+# duckir looks up array_distance when it loads, so core_functions has to load first.
+require core_functions
+
+require duckir
+
+include benchmark/vss/${DATASET}/sizes.benchmark.in
+
+include benchmark/vss/templates/search_index.benchmark.in
+
+init
+ATTACH '${BENCHMARK_DIR}/${DATASET}.duckdb' AS dataset (READ_ONLY);
+
+run
+SELECT queries.id, neighbors.id FROM dataset.queries, LATERAL (SELECT id FROM vectors ORDER BY array_distance(vectors.embedding, queries.embedding) LIMIT 10) neighbors;
