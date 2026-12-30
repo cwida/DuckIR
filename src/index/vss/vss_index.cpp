@@ -437,11 +437,13 @@ static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_c
 		state.dequantized_embeddings = make_uniq_array_uninitialized<float>(STANDARD_VECTOR_SIZE * num_dimensions);
 	}
 	float *const output = state.dequantized_embeddings.get();
-	const QVec8VectorReader reader(embedding_column);
+	const PDX::LVQ8Codec codec(num_dimensions);
+	const auto records = FlatVector::GetData<string_t>(embedding_column);
+	const auto &validity = FlatVector::Validity(embedding_column);
 	for (idx_t sel_idx = 0; sel_idx < count; sel_idx++) {
-		const idx_t i = sel.IsSet() ? sel.get_index_unsafe(sel_idx) : sel_idx;
-		if (!reader.Dequantize(i, output + i * num_dimensions)) {
-			FlatVector::SetNull(embedding_column, i, true);
+		const auto i = sel.get_index(sel_idx);
+		if (validity.RowIsValid(i)) {
+			codec.Decode(QVec8Type::GetRecord(records[i], num_dimensions), output + i * num_dimensions);
 		}
 	}
 	return output;

@@ -36,7 +36,7 @@ Types of changes:
 - u4 indexes rank clusters more accurately and lose less recall to pruning. Storage version bump: 12 -> 13. [(#125)](https://github.com/cwida/DuckIR/pull/125).
 - u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
 - u4 searches keep their recall on row groups with many deleted rows.
-- Added the `QVEC8(N)` type, which stores embeddings in 1 byte per dimension as a BLOB of its PDX LVQ8 parameters and codes, in columns DuckIR stores uncompressed, with casts from and to `FLOAT[N]`, distance functions that compute on the codes with PDX's kernels, and `DUCKIR_VSS` indexes on `QVEC8(N)` columns. For N a multiple of 32 from 64, vectors are rotated before quantizing, which keeps outlier dimensions from coarsening the codes.
+- Added `QVEC8(N)` columns, casts to and from `FLOAT[N]`, `VARCHAR` and `BLOB`, distance functions and vector index support. The PDX update increases the storage version from 13 to 14. [#131](https://github.com/cwida/DuckIR/pull/131)
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

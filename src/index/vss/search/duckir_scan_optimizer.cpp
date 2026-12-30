@@ -896,11 +896,8 @@ public:
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
 		if (QVec8Type::Is(query.type())) {
-			const auto &record = StringValue::Get(query);
-			QVec8Codec(num_dimensions)
-			    .Decode(
-			        QVec8Type::GetRecord(string_t(record.data(), NumericCast<uint32_t>(record.size())), num_dimensions),
-			        query_embedding.get());
+			PDX::LVQ8Codec(num_dimensions)
+			    .Decode(QVec8Type::GetRecord(StringValue::Get(query), num_dimensions), query_embedding.get());
 		} else if (query.type().id() == LogicalTypeId::BLOB) {
 			// BLOB path: copy the blob's float32 values
 			auto blob = StringValue::Get(query);

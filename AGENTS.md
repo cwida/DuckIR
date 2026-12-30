@@ -2,8 +2,8 @@
 
 DuckIR is a DuckDB extension. DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit (tag) determines the DuckDB version (e.g., v2.0.1) that the extension supports. As an example, in this AGENTS.md file, we assume we're targeting v2.0.1.
 
-`CREATE INDEX … USING DUCKIR_VSS (<FLOAT[d] col>)` builds a PDX IVF index
-(`f32`, `u8`, or `u4` = SAQ 4-bit); the optimizer answers `ORDER BY array_distance|array_cosine_distance(col, q)
+`CREATE INDEX … USING DUCKIR_VSS (col)` builds a PDX IVF index over `FLOAT[d]` or `QVEC8(d)`
+(`f32`, `u8` or `u4`). The optimizer answers `ORDER BY array_distance|array_cosine_distance(col, q)
 LIMIT k` with it.
 
 - Changing user-visible behaviour: README.md and docs/.

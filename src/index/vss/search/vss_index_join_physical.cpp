@@ -513,7 +513,7 @@ public:
 	bool input_started {false};
 	UnifiedVectorFormat query_format;
 	// Reads the query column when it is a QVEC8.
-	unique_ptr<QVec8VectorReader> query_reader;
+	unique_ptr<PDX::LVQ8Codec> query_reader;
 	idx_t next_input_row {0};
 
 	// The input chunk's queries searched in bulk, and each input row's nearest rows (none for a NULL query).
@@ -541,11 +541,12 @@ static bool TryReadQuery(const PhysicalVSSIndexJoin &op, DataChunk &input, const
 		return false;
 	}
 	const auto num_dimensions = state.num_dimensions;
-	if (state.query_reader) {
-		return state.query_reader->Dequantize(row, raw_query);
-	}
 	if (query_vector.GetType().id() == LogicalTypeId::BLOB) {
-		const auto &blob = UnifiedVectorFormat::GetData<string_t>(state.query_format)[query_idx];
+		const auto &blob = state.query_format.GetData<string_t>()[query_idx];
+		if (state.query_reader) {
+			state.query_reader->Decode(QVec8Type::GetRecord(blob, num_dimensions), raw_query);
+			return true;
+		}
 		if (blob.GetSize() != num_dimensions * sizeof(float)) {
 			// The error of the distance function, which gets the same query for each row we return.
 			throw InvalidInputException("BLOB of %llu bytes does not hold the %llu float32 values of the array",
@@ -756,10 +757,9 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 	}
 
 	if (!state.input_started) {
-		// The reader flattens the query column, so it comes before the column's unified format.
-		state.query_reader = QVec8Type::Is(input.data[query_column].GetType())
-		                         ? make_uniq<QVec8VectorReader>(input.data[query_column])
-		                         : nullptr;
+		if (!state.query_reader && QVec8Type::Is(input.data[query_column].GetType())) {
+			state.query_reader = make_uniq<PDX::LVQ8Codec>(state.num_dimensions);
+		}
 		input.data[query_column].ToUnifiedFormat(state.query_format);
 		state.next_input_row = 0;
 		state.input_started = true;
