@@ -44,6 +44,21 @@ struct VSSQueryState {
 		                                   ranking_query.get(), sketch_query_table.get(), saq_query.get());
 	}
 
+	// Probes more clusters until the heap holds K rows or no clusters are left.
+	void ProbeUntilFull() {
+		bool exhausted_clusters = false;
+		while (!exhausted_clusters && heap.heap.size() < limit) {
+			exhausted_clusters = true;
+			for (auto &cursor : cursors) {
+				if (!cursor->Done()) {
+					cursor->Next(CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION);
+					exhausted_clusters = false;
+				}
+			}
+		}
+	}
+
+	static constexpr idx_t CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION = 5;
 	const idx_t limit;
 	// The preprocessed query, and its encodings shared by the searches of all mirrors.
 	const unique_ptr<float[]> query;

@@ -50,9 +50,6 @@ public:
 	std::once_flag start_search_once;
 
 	// For iteration support:
-	// The partitions to probe per iteration for each row group for all iterations except the first one. Note: the
-	// number of partitions to probe on the first iteration is determined by n_probe.
-	static constexpr idx_t PARTITIONS_TO_PROBE_PER_ROW_GROUP_PER_FOLLOW_UP_ITERATION = 5;
 	// `scan_state.query_state.cursors` holds one search cursor per row group that had tuples passing the filter. A
 	// cursor tracks which of its clusters were already probed and reports `Done()` once no cluster with passing tuples
 	// is left, so follow-up iterations only schedule the cursors that still have work. Filled by Combine(), read-only
@@ -245,8 +242,7 @@ public:
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
-		search_cursor.Next(
-		    PhysicalFilteredScanGlobalSinkState::PARTITIONS_TO_PROBE_PER_ROW_GROUP_PER_FOLLOW_UP_ITERATION);
+		search_cursor.Next(VSSQueryState::CLUSTERS_TO_PROBE_PER_FOLLOW_UP_ITERATION);
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
 	}

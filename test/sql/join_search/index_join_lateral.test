@@ -205,6 +205,19 @@ SELECT count(*) FROM ((FROM single_result EXCEPT ALL FROM join_result) UNION ALL
 ----
 0
 
+# A small n_probe: the join and the single-query search probe more clusters until a query has its K rows.
+statement ok
+SET duckir_vss_n_probe = 1;
+
+query II
+SELECT (SELECT count(*) FROM q, LATERAL (SELECT t.id FROM t ORDER BY array_distance(t.emb, q.vec) LIMIT 2048) s WHERE q.qid < 2),
+    (SELECT count(*) FROM (SELECT id FROM t ORDER BY array_distance(emb, getvariable('query_vector')) LIMIT 2048));
+----
+4096	2048
+
+statement ok
+SET duckir_vss_n_probe = 0;
+
 # ============================================
 # OFFSET: the FILTER on a ROW_NUMBER window stays, and the index join searches LIMIT + OFFSET rows per query.
 # ============================================

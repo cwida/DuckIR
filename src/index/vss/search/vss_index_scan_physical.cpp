@@ -64,16 +64,14 @@ public:
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
-		// The cursor goes before FinishTask, after which the search can end.
-		{
-			auto &scan_state = g_state.scan_state;
-			const auto &guard = *scan_state.guard;
-			const auto &mirror = guard.index.GetRowGroupIndex(row_group_id);
-			const auto rows = guard.index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id,
-			                                               guard.has_own_transaction_deletes);
-			auto search_cursor = scan_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
-			search_cursor->Next(ScaleNProbeByLiveRows(scan_state.n_probe, mirror));
-		}
+		auto &scan_state = g_state.scan_state;
+		const auto &guard = *scan_state.guard;
+		const auto &mirror = guard.index.GetRowGroupIndex(row_group_id);
+		const auto rows = guard.index.GetVisibleRowIds(g_state.transaction, g_state.table, row_group_id,
+		                                               guard.has_own_transaction_deletes);
+		auto &search_cursor = scan_state.query_state.cursors[row_group_id];
+		search_cursor = scan_state.query_state.BeginSearch(mirror, rows ? &*rows : nullptr);
+		search_cursor->Next(ScaleNProbeByLiveRows(scan_state.n_probe, mirror));
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
 	}
@@ -100,6 +98,7 @@ public:
 		auto &context = GetClientContext();
 		vector<shared_ptr<Task>> tasks;
 		const auto num_row_groups = g_state.scan_state.guard->index.GetNumRowGroups();
+		g_state.scan_state.query_state.cursors.resize(num_row_groups);
 		for (idx_t row_group_id = 0; row_group_id < num_row_groups; row_group_id++) {
 			tasks.push_back(
 			    make_uniq<VSSScanSearchTask>(shared_from_this(), context, g_state, g_state.op, row_group_id));
@@ -113,6 +112,7 @@ public:
 	}
 
 	void FinishEvent() override {
+		g_state.scan_state.query_state.ProbeUntilFull();
 		g_state.scan_state.EndSearch();
 
 		g_state.search_completed = true;

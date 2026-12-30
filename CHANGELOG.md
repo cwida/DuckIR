@@ -37,6 +37,7 @@ Types of changes:
 - u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
 - u4 searches keep their recall on row groups with many deleted rows.
 - Faster searches in a transaction that already wrote something, unless it deleted rows or updated embeddings [(#141)](https://github.com/cwida/DuckIR/pull/141).
+- Fixed unfiltered vector searches returning too few neighbors when the probed clusters held fewer than `LIMIT` rows [(#142)](https://github.com/cwida/DuckIR/pull/142).
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 
