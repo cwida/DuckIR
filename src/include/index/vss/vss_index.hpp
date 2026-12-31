@@ -153,6 +153,7 @@ struct VSSIndexSinkState : public IndexSinkState {
 
 	float *const embeddings;
 	const bool rotate;
+	bool copy_embeddings = false;
 	// Runs on input.num_threads threads.
 	const unique_ptr<PDX::ParallelExecutor> executor;
 	const idx_t max_rows;
@@ -263,7 +264,8 @@ public:
 	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count) const;
 	// todo@gropaul: Becomes a virtual of RGPartitionedIndex, implemented by each index
 	// A sink state for `sink_input.num_rows` rows of one row group.
-	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input) const;
+	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
+	                                                    optional_idx row_group_idx = optional_idx()) const;
 	// Cluster the INSERT's rows for locality. Sync builds the mirror from committed storage.
 	void SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) const;
 	// todo@gropaul: Move up to RGPartitionedIndex

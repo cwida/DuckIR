@@ -401,7 +401,7 @@ public:
 	                const idx_t count, optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
 	                PDX::ParallelExecutor *const executor) {
 		auto &row_group = *row_groups[row_group_idx];
-		const idx_t num_dimensions = GetNumDimensions();
+		const idx_t num_dimensions = row_group.index->GetNumDimensions();
 		std::vector<size_t> ids;
 		ids.reserve(count);
 		row_t max_row_id = row_group.row_start;
@@ -438,7 +438,6 @@ public:
 		try {
 			// The merges its logical deletes left pending (a paged mirror ran them when it was materialized)
 			row_group.index->CheckClustersHealth();
-			Rotate(*row_group.index, transformed_embeddings, ids.size(), executor);
 			row_group.index->BulkAppend(ids.data(), transformed_embeddings, ids.size());
 		} catch (...) {
 			row_group.index->SetExecutor(nullptr);
@@ -573,7 +572,7 @@ public:
 		}
 	}
 
-	// From the table's rows of the row group (normalized), which must be the ones its index holds.
+	// From the table's rows of the row group (rotated), which must be the ones its index holds.
 	void ReencodeRowGroupAroundLeafCentroids(const idx_t row_group_idx, const row_t *const row_ids,
 	                                         float *const embeddings, const idx_t count,
 	                                         optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
@@ -587,7 +586,6 @@ public:
 		if (row_group.cluster_cache) {
 			MaterializeRowGroup(row_group, *reader, buffer_manager);
 		}
-		Rotate(*row_group.index, embeddings, count, executor);
 		row_group.is_dirty = true;
 		row_group.index->SetExecutor(executor);
 		try {

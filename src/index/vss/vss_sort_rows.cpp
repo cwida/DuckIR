@@ -124,12 +124,10 @@ void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, Selec
 	}
 	const auto count = rows.size();
 	const auto &embeddings = rows.data[GetColumnIds()[0]];
-	// An explicit selection makes Sink copy cosine arrays before normalizing them in place.
-	const auto sel = IsNormalized() && !QVec8Type::Is(embeddings.GetType())
-	                     ? SelectionVector(idx_t(0), STANDARD_VECTOR_SIZE)
-	                     : SelectionVector();
 	auto sink = InitializeIndexSinkState(context, IndexSinkInput({0, count}, count, 1));
 	auto &state = sink->Cast<VSSIndexSinkState>();
+	// Normalization happens in place. The INSERT still needs the original arrays.
+	state.copy_embeddings = IsNormalized() && !QVec8Type::Is(embeddings.GetType());
 	DataChunk chunk;
 	chunk.Initialize(context, GetScanTypes(), {false, true});
 	for (idx_t start = 0; start < count; start += STANDARD_VECTOR_SIZE) {
@@ -138,7 +136,7 @@ void VSSIndex::SortRowGroup(ClientContext &context, const DataChunk &rows, Selec
 		chunk.data[0].Slice(embeddings, start, start + batch);
 		VectorOperations::GenerateSequence(chunk.data[1], batch, NumericCast<int64_t>(start));
 		chunk.SetChildCardinality(batch);
-		Sink(state, chunk, sel, batch);
+		Sink(state, chunk, SelectionVector(), batch);
 	}
 
 	const auto num_clusters = VSSWrapperF32::ComputeNumClustersForRowGroup(state.count);
