@@ -87,7 +87,7 @@ SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_A}::FLOAT[{DIMS}]) LIMIT 
 ----
 -1
 
-# A transaction's own uncommitted insert is not in the index until it commits.
+# A transaction finds its own uncommitted insert.
 statement ok con1
 BEGIN;
 
@@ -95,9 +95,9 @@ statement ok con1
 INSERT INTO t1 VALUES (-2, {MARKER_B}::FLOAT[{DIMS}]);
 
 query I con1
-SELECT id <> -2 FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
+SELECT id FROM t1 ORDER BY array_distance(emb, {MARKER_B}::FLOAT[{DIMS}]) LIMIT 1;
 ----
-true
+-2
 
 statement ok con1
 COMMIT;

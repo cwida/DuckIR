@@ -88,6 +88,9 @@ public:
 	// sequential scan operator). size_t because they are handed to PDX as-is.
 	std::vector<size_t> current_row_group_passing_rowids;
 
+	// Merged into the global sink state's `rows_outside_index` in Combine().
+	vector<row_t> passing_row_ids_outside_index;
+
 	// The search cursors started by this thread. Moved into the global sink state's `query_state` in Combine().
 	std::vector<std::unique_ptr<PDX::IIterativeSearch>> search_cursors;
 };
@@ -180,6 +183,11 @@ SinkResultType PhysicalVSSIndexFilteredScan::Sink(ExecutionContext &context, Dat
 	for (idx_t i = 0; i < input_chunk_size; i++) {
 		const row_t row_id = input_chunk_row_ids[i];
 		if (row_id < row_group_range.start || row_id >= row_group_range.end) {
+			if (row_id >= MAX_ROW_ID) {
+				// The transaction's uncommitted rows are not in the index.
+				l_sink.passing_row_ids_outside_index.push_back(row_id);
+				continue;
+			}
 			const auto row_group_idx = index.LookupRowGroup(row_id);
 			if (!row_group_idx.IsValid()) {
 				// Rows without an embedding are not in the index.
@@ -224,6 +232,10 @@ SinkCombineResultType PhysicalVSSIndexFilteredScan::Combine(ExecutionContext &co
 		g_sink.scan_state.query_state.cursors.push_back(std::move(search_cursor));
 	}
 	l_sink.search_cursors.clear();
+
+	auto &passing_row_ids = l_sink.passing_row_ids_outside_index;
+	auto &row_ids = g_sink.scan_state.rows_outside_index.row_ids;
+	row_ids.insert(row_ids.end(), passing_row_ids.begin(), passing_row_ids.end());
 
 	return SinkCombineResultType::FINISHED;
 }
@@ -350,6 +362,8 @@ public:
 SinkFinalizeType PhysicalVSSIndexFilteredScan::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                                         OperatorSinkFinalizeInput &input) const {
 	auto &g_sink = input.global_state.Cast<PhysicalFilteredScanGlobalSinkState>();
+
+	g_sink.scan_state.SearchRowsOutsideIndex(context);
 
 	// Row groups with buffered row ids get their one more search first.
 	const bool has_late_passing_rowids =
