@@ -472,13 +472,12 @@ static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_c
 	return output;
 }
 
-// The `count` rows `sel` selects, one after the other. Rows to rotate stay in the chunk (the scan copied its array
-// data) if none were dropped, else they are copied into raw_embeddings. Without a rotation they go into the output.
+// The scan and the validity checks keep rows in order. A contiguous selection can rotate directly from the chunk.
 template <bool HAS_SEL>
 static float *GatherEmbeddings(VSSIndexSinkState &state, float *const scanned_embeddings, const SelectionVector &sel,
                                const idx_t count, const idx_t num_dimensions, float *const output_embeddings) {
-	if (!HAS_SEL && state.rotate) {
-		return scanned_embeddings;
+	if (state.rotate && (!HAS_SEL || sel.get_index_unsafe(count - 1) == sel.get_index_unsafe(0) + count - 1)) {
+		return scanned_embeddings + GetOptionalIndex<HAS_SEL>(sel, 0) * num_dimensions;
 	}
 	if (state.rotate && !state.raw_embeddings) {
 		state.raw_embeddings = make_uniq_array_uninitialized<float>(STANDARD_VECTOR_SIZE * num_dimensions);
@@ -502,7 +501,9 @@ template <bool HAS_SEL>
 SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *const scanned_embeddings,
                                       const idx_t indexable_count) {
 	const auto num_dimensions = GetNumDimensions();
-	float *const output_embeddings = state.embeddings + state.count * num_dimensions;
+	float *const output_embeddings =
+	    state.embeddings +
+	    state.count * (state.rotate ? vss_wrapper->GetPruner().GetOutputDimensions() : num_dimensions);
 	float *const indexable_embeddings = GatherEmbeddings<HAS_SEL>(state, scanned_embeddings, state.indexable_sel,
 	                                                              indexable_count, num_dimensions, output_embeddings);
 
@@ -719,7 +720,7 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 		}
 		try {
 			const IndexSinkInput sink_input(bounds, num_unindexed_rows, num_threads);
-			auto sink_state = InitializeIndexSinkState(context, sink_input);
+			auto sink_state = InitializeIndexSinkState(context, sink_input, row_group_idx);
 			// One scan for the row group's ranges, each of them retired on its own
 			ScanAndSinkRows(table, row_group_ranges, *sink_state, rows_returned);
 			const idx_t count = sink_state->count;
@@ -828,7 +829,7 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 		}
 		try {
 			const IndexSinkInput sink_input(bounds, bounds.count, num_threads);
-			auto sink_state = InitializeIndexSinkState(context, sink_input);
+			auto sink_state = InitializeIndexSinkState(context, sink_input, row_group_idx);
 			ScanAndSinkRows(table, {{bounds.row_start, bounds.row_start + static_cast<row_t>(bounds.count)}},
 			                *sink_state, rows_returned, /*all_committed=*/true);
 			const auto &state = sink_state->Cast<VSSIndexSinkState>();
@@ -845,17 +846,19 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 	}
 }
 
-unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context,
-                                                              const IndexSinkInput &sink_input) {
+unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
+                                                              optional_idx row_group_idx) {
 	D_ASSERT(sink_input.num_rows <= sink_input.row_group.count);
 	// One DuckDB row group of transformed embeddings at a time, in a DuckDB buffer of the rows fetched.
-	const auto num_dimensions = GetNumDimensions();
+	const auto *index = row_group_idx.IsValid() ? &GetRowGroupIndex(row_group_idx.GetIndex()) : nullptr;
+	const bool rotate = GetOptions().quantization != PDX::SAQ ||
+	                    (index && index->GetNumEmbeddings() != 0 && !dynamic_cast<const PDX::FlatIndex *>(index));
+	const auto num_dimensions = rotate ? vss_wrapper->GetPruner().GetOutputDimensions() : GetNumDimensions();
 	auto embeddings_buffer =
 	    buffer_manager.Allocate(MemoryTag::EXTENSION, sink_input.num_rows * num_dimensions * sizeof(float),
 	                            /*can_destroy=*/false);
-	auto state =
-	    make_uniq<VSSIndexSinkState>(context, sink_input, reinterpret_cast<float *>(embeddings_buffer.GetDataMutable()),
-	                                 GetOptions().quantization != PDX::SAQ);
+	auto state = make_uniq<VSSIndexSinkState>(context, sink_input,
+	                                          reinterpret_cast<float *>(embeddings_buffer.GetDataMutable()), rotate);
 	state->embeddings_buffer = std::move(embeddings_buffer);
 	state->row_ids = make_uniq_array_uninitialized<row_t>(sink_input.num_rows);
 	return std::move(state);
