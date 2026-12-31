@@ -1,4 +1,5 @@
 #include "index/vss/vss_index_options.hpp"
+#include "index/vss/vss_qvec8.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -17,6 +18,7 @@ const case_insensitive_map_t<PDX::Quantization> VSSIndexOptions::QUANTIZATION_MA
     {"f32", PDX::Quantization::F32},
     {"u8", PDX::Quantization::U8},
     {"u4", PDX::Quantization::SAQ},
+    {"u2", PDX::Quantization::SAQ},
 };
 
 string VSSIndexOptions::DistanceMetricToString(const PDX::DistanceMetric metric) {
@@ -50,12 +52,10 @@ string VSSIndexOptions::QuantizationToString(const PDX::Quantization quantizatio
 }
 
 string VSSIndexOptions::QuantizationToString() const {
-	return QuantizationToString(quantization);
+	return lean ? "u2" : QuantizationToString(quantization);
 }
 
-void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, const idx_t num_dimensions) {
-	auto quantization = DEFAULT_QUANTIZATION;
-
+void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, const LogicalType &arr_type) {
 	// Example: `CREATE INDEX idx ON t USING DUCKIR_VSS (vec) WITH (n_probe = 10, seed = 42)`.
 	for (const auto &option : options) {
 		const auto &k = option.first;
@@ -88,7 +88,14 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 				                      StringUtil::Join(allowed_quantizations, ", "),
 				                      QuantizationToString(DEFAULT_QUANTIZATION), v.ToSQLString());
 			}
-			quantization = quantization_entry->second;
+			if (quantization_entry->first == "u2" && !QVec8Type::Is(arr_type)) {
+				throw BinderException("DuckIR VSS index quantization 'u2' needs a QVEC8(N) column");
+			}
+			const auto num_dimensions = GetEmbeddingDimensions(arr_type);
+			if (quantization_entry->second == PDX::SAQ && num_dimensions < PDX::SAQ_MIN_DIMENSIONS) {
+				throw BinderException("DuckIR VSS index quantization '%s' needs at least %d dimensions, got %d",
+				                      quantization_entry->first, PDX::SAQ_MIN_DIMENSIONS, num_dimensions);
+			}
 		} else if (StringUtil::CIEquals(k, N_PROBE)) {
 			optional<Value> n_probe_val;
 			if (!v.IsNull() && (v.type().IsIntegral() || v.type().id() == LogicalTypeId::BIGNUM)) {
@@ -122,11 +129,6 @@ void VSSIndexOptions::Validate(const case_insensitive_map_t<Value> &options, con
 			                      StringUtil::CandidatesErrorMessage(valid_options, k, "Did you mean"));
 		}
 	}
-
-	if (quantization == PDX::Quantization::SAQ && num_dimensions < PDX::SAQ_MIN_DIMENSIONS) {
-		throw BinderException("DuckIR VSS index quantization 'u4' needs at least %d dimensions, got %d",
-		                      PDX::SAQ_MIN_DIMENSIONS, num_dimensions);
-	}
 }
 
 VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &options) {
@@ -140,11 +142,13 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 	}
 
 	auto quantization = DEFAULT_QUANTIZATION;
+	bool lean = false;
 	const auto quantization_opt = options.find(QUANTIZATION);
 	if (quantization_opt != options.end()) {
 		const auto quantization_val = QUANTIZATION_MAP.find(quantization_opt->second.GetValue<string>());
 		if (quantization_val != QUANTIZATION_MAP.end()) {
 			quantization = quantization_val->second;
+			lean = quantization_val->first == "u2";
 		}
 	}
 
@@ -164,13 +168,14 @@ VSSIndexOptions VSSIndexOptions::Parse(const case_insensitive_map_t<Value> &opti
 		seed = std::uniform_int_distribution<int32_t>(MIN_SEED, MAX_SEED)(random_device);
 	}
 
-	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES;
+	// The coded prefix of a lean (u2) index replaces the cluster sketches
+	auto enable_cluster_sketches = DEFAULT_ENABLE_CLUSTER_SKETCHES && !lean;
 	const auto enable_cluster_sketches_opt = options.find(ENABLE_CLUSTER_SKETCHES);
 	if (enable_cluster_sketches_opt != options.end()) {
 		enable_cluster_sketches = enable_cluster_sketches_opt->second.GetValue<bool>();
 	}
 
-	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches);
+	return VSSIndexOptions(metric, quantization, n_probe, seed, enable_cluster_sketches, lean);
 }
 
 void VSSIndexOptions::AddIndexOptionsToStorageInfo(IndexStorageInfo &info) const {

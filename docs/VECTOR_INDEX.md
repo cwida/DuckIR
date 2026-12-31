@@ -32,7 +32,7 @@ PDX codebase: https://github.com/cwida/PDX
 
 **Centroids**: In PDX-IVF, centroids are quantized to 8 bits using [LVQ](https://arxiv.org/pdf/2304.04759).
 
-**Embeddings**: We support three quantization schemes:
+DuckIR supports four storage options for embeddings.
 
 ### `'f32'`: No compression
 
@@ -61,6 +61,25 @@ We have made SAQ's speed competitive:
 **Our PDX scan is 1.5-3.0× faster** than SAQ's own kernels with AVX-512 across 6 vector embedding datasets (OpenAI/1536, MXBAI/1024, arXiv/768, GIST/960, CLIP/512, and Yandex/200).
 
 Additionally, we opt out of SAQ's dynamic bit allocation at lower dimensionalities ($d < 256$), where we observe SAQ brings no benefit over plain 4-bit RaBitQ.
+
+### `'u2'` (lean mode)
+
+Lean mode requires a `QVEC8(N)` column, at least 64 dimensions and cluster paging. Cluster sketches default to off.
+The IVF mirrors share one SAQ fit. They prune candidates using only the leading PCA components.
+For a 768-dimensional vector, PDX projects 576 components, codes the first 192 with four bits each and the next
+384 with two bits each. At fit time it scales the projection to preserve the sample's total variance.
+
+The budget counts 64-dimensional chunks, rounding up a partial chunk. The first and last quarters of the chunks
+(both rounded up) use four and zero bits per component, respectively. The middle uses two. Vectors up to 128
+dimensions use four bits throughout. Each row also stores an additive factor and a scale per coded segment.
+
+DuckIR fetches the survivors by row ID. PDX ranks their LVQ8 codes across all dimensions with an int8 query
+prepared once per search. Flat mirrors also use all dimensions. New QVEC8 columns default to uncompressed
+storage to avoid decompressing a segment for each lookup.
+
+Updating an indexed vector deletes a row and inserts a new one. Deletes leave tombstones in paged mirrors.
+A checkpoint keeps their chains and DuckIR reconciles them on reload. Appending to a paged lean mirror requires
+rebuilding it from the table.
 
 ## Cluster Order
 

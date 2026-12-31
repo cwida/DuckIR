@@ -3,7 +3,7 @@
 DuckIR is a DuckDB extension. DuckIR builds against the `duckdb` Git submodule. The submodule's pinned commit (tag) determines the DuckDB version (e.g., v2.0.1) that the extension supports. As an example, in this AGENTS.md file, we assume we're targeting v2.0.1.
 
 `CREATE INDEX … USING DUCKIR_VSS (col)` builds a PDX IVF index over `FLOAT[d]` or `QVEC8(d)`
-(`f32`, `u8` or `u4`). The optimizer answers `ORDER BY array_distance|array_cosine_distance(col, q)
+(`f32`, `u8`, `u4` or `u2`). The optimizer answers `ORDER BY array_distance|array_cosine_distance(col, q)
 LIMIT k` with it.
 
 - Changing user-visible behaviour: README.md and docs/.
@@ -70,13 +70,13 @@ build/release/duckdb                                       # shell with DuckIR l
 
 - **mirror**: the PDX index of one row group (`PDXRowGroup`). Flat below 2048 rows, IVF after.
 - **open / closed row group**: closed once DuckDB appends no more rows to it (`IsClosedRowGroup`); the open one is last.
-- **chain**: bytes in segments of the index's `FixedSizeAllocator`: each mirror, the rotation, the u4 SAQ model, and the
+- **chain**: bytes in segments of the index's `FixedSizeAllocator`: each mirror, the rotation, the SAQ model, and the
   **directory** listing them. A mirror's **home**: its persisted chain, or its temporary chain before a checkpoint.
 - **paged**: a mirror with only its resident data (centroids, id maps) on the heap; clusters come via its cluster cache.
 - **staged**: committed rows and deletes in the commit inbox. A **sync** (`SyncWithTable`) indexes them; a
   **reconcile** (`ReconcileWithTable`) checks the whole index against the table.
 - **search lock** (`rwlock`): shared through a **search guard** (`VSSSearchGuard`), exclusive for maintenance.
-- **u4 fit**: the SAQ model and rotation that all u4 mirrors share.
+- **SAQ fit**: the model and rotation shared by the IVF mirrors of a u4 or u2 index.
 
 ## Rules by area
 
@@ -119,14 +119,13 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
   `SerializeToDisk` only tries `rwlock`; if busy, it keeps the persisted directory and chains (mirrors stay dirty).
   That is what lets the filtered LATERAL join hold its guard across scan inits.
 
-### Mirrors and u4
+### Mirrors and SAQ
 
-- One rotation and one pruner (`VSSWrapper::pruner`) rotate every query and fetched row (`PreprocessEmbeddings`), so
-  swapping them reaches every reader. Add no other copies.
-- PDX owns the rotation: `ADSamplingPruner(d, seed)` picks FHT or a dense matrix (platform-dependent).
-- u4 needs d >= 64. Mirrors stay Flat until the u4 fit: at CREATE INDEX for >= 2048 rows, else at the first sync that
-  builds an IVF mirror. The fit rebuilds the Flats before it swaps, so a throw changes nothing. Only one fit runs at a
-  time, never inside CREATE INDEX's concurrent builds.
+- PDX owns the shared rotation (`VSSWrapper::pruner`). For f32 and u8 it picks FHT or a dense matrix.
+- u4 and u2 need d >= 64. Fit SAQ once at CREATE INDEX for >= 2048 rows, else at the first sync that builds an
+  IVF mirror. Never fit inside CREATE INDEX's concurrent builds. SAQ Flat mirrors keep full-width rows across the fit.
+- u2 requires QVEC8 and paging. PDX projects only the coded prefix and corrects its variance at fit time.
+  Use `GetOutputDimensions()` for projected IVF rows and queries. Final LVQ8 ranking uses all input dimensions.
 - `SAQ_PRUNING_SIGNIFICANCE` is 0.01 (PDX's default): the mirrors share one heap; 0.1 lost up to 0.08 recall@10.
 - A search encodes its SAQ query once for every mirror.
 - Closed u4 mirrors code rows around their leaf centroids: one that gains rows is rebuilt from the table, one that
@@ -181,7 +180,7 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
   (`ScaleNProbeBySelectivity`). Unscaled, a 1% filter got SIFT recall@100 0.61.
 - INDEX_FILT_SCAN can get a row group's rows in several runs (spilled hash joins, `verify_parallelism`): later runs are
   searched at Finalize.
-- The filtered INDEX_JOIN never builds on-the-fly indexes for u4: ADSampling needs a random rotation.
+- The filtered INDEX_JOIN never builds on-the-fly indexes for SAQ. Flat and IVF rows can be in different spaces.
 - Hot loops: read `DataChunk::size()` once (a call in v2.0) and keep running state in locals (2-3 ns per row each).
 - Keep `VSSIndex::GetStats` and the `duckir_vss_index_info` columns in sync.
 - Query BLOBs are raw little-endian float32, size checked exactly. Static builds load `core_functions` before duckir

@@ -218,3 +218,28 @@ SELECT array_distance(from_hex('00D813C23A3A7A3E82DA2246A56FB966A2ACAE8FC4B3AC5A
                       [i * i % 37 - 13 FOR i IN range(64)]::FLOAT[64]) < 1;
 ----
 true
+
+# New QVEC8 columns default to uncompressed storage. Respect explicit compression and skip generated columns.
+statement ok
+CREATE TABLE c_ctas AS SELECT id, qv, qv::BLOB AS b FROM c;
+CREATE TABLE c_explicit (id INTEGER, qv QVEC8(8) USING COMPRESSION dict_fsst, g QVEC8(8) AS (qv));
+ALTER TABLE c_explicit ADD COLUMN added QVEC8(8);
+INSERT INTO c_explicit (id, qv, added) SELECT id, qv, qv FROM c;
+CHECKPOINT;
+
+query I
+SELECT sql FROM duckdb_tables() WHERE table_name IN ('c', 'c_ctas', 'c_explicit') ORDER BY table_name;
+----
+CREATE TABLE c(id INTEGER, qv QVEC8(8) USING COMPRESSION Uncompressed);
+CREATE TABLE c_ctas(id INTEGER, qv QVEC8(8) USING COMPRESSION Uncompressed, b BLOB);
+CREATE TABLE c_explicit(id INTEGER, qv QVEC8(8) USING COMPRESSION DICT_FSST, g QVEC8(8) GENERATED ALWAYS AS(qv), added QVEC8(8) USING COMPRESSION Uncompressed);
+
+query III
+SELECT DISTINCT 'c', column_name, compression FROM pragma_storage_info('c') WHERE segment_type = 'QVEC8(8)'
+UNION ALL
+SELECT DISTINCT 'c_explicit', column_name, compression FROM pragma_storage_info('c_explicit') WHERE segment_type = 'QVEC8(8)'
+ORDER BY ALL;
+----
+c	qv	Uncompressed
+c_explicit	added	Uncompressed
+c_explicit	qv	DICT_FSST

@@ -162,12 +162,13 @@ Available index options:
   - `'f32'`: full precision, no compression.
   - `'u8'`: *default*; scalar quantization, 1 byte per dimension, ×4 compression; ~1% quality loss relative to `'f32'`.
   - `'u4'`: SAQ, 4 bits per dimension, ×8 compression; needs at least 64 dimensions; 0.5-3% quality loss relative to `'u8'` in most embedding datasets (Cohere, MXBAI, OpenAI, Jina).
+  - `'u2'` ([lean mode](/docs/VECTOR_INDEX.md#u2-lean-mode)) prunes with two-bit SAQ codes on average and ranks candidates on the full `QVEC8(N)` column. Requires cluster paging and at least 64 dimensions. Vectors up to 128 dimensions use four-bit codes.
 - `n_probe`: Controls the effort spent during vector search: higher values increase recall, but also increase search latency. This `n_probe` index option is remembered by the index. You can override it at search time using `duckir_vss_n_probe` (see below).
   - `[0, 2147483647]`. *Default* is `24`. This is per row group, which typically has ~480 clusters. Set `n_probe` to `0` to probe all clusters.
 - `seed`
   - `[-2147483647, 2147483647]`. *Default* is random.
 - `enable_cluster_sketches`: Whether the index keeps a 1-bit sketch of every embedding, which makes searches faster when the index does not fit in memory (see [Out-of-Core](/docs/OUT_OF_CORE.md#pruning-via-1-bit-rabitq-sketches)).
-  - `true` (*default*) or `false`.
+  - Defaults to `false` for `u2` and `true` otherwise.
 
 ### Quantized Embedding Columns
 
@@ -193,6 +194,10 @@ is `minimum + code * range / 255`. A cast from BLOB checks the record length.
 `array_distance`, `array_cosine_distance`, `<->` and `<=>` accept `FLOAT[N]` or `QVEC8(N)` queries.
 PDX computes the dot product directly from the codes and uses the stored squared norm for both distances.
 Index construction decodes the vectors before applying the index's quantization.
+
+Lean searches fetch individual vectors from the table. To keep these lookups cheap, DuckIR defaults to
+uncompressed storage for all `QVEC8` columns created with `CREATE TABLE`, `CREATE TABLE AS` or `ADD COLUMN`.
+Explicit compression settings take precedence. `ALTER COLUMN ... TYPE` keeps the column's compression setting.
 
 ### Vector Search
 

@@ -8,16 +8,16 @@ namespace duckdb {
 
 // The search for the K nearest rows of one query vector.
 struct VSSQueryState {
-	VSSQueryState(const idx_t num_dimensions, const idx_t limit, const bool is_parallel)
-	    : limit(limit), query(make_uniq_array<float>(num_dimensions)), heap(is_parallel) {
+	VSSQueryState(const idx_t limit, const bool is_parallel) : limit(limit), heap(is_parallel) {
 	}
 
-	// Normalizes raw_query in place for the cosine distance.
-	void SetQuery(const VSSIndex &index, float *const raw_query, const bool use_sketches = true) {
-		index.PreprocessEmbeddings(raw_query, query.get(), 1);
-		ranking_query = index.EncodeQueryForRanking(query.get());
-		sketch_query_table = use_sketches ? index.CreateSketchQueryTable(query.get()) : nullptr;
-		saq_query = index.CreateSAQQuery(query.get());
+	// The scan or join owns both query buffers until ClearQuery.
+	void SetQuery(const VSSIndex &index, const float *preprocessed_query_embedding, const float *normalized_query,
+	              const bool use_sketches = true) {
+		query = preprocessed_query_embedding;
+		ranking_query = index.EncodeQueryForRanking(query, normalized_query);
+		sketch_query_table = use_sketches ? index.CreateSketchQueryTable(query) : nullptr;
+		saq_query = index.CreateSAQQuery(query, normalized_query);
 		heap.Clear();
 	}
 
@@ -27,6 +27,7 @@ struct VSSQueryState {
 		saq_query.reset();
 		sketch_query_table.reset();
 		ranking_query.reset();
+		query = nullptr;
 	}
 
 	// Filtered by passing_row_ids or by a shared evaluator, if any.
@@ -37,16 +38,16 @@ struct VSSQueryState {
 		const auto k = static_cast<uint32_t>(limit);
 		if (evaluator) {
 			return mirror.BeginIterativeSearchWithSharedEvaluator(
-			    query.get(), k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
+			    query, k, heap, *evaluator, /*is_query_transformed=*/true, order, ranking_query.get(),
 			    sketch_query_table.get(), saq_query.get());
 		}
-		return mirror.BeginIterativeSearch(query.get(), k, heap, passing_row_ids, /*is_query_transformed=*/true, order,
+		return mirror.BeginIterativeSearch(query, k, heap, passing_row_ids, /*is_query_transformed=*/true, order,
 		                                   ranking_query.get(), sketch_query_table.get(), saq_query.get());
 	}
 
 	const idx_t limit;
 	// The preprocessed query, and its encodings shared by the searches of all mirrors.
-	const unique_ptr<float[]> query;
+	const float *query = nullptr;
 	unique_ptr<PDX::CentroidRankingQuery> ranking_query;
 	unique_ptr<PDX::ClusterSketchQueryTable> sketch_query_table;
 	unique_ptr<PDX::SAQQuery> saq_query;

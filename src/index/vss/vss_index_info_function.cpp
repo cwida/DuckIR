@@ -138,7 +138,7 @@ static unique_ptr<GlobalTableFunctionState> VSSIndexInfoInitGlobal(ClientContext
 	for (auto &schema : schemas) {
 		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &index_entry = entry.Cast<IndexCatalogEntry>();
-			if (index_entry.index_type == VSSIndex::TYPE_NAME) {
+			if (StringUtil::CIEquals(index_entry.index_type, VSSIndex::TYPE_NAME)) {
 				result->entries.push_back(index_entry);
 			}
 		});
@@ -161,11 +161,11 @@ static void VSSIndexInfoExecute(ClientContext &context, TableFunctionInput &data
 		auto &storage = table_entry.GetStorage();
 		auto &table_info = *storage.GetDataTableInfo();
 
-		table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
+		table_info.BindIndexes(context, index_entry.index_type);
 		unique_ptr<VSSSearchGuard> matched_index;
 		for (auto entry : table_info.GetIndexes().IndexEntries()) {
 			if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME ||
-			    entry->GetName() != index_entry.name) {
+			    entry->GetIndexOid() != index_entry.oid) {
 				continue;
 			}
 			auto index = entry->GetReadHandle<VSSIndex>();

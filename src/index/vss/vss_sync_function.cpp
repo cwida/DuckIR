@@ -43,7 +43,7 @@ static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const str
 	for (auto &schema : Catalog::GetAllSchemas(context)) {
 		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &candidate = entry.Cast<IndexCatalogEntry>();
-			if (candidate.index_type == VSSIndex::TYPE_NAME && candidate.name == index_name) {
+			if (StringUtil::CIEquals(candidate.index_type, VSSIndex::TYPE_NAME) && candidate.name == index_name) {
 				index_entry = &candidate;
 			}
 		});
@@ -57,10 +57,10 @@ static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const str
 	                           index_entry->GetTableName()));
 	table = &table_entry.GetStorage();
 	auto &table_info = *table_entry.GetStorage().GetDataTableInfo();
-	table_info.BindIndexes(context, VSSIndex::TYPE_NAME);
+	table_info.BindIndexes(context, index_entry->index_type);
 	for (auto entry : table_info.GetIndexes().IndexEntries()) {
 		if (entry->GetBindState() == IndexBindState::BOUND && entry->GetIndexType() == VSSIndex::TYPE_NAME &&
-		    entry->GetName() == index_name) {
+		    entry->GetIndexOid() == index_entry->oid) {
 			// Pinned under the list's lock, like AcquireSearchGuard does: DROP INDEX removes the entry under it before
 			// it retires the index, and waits for the pin before it destroys the index.
 			auto index = entry->GetReadHandle<VSSIndex>();

@@ -27,7 +27,8 @@ struct VSSIndexScanBindData {
 struct VSSIndexScanState {
 	explicit VSSIndexScanState(const VSSIndexScanBindData &bind_data)
 	    : bind_data(bind_data),
-	      query_state(bind_data.index_info.num_dimensions, bind_data.limit, /*is_parallel=*/true) {
+	      preprocessed_query_embedding(make_uniq_array<float>(bind_data.index_info.num_dimensions)),
+	      query_state(bind_data.limit, /*is_parallel=*/true) {
 	}
 
 	// Takes the guard when the index search starts.
@@ -40,6 +41,7 @@ struct VSSIndexScanState {
 	shared_ptr<VSSSearchGuard> guard;
 	const VSSIndexScanBindData &bind_data;
 	// Shared by the searches of all row groups (and threads).
+	const unique_ptr<float[]> preprocessed_query_embedding;
 	VSSQueryState query_state;
 	// The clusters to probe per row group at first.
 	idx_t n_probe {0};

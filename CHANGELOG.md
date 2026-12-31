@@ -21,6 +21,7 @@ Types of changes:
 
 ### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.4.0...HEAD)
 
+- Fixed search, sync and index info after reopening indexes created with lowercase or mixed-case `USING duckir_vss`. [#132](https://github.com/cwida/DuckIR/pull/132)
 - Incorporated a faster FHT rotation for preprocessing. Storage version bump: 9 -> 10 [(#116)](https://github.com/cwida/DuckIR/pull/116).
 - Improved clarity of the incompatible index storage version error [(#117)](https://github.com/cwida/DuckIR/pull/117).
 - Faster filtered searches: the filter of a row group is prepared up to 4x faster. Storage version bump: 10 -> 11 [(#120)](https://github.com/cwida/DuckIR/pull/120).
@@ -37,6 +38,7 @@ Types of changes:
 - u4 indexes are much more accurate on closed row groups via per-leaf residual encoding.
 - u4 searches keep their recall on row groups with many deleted rows.
 - Added `QVEC8(N)` columns, casts to and from `FLOAT[N]`, `VARCHAR` and `BLOB`, distance functions and vector index support. The PDX update increases the storage version from 13 to 14. [#131](https://github.com/cwida/DuckIR/pull/131)
+- Added `quantization = 'u2'` for paged indexes on QVEC8 columns. New QVEC8 columns default to uncompressed storage. Index storage version increases from 14 to 15. [#132](https://github.com/cwida/DuckIR/pull/132)
 
 ### [v0.4.0](https://github.com/cwida/DuckIR/compare/v0.3.0...v0.4.0)
 

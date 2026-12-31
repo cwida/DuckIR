@@ -45,7 +45,7 @@ PhysicalOperator &VSSIndex::CreatePlan(PlanIndexInput &input) {
 		    PDX::PDX_MAX_DIMS, arr_dims);
 	}
 
-	VSSIndexOptions::Validate(create_index.info->options, arr_dims);
+	VSSIndexOptions::Validate(create_index.info->options, arr_type);
 
 	// Projection to execute expressions on the key columns
 	vector<LogicalType> new_column_types;

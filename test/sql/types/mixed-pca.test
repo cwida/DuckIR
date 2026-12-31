@@ -1,0 +1,52 @@
+# name: test/sql/types/mixed-pca.test
+# description: A Flat mirror must keep components omitted by the IVF projection
+# group: [types]
+
+require duckir
+
+load {TEST_DIR}/mixed_main.db
+
+statement ok
+ATTACH '{TEST_DIR}/mixed.db' AS l (ROW_GROUP_SIZE 4096);
+USE l;
+SET threads = 1;
+SET duckir_vss_n_probe = 0;
+SELECT setseed(0.55);
+
+# Fit on rows varying in the first 320 dimensions. New rows vary in the remaining 64.
+statement ok
+CREATE TABLE t AS SELECT i id, [if(d < 320, random() - 0.5, 0) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) emb FROM range(4096) r(i);
+CREATE INDEX ix ON t USING DUCKIR_VSS(emb) WITH (quantization = 'u2', metric = 'cosine', seed = 1);
+INSERT INTO t SELECT i, [if(d < 320, 0, random() - 0.5) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) FROM range(4096, 4224) r(i);
+CREATE TABLE q AS SELECT id, [if(d < 320, random() * 0.1, (emb::FLOAT[384])[d+1]) FOR d IN range(384)]::FLOAT[384] emb FROM t WHERE id >= 4096;
+
+query I
+SELECT countif(q.id = b.id) FROM q, LATERAL (SELECT id FROM t WHERE id >= 4096 ORDER BY array_cosine_distance(emb, q.emb) LIMIT 1) b;
+----
+128
+
+statement ok
+CHECKPOINT l;
+USE mixed_main;
+
+restart
+
+statement ok
+ATTACH '{TEST_DIR}/mixed.db' AS l (ROW_GROUP_SIZE 4096);
+USE l;
+SET threads = 1;
+SET duckir_vss_n_probe = 0;
+
+query I
+SELECT countif(q.id = b.id) FROM q, LATERAL (SELECT id FROM t WHERE id >= 4096 ORDER BY array_cosine_distance(emb, q.emb) LIMIT 1) b;
+----
+128
+
+statement ok
+INSERT INTO t SELECT i, [if(d < 320, 0, random() - 0.5) FOR d IN range(384)]::FLOAT[384]::QVEC8(384) FROM range(4224, 6144) r(i);
+CALL duckir_vss_sync_index('ix');
+
+query I
+SELECT countif(q.id = b.id) FROM q, LATERAL (SELECT id FROM t WHERE id >= 4096 ORDER BY array_cosine_distance(emb, q.emb) LIMIT 1) b;
+----
+128

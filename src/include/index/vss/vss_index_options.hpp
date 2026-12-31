@@ -41,6 +41,8 @@ struct VSSIndexOptions {
 	const int32_t seed;
 	// Whether the index's IVF row groups get cluster sketches.
 	const bool enable_cluster_sketches;
+	// u2 prunes with SAQ and ranks on the QVEC8 column.
+	const bool lean;
 
 	static string DistanceMetricToString(PDX::DistanceMetric metric);
 	static string QuantizationToString(PDX::Quantization quantization);
@@ -48,7 +50,7 @@ struct VSSIndexOptions {
 	string QuantizationToString() const;
 
 	// Validates user-supplied WITH (...) options when creating the index for the first time (VSSIndex::CreatePlan).
-	static void Validate(const case_insensitive_map_t<Value> &options, idx_t num_dimensions);
+	static void Validate(const case_insensitive_map_t<Value> &options, const LogicalType &arr_type);
 	// Parses options when constructing a VSSIndex: used on CREATE INDEX and when loading a persisted index.
 	static VSSIndexOptions Parse(const case_insensitive_map_t<Value> &options);
 	// Writes the options into IndexStorageInfo for WAL and checkpoint persistence (VSSIndex::MakeStorageInfo).
@@ -56,9 +58,9 @@ struct VSSIndexOptions {
 
 private:
 	VSSIndexOptions(PDX::DistanceMetric metric, PDX::Quantization quantization, int32_t n_probe, int32_t seed,
-	                bool enable_cluster_sketches)
+	                bool enable_cluster_sketches, bool lean)
 	    : metric(metric), quantization(quantization), n_probe(n_probe), seed(seed),
-	      enable_cluster_sketches(enable_cluster_sketches) {
+	      enable_cluster_sketches(enable_cluster_sketches), lean(lean) {
 	}
 };
 

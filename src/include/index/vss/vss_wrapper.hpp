@@ -25,6 +25,7 @@
 #include "pdx/quantizers/saq.hpp"
 #include "index/vss/vss_index_options.hpp"
 #include "index/vss/vss_index_utils.hpp"
+#include "index/vss/vss_lean.hpp"
 #include "index/vss/vss_storage.hpp"
 
 namespace duckdb {
@@ -34,6 +35,7 @@ public:
 	static constexpr PDX::CentroidQuantization CENTROID_QUANTIZATION = PDX::CentroidQuantization::LVQ8;
 	static constexpr PDX::CentroidQuantization SAQ_CENTROID_QUANTIZATION = PDX::CentroidQuantization::PCA_LVQ8;
 	static constexpr uint32_t SAQ_BITS_PER_DIMENSION = 4;
+	static constexpr uint32_t LEAN_SAQ_BITS_PER_DIMENSION = 2;
 	static constexpr float SAQ_PRUNING_SIGNIFICANCE = 0.01f;
 
 	const VSSIndexOptions options;
@@ -59,6 +61,8 @@ protected:
 	std::optional<PDX::SAQModel> saq_model;
 
 public:
+	unique_ptr<VSSLeanSource> lean_source;
+
 	VSSWrapper(const VSSIndexOptions &options, uint32_t num_dimensions, uint32_t max_cluster_size,
 	           PDX::ClusterSketchCheck cluster_sketch_check_mode, unique_ptr<PDX::ADSamplingPruner> pruner_p,
 	           std::optional<PDX::SAQModel> saq_model_p, PDX::MemoryAllocator &memory_allocator)
@@ -96,7 +100,11 @@ public:
 	void PreprocessEmbeddings(float *const input_embeddings, float *const output_embeddings,
 	                          const size_t num_embeddings, PDX::ParallelExecutor *const executor) const {
 		NormalizeEmbeddings(input_embeddings, num_embeddings);
-		pruner->PreprocessEmbeddings(input_embeddings, output_embeddings, num_embeddings, executor);
+		if (NeedsSAQFit()) {
+			std::copy_n(input_embeddings, num_embeddings * num_dimensions, output_embeddings);
+		} else {
+			pruner->PreprocessEmbeddings(input_embeddings, output_embeddings, num_embeddings, executor);
+		}
 	}
 
 	uint32_t GetNumDimensions() const {
@@ -253,55 +261,18 @@ public:
 		return row_group_size;
 	}
 
-	// Fits the index's SAQ model and rotation on rows in the identity rotation (normalized raw rows), the rotation of
-	// an index not fitted yet. The existing Flat indexes are transformed into the fit's PCA-rotated space and marked
-	// dirty.
+	// Flat mirrors keep normalized rows. Fitting only replaces the shared rotation and model.
 	void FitSAQIfNeeded(const float *const rows, const idx_t num_rows, PDX::ParallelExecutor *const executor) {
 		if (!NeedsSAQFit()) {
 			return;
 		}
 		const uint32_t d = GetNumDimensions();
 		skmeans::SerialExecutor serial_executor;
-		auto fit =
-		    PDX::SAQQuantizer::Fit(rows, num_rows, d, SAQ_BITS_PER_DIMENSION, static_cast<uint32_t>(options.seed),
-		                           executor ? *executor : serial_executor, memory_allocator);
-		auto fitted_pruner = make_uniq<PDX::ADSamplingPruner>(d, fit.rotation.get(), d, &memory_allocator);
-		std::vector<std::unique_ptr<PDX::IPDXIndex>> rotated_flat_indexes(row_groups.size());
-		for (idx_t i = 0; i < row_groups.size(); i++) {
-			const auto &row_group = *row_groups[i];
-			// The row group being built
-			if (!row_group.index) {
-				continue;
-			}
-			const auto flat_index = dynamic_cast<const PDX::FlatIndex *>(row_group.index.get());
-			if (!flat_index) {
-				throw InternalException(
-				    "DuckIR VSS: a row group of this u4 index is already clustered, but the index's "
-				    "SAQ model hasn't been fitted. If you see this, please report this bug.");
-			}
-			const auto row_ids = flat_index->GetRowIds();
-			skmeans::AllocatedBuffer<float> rotated;
-			if (!row_ids.empty()) {
-				const auto embeddings = flat_index->GetEmbeddings();
-				rotated = skmeans::AllocateBuffer<float>(memory_allocator, row_ids.size() * d);
-				fitted_pruner->PreprocessEmbeddings(embeddings.get(), rotated.get(), row_ids.size(), executor);
-			}
-			auto rotated_flat_index = make_uniq<PDX::FlatIndex>(
-			    MakeRowGroupIndexConfig(row_group.row_start, row_ids.size(), row_group.is_closed, executor),
-			    *fitted_pruner);
-			rotated_flat_index->BuildIndex(row_ids.data(), rotated.get(), row_ids.size());
-			rotated_flat_index->SetExecutor(nullptr);
-			rotated_flat_indexes[i] = std::move(rotated_flat_index);
-		}
-		// Swapped in only once every Flat is rebuilt, so a fit that throws (e.g. out of memory) changes nothing. The
-		// indexes on the old pruner go before it.
-		for (idx_t i = 0; i < row_groups.size(); i++) {
-			if (rotated_flat_indexes[i]) {
-				row_groups[i]->index = std::move(rotated_flat_indexes[i]);
-				row_groups[i]->is_dirty = true;
-			}
-		}
-		pruner = std::move(fitted_pruner);
+		auto fit = PDX::SAQQuantizer::Fit(
+		    rows, num_rows, d, options.lean ? LEAN_SAQ_BITS_PER_DIMENSION : SAQ_BITS_PER_DIMENSION,
+		    static_cast<uint32_t>(options.seed), executor ? *executor : serial_executor, memory_allocator,
+		    /*project_prefix=*/options.lean);
+		pruner->SetRotation(std::move(fit.rotation));
 		saq_model = std::move(fit.model);
 	}
 
@@ -340,23 +311,8 @@ public:
 		}
 
 		if (build_lock.owns_lock()) {
-			// Only a sync fits here, under the index's exclusive lock: CREATE INDEX fits before its parallel builds
-			// whenever a row group could reach MIN_EMBEDDINGS_FOR_CLUSTERING rows (FitSAQModelForCreate).
-			if (NeedsSAQFit() && num_embeddings >= MIN_EMBEDDINGS_FOR_CLUSTERING) {
-				FitSAQIfNeeded(embeddings, num_embeddings, executor);
-				// After fitting, rows need to be re-rotated with the fitted pruner (in place, a block at a time).
-				const idx_t num_dimensions = GetNumDimensions();
-				auto block = make_uniq_array<float>(STANDARD_VECTOR_SIZE * num_dimensions);
-				for (idx_t start = 0; start < num_embeddings; start += STANDARD_VECTOR_SIZE) {
-					const idx_t block_size = MinValue<idx_t>(STANDARD_VECTOR_SIZE, num_embeddings - start);
-					float *const block_rows = embeddings + start * num_dimensions;
-					memcpy(block.get(), block_rows, block_size * num_dimensions * sizeof(float));
-					pruner->PreprocessEmbeddings(block.get(), block_rows, block_size, executor);
-				}
-			}
-			row_group->index = BuildRowGroupIndex(*row_group, row_ids, embeddings, num_embeddings, executor);
-			// The executor ends with the build: later appends and deletes run serially.
-			row_group->index->SetExecutor(nullptr);
+			const std::vector<size_t> ids(row_ids, row_ids + num_embeddings);
+			row_group->index = BuildRowGroupIndex(*row_group, ids, embeddings, executor);
 			if (reader && row_group->is_closed) {
 				WriteTemporaryChain(*row_group, *reader, buffer_manager);
 			}
@@ -375,8 +331,10 @@ public:
 		if (row_group->cluster_cache) {
 			MaterializeRowGroup(*row_group, *reader, buffer_manager);
 		}
+		Rotate(*row_group->index, embeddings, num_embeddings, executor);
 		for (idx_t i = 0; i < num_embeddings; i++) {
-			row_group->index->Append(static_cast<size_t>(row_ids[i]), embeddings + i * GetNumDimensions());
+			row_group->index->Append(static_cast<size_t>(row_ids[i]),
+			                         embeddings + i * row_group->index->GetNumDimensions());
 		}
 		row_group->is_dirty = true;
 		if (reader && row_group->is_closed) {
@@ -412,7 +370,7 @@ public:
 	                const idx_t count, optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
 	                PDX::ParallelExecutor *const executor) {
 		auto &row_group = *row_groups[row_group_idx];
-		const idx_t num_dimensions = GetNumDimensions();
+		const idx_t num_dimensions = row_group.index->GetNumDimensions();
 		std::vector<size_t> ids;
 		ids.reserve(count);
 		row_t max_row_id = row_group.row_start;
@@ -457,12 +415,8 @@ public:
 		row_group.index->SetExecutor(nullptr);
 		auto flat_index = dynamic_cast<PDX::FlatIndex *>(row_group.index.get());
 		if (flat_index && flat_index->GetClusterSize(0) >= MIN_EMBEDDINGS_FOR_CLUSTERING) {
-			if (NeedsSAQFit()) {
-				// The fit rebuilds every Flat index, this one included, in its rotation.
-				FitSAQIfNeeded(flat_index->GetEmbeddings().get(), flat_index->GetClusterSize(0), executor);
-				flat_index = static_cast<PDX::FlatIndex *>(row_group.index.get());
-			}
-			PromoteToIVF(row_group, *flat_index, executor);
+			const auto embeddings = flat_index->GetEmbeddings();
+			row_group.index = BuildRowGroupIndex(row_group, flat_index->GetRowIds(), embeddings.get(), executor);
 		}
 	}
 
@@ -577,7 +531,7 @@ public:
 			}
 			row_group->is_closed = true;
 			if constexpr (Q == PDX::SAQ) {
-				row_group->needs_reencoding = !row_group->index->HasCodesAroundLeafCentroids() &&
+				row_group->needs_reencoding = !options.lean && !row_group->index->HasCodesAroundLeafCentroids() &&
 				                              !dynamic_cast<PDX::FlatIndex *>(row_group->index.get()) &&
 				                              row_group->index->GetNumEmbeddings() > 0;
 			}
@@ -587,9 +541,9 @@ public:
 		}
 	}
 
-	// From the table's rows of the row group (transformed), which must be the ones its index holds.
+	// From the table's rows of the row group (rotated), which must be the ones its index holds.
 	void ReencodeRowGroupAroundLeafCentroids(const idx_t row_group_idx, const row_t *const row_ids,
-	                                         const float *const embeddings, const idx_t count,
+	                                         float *const embeddings, const idx_t count,
 	                                         optional_ptr<VSSBlockChainReader> reader, BufferManager &buffer_manager,
 	                                         PDX::ParallelExecutor *const executor) {
 		static_assert(Q == PDX::SAQ, "Only u4 indexes code rows around their leaf centroids");
@@ -649,24 +603,22 @@ public:
 			}
 			bool copy_temporary_chain =
 			    !row_group->temporary_chain.blocks.empty() && row_group->num_unwritten_deletes == 0;
-			// Without the memory to load it fully, the row group is persisted with its unwritten deletes, which the
-			// next load reconciles with the table: its temporary chain is copied, or its persisted chain stays. It
-			// keeps its home and its tombstones (paging it again would drop them) and stays dirty.
-			bool persist_with_unwritten_deletes = false;
-			// Before its chain is freed: the full index is read from it.
-			if (row_group->cluster_cache && !copy_temporary_chain) {
+			// A lean mirror cannot be loaded fully from its home. Keep its tombstones as on OOM.
+			if (row_group->cluster_cache && !copy_temporary_chain && !lean_source) {
 				try {
 					MaterializeRowGroup(*row_group, *reader, buffer_manager);
 				} catch (std::exception &ex) {
 					if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
 						throw;
 					}
-					if (row_group->temporary_chain.blocks.empty()) {
-						continue;
-					}
-					copy_temporary_chain = true;
-					persist_with_unwritten_deletes = true;
 				}
+			}
+			bool persist_with_unwritten_deletes = row_group->cluster_cache && !copy_temporary_chain;
+			if (persist_with_unwritten_deletes) {
+				if (row_group->temporary_chain.blocks.empty()) {
+					continue;
+				}
+				copy_temporary_chain = true;
 			}
 			// The merges its logical deletes left pending, which a materialized row group's replay already ran
 			if (!copy_temporary_chain) {
@@ -864,7 +816,7 @@ private:
 		if (is_closed) {
 			config.expect_appends = false;
 			if constexpr (Q == PDX::SAQ) {
-				config.saq_codes_around_leaf_centroids = true;
+				config.saq_codes_around_leaf_centroids = !options.lean;
 			}
 		} else {
 			config.max_cluster_size = GetMaxClusterSize();
@@ -872,13 +824,17 @@ private:
 		return config;
 	}
 
+	void PrepareForSearches(PDX::IPDXIndex &index) const {
+		index.SetClusterSketchCheck(GetClusterSketchCheckMode());
+		index.SetRowSource(lean_source.get());
+	}
+
 	unique_ptr<PDX::PDXIndex<Q>> MakeIVFIndex(PDX::PDXIndexConfig config) const {
+		config.num_dimensions = pruner->GetOutputDimensions();
 		config.build_cluster_sketches = options.enable_cluster_sketches;
 		if constexpr (Q == PDX::SAQ) {
 			if (!saq_model) {
-				throw InternalException(
-				    "DuckIR VSS: a row group of this u4 index is being clustered, but the index's SAQ "
-				    "model hasn't been fitted. If you see this, please report this bug.");
+				throw InternalException("DuckIR VSS: cannot build an IVF mirror before the SAQ fit");
 			}
 			return make_uniq<PDX::PDXIndex<Q>>(config, *pruner, *saq_model);
 		} else {
@@ -886,36 +842,38 @@ private:
 		}
 	}
 
-	unique_ptr<PDX::IPDXIndex> BuildRowGroupIndex(const PDXRowGroup &row_group, const row_t *const row_ids,
-	                                              const float *const embeddings, const idx_t num_embeddings,
-	                                              PDX::ParallelExecutor *const executor) const {
-		const auto config = MakeRowGroupIndexConfig(row_group.row_start, num_embeddings, row_group.is_closed, executor);
-		std::vector<size_t> ids(num_embeddings);
-		for (idx_t i = 0; i < num_embeddings; i++) {
-			ids[i] = static_cast<size_t>(row_ids[i]);
+	// Flat keeps normalized rows. Only an IVF mirror needs the SAQ projection.
+	void Rotate(const PDX::IPDXIndex &index, float *rows, idx_t count, PDX::ParallelExecutor *executor) const {
+		if (Q != PDX::SAQ || dynamic_cast<const PDX::FlatIndex *>(&index)) {
+			return;
 		}
+		const auto d = GetNumDimensions();
+		auto block = skmeans::AllocateBuffer<float>(memory_allocator, MinValue<idx_t>(count, STANDARD_VECTOR_SIZE) * d);
+		for (idx_t start = 0; start < count; start += STANDARD_VECTOR_SIZE) {
+			const auto n = MinValue<idx_t>(count - start, STANDARD_VECTOR_SIZE);
+			std::copy_n(rows + start * d, n * d, block.get());
+			pruner->PreprocessEmbeddings(block.get(), rows + start * pruner->GetOutputDimensions(), n, executor);
+		}
+	}
 
+	unique_ptr<PDX::IPDXIndex> BuildRowGroupIndex(const PDXRowGroup &row_group, const std::vector<size_t> &ids,
+	                                              float *embeddings, PDX::ParallelExecutor *executor) {
+		const auto num_embeddings = ids.size();
+		const auto config = MakeRowGroupIndexConfig(row_group.row_start, num_embeddings, row_group.is_closed, executor);
 		if (num_embeddings < MIN_EMBEDDINGS_FOR_CLUSTERING) {
 			auto flat_index = make_uniq<PDX::FlatIndex>(config, *pruner);
 			flat_index->BuildIndex(ids.data(), embeddings, num_embeddings);
+			flat_index->SetExecutor(nullptr);
 			return std::move(flat_index);
 		}
+		// Only a sync can still need a fit here. CREATE INDEX fits before its parallel builds.
+		FitSAQIfNeeded(embeddings, num_embeddings, executor);
 		auto ivf_index = MakeIVFIndex(config);
+		Rotate(*ivf_index, embeddings, num_embeddings, executor);
 		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings);
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
-		return std::move(ivf_index);
-	}
-
-	void PromoteToIVF(PDXRowGroup &row_group, const PDX::FlatIndex &flat_index, PDX::ParallelExecutor *const executor) {
-		const auto row_ids = flat_index.GetRowIds();
-		const auto embeddings = flat_index.GetEmbeddings();
-		auto ivf_index =
-		    MakeIVFIndex(MakeRowGroupIndexConfig(row_group.row_start, row_ids.size(), row_group.is_closed, executor));
-		ivf_index->BuildIndex(row_ids.data(), embeddings.get(), row_ids.size());
-		ivf_index->SetClusterSketchCheck(GetClusterSketchCheckMode());
-		// The executor ends with the build: later appends and deletes run serially.
 		ivf_index->SetExecutor(nullptr);
-		row_group.index = std::move(ivf_index);
+		PrepareForSearches(*ivf_index);
+		return std::move(ivf_index);
 	}
 
 	// Moves an IVF index on the heap into a new temporary chain, and pages it from there. A Flat index stays on the
@@ -960,10 +918,25 @@ private:
 				row_group.persisted_resident_bytes = row_group.persisted_chain.num_bytes;
 			}
 		}
-		index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+		PrepareForSearches(*index);
 		// The old index points to the old cache: it goes first.
 		row_group.index = std::move(index);
 		row_group.cluster_cache = std::move(cluster_cache);
+	}
+
+	// Rebuild only the rows still in the resident index, excluding its tombstones.
+	unique_ptr<PDX::IPDXIndex> RebuildFromTable(const PDXRowGroup &row_group, const PDX::IPDXIndex &resident_index) {
+		std::vector<size_t> row_ids;
+		row_ids.reserve(resident_index.GetNumEmbeddings());
+		for (row_t row_id = row_group.row_start; row_id < row_group.row_end; row_id++) {
+			if (resident_index.Contains(static_cast<size_t>(row_id))) {
+				row_ids.push_back(static_cast<size_t>(row_id));
+			}
+		}
+		auto embeddings = skmeans::AllocateBuffer<float>(memory_allocator, row_ids.size() * GetNumDimensions());
+		lean_source->ReadEmbeddings(row_ids, embeddings.get());
+		NormalizeEmbeddings(embeddings.get(), row_ids.size());
+		return BuildRowGroupIndex(row_group, row_ids, embeddings.get(), nullptr);
 	}
 
 	// Loads all of the row group's index from its home, so that it can be changed. The index in memory is its home now.
@@ -972,7 +945,9 @@ private:
 		auto resident_cache = std::move(row_group.cluster_cache);
 		auto resident_index = std::move(row_group.index);
 		try {
-			if (!row_group.temporary_chain.blocks.empty()) {
+			if (resident_index && lean_source) {
+				row_group.index = RebuildFromTable(row_group, *resident_index);
+			} else if (!row_group.temporary_chain.blocks.empty()) {
 				VSSTemporaryChainReader temporary_reader(buffer_manager, row_group.temporary_chain);
 				VSSChainInputStream in(temporary_reader);
 				row_group.index = PDX::LoadPDXIndexFromStream(in, *pruner, nullptr, &memory_allocator);
@@ -984,7 +959,7 @@ private:
 			}
 			// A row group loaded with only its resident data took deletes as tombstones since its home was written.
 			// These were never reflected on the index home. Therefore, we must replay them.
-			if (resident_index) {
+			if (resident_index && !lean_source) {
 				for (row_t row_id = row_group.row_start; row_id < row_group.row_end; row_id++) {
 					const auto id = static_cast<size_t>(row_id);
 					if (row_group.index->Contains(id) && !resident_index->Contains(id)) {
@@ -997,7 +972,7 @@ private:
 			if (row_group.is_closed) {
 				row_group.index->ShrinkToFit();
 			}
-			row_group.index->SetClusterSketchCheck(GetClusterSketchCheckMode());
+			PrepareForSearches(*row_group.index);
 		} catch (...) {
 			// A failed load leaves the row group as it was: paged from its home.
 			reader.Close();

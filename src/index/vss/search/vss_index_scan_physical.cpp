@@ -24,7 +24,8 @@ PhysicalVSSIndexScan::PhysicalVSSIndexScan(PhysicalPlan &physical_plan, vector<L
 
 void VSSIndexScanState::StartSearch(ClientContext &context) {
 	guard = AcquireSearchGuard(context, bind_data.table, bind_data.index_info.oid);
-	query_state.SetQuery(guard->index, bind_data.query_embedding.get());
+	guard->index.PreprocessEmbeddings(bind_data.query_embedding.get(), preprocessed_query_embedding.get(), 1);
+	query_state.SetQuery(guard->index, preprocessed_query_embedding.get(), bind_data.query_embedding.get());
 	n_probe = guard->index.GetEffectiveNProbe(context);
 }
 

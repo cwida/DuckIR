@@ -120,7 +120,7 @@ static std::unique_ptr<PDX::IIterativeSearch> BeginSearchForStagedRowGroup(const
 	}
 	auto &clusters_access_order = g_sink.clusters_access_orders[row_group_idx];
 	std::call_once(g_sink.clusters_access_orders_once[row_group_idx], [&]() {
-		clusters_access_order = mirror.GetClustersAccessOrder(query_state.query.get(), /*is_query_transformed=*/true,
+		clusters_access_order = mirror.GetClustersAccessOrder(query_state.query, /*is_query_transformed=*/true,
 		                                                      query_state.ranking_query.get());
 	});
 	const auto row_group_range = index.GetRowGroupRange(row_group_idx);

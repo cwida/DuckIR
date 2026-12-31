@@ -26,7 +26,7 @@ statement ok
 CREATE TABLE p.t AS SELECT id, emb::FLOAT[{DIMS}] AS emb FROM read_parquet('test/assets/sift-128-euclidean-245760.parquet') WHERE id < 17408;
 
 statement ok
-CREATE INDEX t_idx ON p.t USING DUCKIR_VSS (emb) WITH (metric = 'l2sq', quantization = 'f32', n_probe = 7, seed = 5);
+CREATE INDEX t_idx ON p.t USING DuckIR_VSS (emb) WITH (metric = 'l2sq', quantization = 'f32', n_probe = 7, seed = 5);
 
 statement ok
 CREATE TABLE p.before_restart AS SELECT id FROM p.t ORDER BY array_distance(emb, {QUERY_EMB}::FLOAT[{DIMS}]) LIMIT {LIMIT};
