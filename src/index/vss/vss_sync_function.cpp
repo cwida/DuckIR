@@ -37,7 +37,7 @@ static unique_ptr<GlobalTableFunctionState> VSSSyncIndexInitGlobal(ClientContext
 	return make_uniq<VSSSyncIndexGlobalState>();
 }
 
-static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const string &index_name,
+static shared_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const string &index_name,
                                                optional_ptr<DataTable> &table) {
 	optional_ptr<IndexCatalogEntry> index_entry;
 	for (auto &schema : Catalog::GetAllSchemas(context)) {
@@ -56,19 +56,12 @@ static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const str
 	    context, QualifiedName(index_entry->schema.catalog.GetName(), index_entry->GetSchemaName(),
 	                           index_entry->GetTableName()));
 	table = &table_entry.GetStorage();
-	auto &table_info = *table_entry.GetStorage().GetDataTableInfo();
-	table_info.BindIndexes(context, index_entry->index_type);
-	for (auto entry : table_info.GetIndexes().IndexEntries()) {
-		if (entry->GetBindState() == IndexBindState::BOUND && entry->GetIndexType() == VSSIndex::TYPE_NAME &&
-		    entry->GetIndexOid() == index_entry->oid) {
-			// Pinned under the list's lock, like AcquireSearchGuard does: DROP INDEX removes the entry under it before
-			// it retires the index, and waits for the pin before it destroys the index.
-			auto index = entry->GetReadHandle<VSSIndex>();
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			return make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
-		}
+	table->GetDataTableInfo()->BindIndexes(context, index_entry->index_type);
+	auto guard = FindVSSIndex(*table, index_entry->oid);
+	if (!guard) {
+		throw BinderException("DuckIR VSS index '%s' is not bound", index_name);
 	}
-	throw BinderException("DuckIR VSS index '%s' is not bound", index_name);
+	return guard;
 }
 
 static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {

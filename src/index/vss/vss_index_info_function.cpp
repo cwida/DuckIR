@@ -159,25 +159,11 @@ static void VSSIndexInfoExecute(ClientContext &context, TableFunctionInput &data
 		    context, QualifiedName(index_entry.schema.catalog.GetName(), index_entry.GetSchemaName(),
 		                           index_entry.GetTableName()));
 		auto &storage = table_entry.GetStorage();
-		auto &table_info = *storage.GetDataTableInfo();
-
-		table_info.BindIndexes(context, index_entry.index_type);
-		unique_ptr<VSSSearchGuard> matched_index;
-		for (auto entry : table_info.GetIndexes().IndexEntries()) {
-			if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != VSSIndex::TYPE_NAME ||
-			    entry->GetIndexOid() != index_entry.oid) {
-				continue;
-			}
-			auto index = entry->GetReadHandle<VSSIndex>();
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
-			break;
-		}
-
+		storage.GetDataTableInfo()->BindIndexes(context, index_entry.index_type);
+		auto matched_index = FindVSSIndex(storage, index_entry.oid);
 		if (!matched_index) {
 			throw BinderException("Index %s not found", index_entry.name);
 		}
-		// GetStats goes outside the loop, otherwise it contends with DuckDB's locks
 		auto stats = matched_index->index.GetStats(context);
 		IndexInfoColumnInput col_input {index_entry, table_entry, *stats};
 

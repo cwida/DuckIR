@@ -7,6 +7,7 @@ set(EXTENSION_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_index_info_function.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_sync_function.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_lean.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vss/vss_sort_rows.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/create/vss_index_create_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/create/vss_index_create.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/vss/search/vss_index_filtered_scan_logical.cpp

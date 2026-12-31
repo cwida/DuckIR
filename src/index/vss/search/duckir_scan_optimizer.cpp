@@ -23,6 +23,7 @@
 #include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
@@ -871,8 +872,7 @@ public:
 					continue;
 				}
 			}
-			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
+			matched_index = make_uniq<VSSSearchGuard>(index);
 			match.index_info.oid = entry->GetIndexOid();
 			match.query_argument = query_expr_ref.get();
 			if (index_expr_ref.get().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
@@ -1472,6 +1472,9 @@ public:
 		// Recursively optimize the children
 		for (auto &child : plan->children) {
 			ok |= OptimizeChildren(input, child);
+		}
+		if (plan->type == LogicalOperatorType::LOGICAL_INSERT) {
+			VSSModule::SortInsertedRows(input.context, plan->Cast<LogicalInsert>());
 		}
 		return ok;
 	}

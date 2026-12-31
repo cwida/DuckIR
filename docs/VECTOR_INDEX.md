@@ -28,6 +28,27 @@ One of the main advantages of PDX is that distance kernels are fully intertwined
 
 PDX codebase: https://github.com/cwida/PDX
 
+## Insertion order
+
+With `sort_rows = true`, each INSERT worker buffers up to one row group at a time. It clusters any batch
+with at least 2,048 indexable vectors, including its last partial batch. This extra pass places nearby
+vectors together so a search can fetch them from fewer disk blocks. Workers can combine several scan batches,
+so rows can move between physical row groups and the order can vary between runs.
+
+DuckIR uses half the memory limit to estimate how many workers can buffer rows and their decoded vectors.
+It checks the size of each worker's buffer after appending a chunk. A worker that exceeds its budget emits
+the buffered rows in input order and passes the rest through. Wide rows can exceed the estimate during buffering.
+
+Sorting applies to ordinary INSERTs after DuckDB resolves the target columns. It skips `RETURNING` and conflict
+handling. If several indexes enable sorting, the last one in DuckDB's index list determines the order.
+Existing rows stay in place. DuckDB determines the physical row groups at commit.
+
+Sync still reads the committed rows. It can skip k-means when a full row group matches a saved batch from
+INSERT by row count and an order-sensitive fingerprint of its vectors. Partial or changed groups use the
+usual build. For u4 and u2, INSERT uses the index's SAQ projection when available. Otherwise, a full batch
+can supply a provisional fit. Sync adopts it only if the same batch forms the entire row group it would
+use to fit SAQ. A partial batch never supplies a fit.
+
 ## Quantization
 
 **Centroids**: In PDX-IVF, centroids are quantized to 8 bits using [LVQ](https://arxiv.org/pdf/2304.04759).

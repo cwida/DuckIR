@@ -476,7 +476,8 @@ static float *DequantizeEmbeddings(VSSIndexSinkState &state, Vector &embedding_c
 template <bool HAS_SEL>
 static float *GatherEmbeddings(VSSIndexSinkState &state, float *const scanned_embeddings, const SelectionVector &sel,
                                const idx_t count, const idx_t num_dimensions, float *const output_embeddings) {
-	if (state.rotate && (!HAS_SEL || sel.get_index_unsafe(count - 1) == sel.get_index_unsafe(0) + count - 1)) {
+	if (state.rotate && !state.copy_embeddings &&
+	    (!HAS_SEL || sel.get_index_unsafe(count - 1) == sel.get_index_unsafe(0) + count - 1)) {
 		return scanned_embeddings + GetOptionalIndex<HAS_SEL>(sel, 0) * num_dimensions;
 	}
 	if (state.rotate && !state.raw_embeddings) {
@@ -499,7 +500,7 @@ static void GatherRowIds(const row_t *row_ids, const SelectionVector &sel, const
 
 template <bool HAS_SEL>
 SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *const scanned_embeddings,
-                                      const idx_t indexable_count) {
+                                      const idx_t indexable_count) const {
 	const auto num_dimensions = GetNumDimensions();
 	float *const output_embeddings =
 	    state.embeddings +
@@ -525,7 +526,7 @@ SinkResultType VSSIndex::SinkInternal(VSSIndexSinkState &state, DataChunk &chunk
 }
 
 SinkResultType VSSIndex::Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel,
-                              const idx_t count) {
+                              const idx_t count) const {
 	D_ASSERT(chunk.ColumnCount() == 2);
 	auto &state = sink_state.Cast<VSSIndexSinkState>();
 	const auto num_dimensions = GetNumDimensions();
@@ -544,7 +545,6 @@ SinkResultType VSSIndex::Sink(IndexSinkState &sink_state, DataChunk &chunk, cons
 	if (indexable_count == 0) {
 		return SinkResultType::NEED_MORE_INPUT;
 	}
-	// Without a scan selection and with every row indexable, the rows are read in place.
 	if (sel.IsSet() || indexable_count < count) {
 		return SinkInternal<true>(state, chunk, scanned_embeddings, indexable_count);
 	}
@@ -786,6 +786,9 @@ void VSSIndex::SyncWithTable(ClientContext &context, DataTable &table) {
 	{
 		const lock_guard<mutex> staging(commit_staging_lock);
 		has_unindexed_rows = !unindexed_row_ranges.empty() || !staged_row_ranges.empty();
+		if (!has_unindexed_rows && vss_wrapper->sorted_batches) {
+			vss_wrapper->sorted_batches->atomic_store(nullptr);
+		}
 	}
 
 	FinishSync(context, table);
@@ -847,7 +850,7 @@ void VSSIndex::ReencodeClosedRowGroups(ClientContext &context, DataTable &table)
 }
 
 unique_ptr<IndexSinkState> VSSIndex::InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
-                                                              optional_idx row_group_idx) {
+                                                              optional_idx row_group_idx) const {
 	D_ASSERT(sink_input.num_rows <= sink_input.row_group.count);
 	// One DuckDB row group of transformed embeddings at a time, in a DuckDB buffer of the rows fetched.
 	const auto *index = row_group_idx.IsValid() ? &GetRowGroupIndex(row_group_idx.GetIndex()) : nullptr;

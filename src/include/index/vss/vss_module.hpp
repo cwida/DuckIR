@@ -5,6 +5,8 @@
 
 namespace duckdb {
 
+class LogicalInsert;
+
 struct VSSModule {
 public:
 	static void Register(ExtensionLoader &loader) {
@@ -20,6 +22,8 @@ public:
 		RegisterBlobFunctions(loader);
 		RegisterQVec8(loader);
 	}
+
+	static void SortInsertedRows(ClientContext &context, LogicalInsert &insert);
 
 private:
 	static void RegisterSettings(DatabaseInstance &db);

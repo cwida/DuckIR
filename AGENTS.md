@@ -124,6 +124,8 @@ Read an area's rules before changing it: each prevents a crash, a deadlock, or u
 - PDX owns the shared rotation (`VSSWrapper::pruner`). For f32 and u8 it picks FHT or a dense matrix.
 - u4 and u2 need d >= 64. Fit SAQ once at CREATE INDEX for >= 2048 rows, else at the first sync that builds an
   IVF mirror. Never fit inside CREATE INDEX's concurrent builds. SAQ Flat mirrors keep full-width rows across the fit.
+- With `sort_rows`, INSERT can train a provisional fit on a full batch. Sync adopts it only for that same whole
+  committed row group, before any other fit. Saved clusters never replace the table scan.
 - u2 requires QVEC8 and paging. PDX projects only the coded prefix and corrects its variance at fit time.
   Use `GetOutputDimensions()` for projected IVF rows and queries. Final LVQ8 ranking uses all input dimensions.
 - `SAQ_PRUNING_SIGNIFICANCE` is 0.01 (PDX's default): the mirrors share one heap; 0.1 lost up to 0.08 recall@10.

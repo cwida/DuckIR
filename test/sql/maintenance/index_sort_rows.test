@@ -1,0 +1,220 @@
+# name: test/sql/maintenance/index_sort_rows.test
+# description: sort_rows clusters full and partial worker buffers and sync indexes the committed rows
+# group: [maintenance]
+
+require duckir
+
+statement ok
+ATTACH '{TEST_DIR}/index_sort_rows.duckdb' AS db (ROW_GROUP_SIZE 8192);
+USE db;
+SET duckir_vss_n_probe = 0;
+
+statement ok
+CREATE MACRO vec(i) AS [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(32)]::FLOAT[32];
+
+# Two groups have equal endpoints and different interiors. Only the second arrives in one INSERT.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE ref (id INTEGER, emb FLOAT[32]);
+CREATE INDEX ir ON ref USING DUCKIR_VSS (emb) WITH (quantization = 'f32', seed = 1, sort_rows = true);
+
+statement ok
+INSERT INTO ref SELECT i, vec(i) FROM range(8192) r(i);
+
+statement ok
+CREATE TABLE t (id INTEGER, emb FLOAT[32]);
+CREATE INDEX i ON t USING DUCKIR_VSS (emb) WITH (quantization = 'f32', seed = 1, sort_rows = true);
+
+# Reconcile the empty index before staging both groups.
+query I
+SELECT id FROM t ORDER BY array_distance(emb, vec(12345)) LIMIT 1;
+----
+
+# Keep the first group's endpoints in place by staying below the clustering threshold.
+loop i 0 8
+
+statement ok
+INSERT INTO t SELECT rowid + 10000, if(rowid IN (0, 8191), emb, vec(rowid + 10000)) FROM ref WHERE rowid // 1024 = {i} ORDER BY rowid;
+
+endloop
+
+statement ok
+INSERT INTO t SELECT i, vec(i) FROM range(8192) r(i);
+
+query I
+SELECT id FROM t ORDER BY array_distance(emb, vec(12345)) LIMIT 1;
+----
+12345
+
+# Neither INSERT fills a row group. Only the second has enough vectors to cluster.
+statement ok
+INSERT INTO t SELECT i, vec(i) FROM range(16384, 18431) r(i);
+INSERT INTO t SELECT i, vec(i) FROM range(18431, 22527) r(i);
+
+query III
+SELECT count(DISTINCT id), countif(emb IS DISTINCT FROM vec(id::BIGINT)), bool_or(id <> rowid) FROM t WHERE rowid >= 16384 GROUP BY id >= 18431 ORDER BY id >= 18431;
+----
+2047	0	false
+4096	0	true
+
+statement ok
+DROP TABLE t;
+SET threads = 2;
+
+statement ok
+CREATE TABLE t (id INTEGER, emb FLOAT[32]);
+CREATE INDEX i ON t USING DUCKIR_VSS (emb) WITH (quantization = 'u8', seed = 1, sort_rows = true);
+
+# Separate scan batches can construct whole groups in parallel. The last batch has a partial group.
+statement ok
+CREATE TABLE inputs AS SELECT i, vec(i) AS emb FROM range(24676) r(i);
+
+statement ok
+INSERT INTO t SELECT * FROM inputs;
+
+# Aligned input yields three clustered groups and a short, unsorted remainder.
+query III
+SELECT rowid // 8192 AS rg, min(id) || '-' || max(id), sum((id <> rowid)::INT) > 0 FROM t GROUP BY ALL ORDER BY ALL;
+----
+0	0-8191	true
+1	8192-16383	true
+2	16384-24575	true
+3	24576-24675	false
+
+query II
+SELECT count(*), count(DISTINCT id) FROM t;
+----
+24676	24676
+
+# Deleted before the first search: the row group is not whole any more, and is built from the table
+statement ok
+DELETE FROM t WHERE id = 9000;
+
+query II
+EXPLAIN SELECT id FROM t ORDER BY array_distance(emb, vec(42)) LIMIT 1;
+----
+physical_plan	<REGEX>:.*Duckir Vss Index Scan.*
+
+query I
+SELECT id FROM t ORDER BY array_distance(emb, vec(42)) LIMIT 1;
+----
+42
+
+query I
+SELECT id <> 9000 FROM (SELECT id FROM t ORDER BY array_distance(emb, vec(9000)) LIMIT 1);
+----
+true
+
+query I
+SELECT id FROM t ORDER BY array_distance(emb, vec(20000)) LIMIT 1;
+----
+20000
+
+# A rolled back INSERT of whole row groups: no rows, and the next INSERT's row groups are indexed from their own rows
+statement ok
+BEGIN;
+INSERT INTO t SELECT i, vec(i) FROM range(24676, 24676 + 16384) r(i);
+ROLLBACK;
+
+query I
+SELECT count(*) FROM t;
+----
+24675
+
+statement ok
+INSERT INTO t SELECT i, vec(i + 100000) FROM range(24676, 24676 + 16384) r(i);
+
+query I
+SELECT dist > 0.01 FROM (SELECT array_distance(emb, vec(30000)) AS dist FROM t ORDER BY dist LIMIT 1);
+----
+true
+
+query I
+SELECT id FROM t ORDER BY array_distance(emb, vec(130000)) LIMIT 1;
+----
+30000
+
+# Sorting starts with the new input even if the destination has an open group.
+query III
+SELECT count(*), count(DISTINCT id), bool_or(rowid <> id) FROM t WHERE id >= 24676;
+----
+16384	16384	true
+
+# A first sorted INSERT into a lean index must preserve the payload and skipped embeddings.
+statement ok
+CREATE TABLE lean (id INTEGER, emb QVEC8(128), payload VARCHAR);
+CREATE INDEX ls ON lean USING DUCKIR_VSS (emb) WITH (quantization = 'u2', seed = 1, sort_rows = true);
+
+statement ok
+INSERT INTO lean SELECT i, IF(i % 100 = 0, NULL, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(128)]::FLOAT[128]::QVEC8(128)), repeat(i::VARCHAR, 20) FROM range(16384) r(i);
+
+query IIII
+SELECT count(DISTINCT id), bool_or(id <> rowid), count(*) FILTER (WHERE emb IS NULL), count(*) FILTER (WHERE payload IS DISTINCT FROM repeat(id::VARCHAR, 20)) FROM lean;
+----
+16384	true	164	0
+
+query I
+SELECT id FROM lean ORDER BY array_distance(emb, [sin(4242 * 0.37 + d) + cos(4242 * 0.011 * d) FOR d IN range(128)]::FLOAT[128]) LIMIT 1;
+----
+4242
+
+# An open destination group does not constrain the grouping of a new INSERT.
+statement ok
+INSERT INTO lean SELECT i, NULL, NULL FROM range(16384, 16421) r(i);
+
+statement ok
+INSERT INTO lean SELECT i, [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(128)]::FLOAT[128]::QVEC8(128), repeat(i::VARCHAR, 20) FROM range(16421, 73805) r(i);
+
+query IIII
+SELECT count(*), count(DISTINCT id), countif(payload IS DISTINCT FROM repeat(id::VARCHAR, 20)), bool_or(id <> rowid) FROM lean WHERE id >= 16421;
+----
+57384	57384	0	true
+
+# Uneven filtered chunks straddle buffer boundaries. Two workers must fill at least one buffer.
+# Cosine normalization must leave the stored vectors unchanged.
+statement ok
+DROP INDEX ir;
+CREATE INDEX ir ON ref USING DUCKIR_VSS (emb) WITH (metric = 'cosine', quantization = 'f32', seed = 1, sort_rows = true);
+INSERT INTO ref SELECT i + 8192, emb FROM inputs WHERE i % 3 <> 2;
+
+query IIII
+SELECT count(*), count(DISTINCT id), countif(emb IS DISTINCT FROM vec((id - 8192)::BIGINT)), bool_or(id - (id - 8192) // 3 <> rowid) FROM ref WHERE id >= 8192;
+----
+16451	16451	0	true
+
+statement ok
+RESET threads;
+
+statement ok
+DROP INDEX ls;
+CREATE INDEX ls ON lean USING DUCKIR_VSS (emb) WITH (quantization = 'u2', seed = 1, sort_rows = false);
+
+query II
+EXPLAIN INSERT INTO lean SELECT * FROM lean;
+----
+physical_plan	<!REGEX>:.*DUCKIR_VSS_SORT_ROWS.*
+
+# A whole first group can supply the lean fit. A subsequent INSERT uses the installed projection.
+statement ok
+DROP TABLE lean;
+SET threads = 1;
+CREATE OR REPLACE MACRO vec(i) AS [sin(i * 0.37 + d) + cos(i * 0.011 * d) FOR d IN range(256)]::FLOAT[256];
+CREATE TABLE lean (id INTEGER, emb QVEC8(256));
+CREATE INDEX ls ON lean USING DUCKIR_VSS (emb) WITH (quantization = 'u2', seed = 1, sort_rows = true);
+
+loop i 0 2
+
+statement ok
+INSERT INTO lean SELECT i, vec(i)::QVEC8(256) FROM range({i} * 16384, ({i} + 1) * 16384) r(i);
+
+query I
+SELECT id = {i} * 16384 + 9000 FROM lean ORDER BY array_distance(emb, vec({i} * 16384 + 9000)) LIMIT 1;
+----
+true
+
+endloop
+
+statement ok
+RESET threads;

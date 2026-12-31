@@ -153,6 +153,7 @@ struct VSSIndexSinkState : public IndexSinkState {
 
 	float *const embeddings;
 	const bool rotate;
+	bool copy_embeddings = false;
 	// Runs on input.num_threads threads.
 	const unique_ptr<PDX::ParallelExecutor> executor;
 	const idx_t max_rows;
@@ -260,11 +261,13 @@ private:
 public:
 	// todo@gropaul: Should become a virtual of RGPartitionedIndex, implemented by each index
 	// Takes the `count` rows of `chunk` that `sel` selects, all of them if it is unset.
-	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count);
+	SinkResultType Sink(IndexSinkState &sink_state, DataChunk &chunk, const SelectionVector &sel, idx_t count) const;
 	// todo@gropaul: Becomes a virtual of RGPartitionedIndex, implemented by each index
 	// A sink state for `sink_input.num_rows` rows of one row group.
 	unique_ptr<IndexSinkState> InitializeIndexSinkState(ClientContext &context, const IndexSinkInput &sink_input,
-	                                                    optional_idx row_group_idx = optional_idx());
+	                                                    optional_idx row_group_idx = optional_idx()) const;
+	// Cluster the INSERT's rows for locality. Sync builds the mirror from committed storage.
+	void SortRowGroup(ClientContext &context, const DataChunk &rows, SelectionVector &order) const;
 	// todo@gropaul: Move up to RGPartitionedIndex
 	// Builds the state's row group from the rows it took. Two states of one row group (a row group DuckDB split over
 	// scan tasks) append the second's rows.
@@ -278,7 +281,7 @@ private:
 	// without HAS_SEL.
 	template <bool HAS_SEL>
 	SinkResultType SinkInternal(VSSIndexSinkState &state, DataChunk &chunk, float *scanned_embeddings,
-	                            idx_t indexable_count);
+	                            idx_t indexable_count) const;
 	// As of the last published commit, or with `all_committed` of every commit, published or not.
 	TransactionData GetCommittedSnapshot(bool all_committed = false) const;
 	// The columns a TableRangeScanner of the indexed rows reads: the indexed column and the row ids.

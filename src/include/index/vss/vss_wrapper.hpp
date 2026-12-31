@@ -30,6 +30,8 @@
 
 namespace duckdb {
 
+struct VSSSortFit;
+
 class VSSWrapper {
 public:
 	static constexpr PDX::CentroidQuantization CENTROID_QUANTIZATION = PDX::CentroidQuantization::LVQ8;
@@ -70,6 +72,9 @@ public:
 	      is_normalized(PDX::DistanceMetricRequiresNormalization(options.metric)), max_cluster_size(max_cluster_size),
 	      cluster_sketch_check_mode(cluster_sketch_check_mode), memory_allocator(memory_allocator),
 	      pruner(std::move(pruner_p)), saq_model(std::move(saq_model_p)) {
+		if (options.sort_rows) {
+			sorted_batches = make_shared_ptr<shared_ptr<VSSSortFit>>();
+		}
 	}
 	virtual ~VSSWrapper() = default;
 
@@ -151,6 +156,37 @@ public:
 		config.saq_pruning_significance = SAQ_PRUNING_SIGNIFICANCE;
 		return config;
 	}
+
+	// INSERT can observe the shared fit once installed. Its rotation never changes afterwards.
+	mutex fit_lock;
+	shared_ptr<shared_ptr<VSSSortFit>> sorted_batches;
+
+	PDX::SAQFit TrainSAQ(const float *rows, idx_t count, PDX::ParallelExecutor *executor) const {
+		skmeans::SerialExecutor serial;
+		return PDX::SAQQuantizer::Fit(
+		    rows, count, GetNumDimensions(), options.lean ? LEAN_SAQ_BITS_PER_DIMENSION : SAQ_BITS_PER_DIMENSION,
+		    static_cast<uint32_t>(options.seed), executor ? *executor : serial, memory_allocator,
+		    /*project_prefix=*/options.lean);
+	}
+
+	void InstallSAQFit(PDX::SAQFit fit) {
+		const lock_guard<mutex> guard(fit_lock);
+		pruner->SetRotation(std::move(fit.rotation));
+		saq_model = std::move(fit.model);
+	}
+
+	void Rotate(const PDX::ADSamplingPruner &rotation, float *rows, idx_t count,
+	            PDX::ParallelExecutor *executor) const {
+		const auto d = GetNumDimensions();
+		auto block = skmeans::AllocateBuffer<float>(memory_allocator, MinValue<idx_t>(count, STANDARD_VECTOR_SIZE) * d);
+		for (idx_t start = 0; start < count; start += STANDARD_VECTOR_SIZE) {
+			const auto n = MinValue<idx_t>(count - start, STANDARD_VECTOR_SIZE);
+			std::copy_n(rows + start * d, n * d, block.get());
+			rotation.PreprocessEmbeddings(block.get(), rows + start * rotation.GetOutputDimensions(), n, executor);
+		}
+	}
+
+	shared_ptr<PDX::SortedClusters> FindSortedBatch(const float *rows, const row_t *ids, row_t start, idx_t count);
 
 	// An approximate lower bound of the index's size in memory.
 	virtual uint64_t GetInMemorySizeInBytes() const = 0;
@@ -261,19 +297,10 @@ public:
 		return row_group_size;
 	}
 
-	// Flat mirrors keep normalized rows. Fitting only replaces the shared rotation and model.
-	void FitSAQIfNeeded(const float *const rows, const idx_t num_rows, PDX::ParallelExecutor *const executor) {
-		if (!NeedsSAQFit()) {
-			return;
+	void FitSAQIfNeeded(const float *rows, idx_t count, PDX::ParallelExecutor *executor) {
+		if (NeedsSAQFit()) {
+			InstallSAQFit(TrainSAQ(rows, count, executor));
 		}
-		const uint32_t d = GetNumDimensions();
-		skmeans::SerialExecutor serial_executor;
-		auto fit = PDX::SAQQuantizer::Fit(
-		    rows, num_rows, d, options.lean ? LEAN_SAQ_BITS_PER_DIMENSION : SAQ_BITS_PER_DIMENSION,
-		    static_cast<uint32_t>(options.seed), executor ? *executor : serial_executor, memory_allocator,
-		    /*project_prefix=*/options.lean);
-		pruner->SetRotation(std::move(fit.rotation));
-		saq_model = std::move(fit.model);
 	}
 
 	// Builds the index of the row group [row_start, row_start + count) from its (non-NULL) rows. Rows of this row
@@ -312,7 +339,11 @@ public:
 
 		if (build_lock.owns_lock()) {
 			const std::vector<size_t> ids(row_ids, row_ids + num_embeddings);
-			row_group->index = BuildRowGroupIndex(*row_group, ids, embeddings, executor);
+			shared_ptr<PDX::SortedClusters> sorted;
+			if (sorted_batches && num_embeddings == row_group_size && num_embeddings == count) {
+				sorted = FindSortedBatch(embeddings, row_ids, row_start, count);
+			}
+			row_group->index = BuildRowGroupIndex(*row_group, ids, embeddings, executor, sorted.get());
 			if (reader && row_group->is_closed) {
 				WriteTemporaryChain(*row_group, *reader, buffer_manager);
 			}
@@ -847,17 +878,12 @@ private:
 		if (Q != PDX::SAQ || dynamic_cast<const PDX::FlatIndex *>(&index)) {
 			return;
 		}
-		const auto d = GetNumDimensions();
-		auto block = skmeans::AllocateBuffer<float>(memory_allocator, MinValue<idx_t>(count, STANDARD_VECTOR_SIZE) * d);
-		for (idx_t start = 0; start < count; start += STANDARD_VECTOR_SIZE) {
-			const auto n = MinValue<idx_t>(count - start, STANDARD_VECTOR_SIZE);
-			std::copy_n(rows + start * d, n * d, block.get());
-			pruner->PreprocessEmbeddings(block.get(), rows + start * pruner->GetOutputDimensions(), n, executor);
-		}
+		VSSWrapper::Rotate(*pruner, rows, count, executor);
 	}
 
 	unique_ptr<PDX::IPDXIndex> BuildRowGroupIndex(const PDXRowGroup &row_group, const std::vector<size_t> &ids,
-	                                              float *embeddings, PDX::ParallelExecutor *executor) {
+	                                              float *embeddings, PDX::ParallelExecutor *executor,
+	                                              const PDX::SortedClusters *sorted = nullptr) {
 		const auto num_embeddings = ids.size();
 		const auto config = MakeRowGroupIndexConfig(row_group.row_start, num_embeddings, row_group.is_closed, executor);
 		if (num_embeddings < MIN_EMBEDDINGS_FOR_CLUSTERING) {
@@ -870,7 +896,7 @@ private:
 		FitSAQIfNeeded(embeddings, num_embeddings, executor);
 		auto ivf_index = MakeIVFIndex(config);
 		Rotate(*ivf_index, embeddings, num_embeddings, executor);
-		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings);
+		ivf_index->BuildIndex(ids.data(), embeddings, num_embeddings, sorted);
 		ivf_index->SetExecutor(nullptr);
 		PrepareForSearches(*ivf_index);
 		return std::move(ivf_index);
