@@ -8,6 +8,7 @@
 #include "duckdb/storage/storage_lock.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/parallel/executor_task.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/execution/executor.hpp"
 
 #include "pdx/ivf_searcher.hpp"
@@ -28,9 +29,25 @@ void VSSIndexScanState::StartSearch(ClientContext &context) {
 	n_probe = guard->index.GetEffectiveNProbe(context);
 }
 
+void VSSIndexScanState::SearchRowsOutsideIndex(ClientContext &context) {
+	if (rows_outside_index.row_ids.empty()) {
+		return;
+	}
+	const auto search_flat_index = [&](const std::unique_ptr<PDX::IPDXIndex> &flat_index) {
+		query_state.BeginSearch(*flat_index, nullptr)->Next(1);
+	};
+	rows_outside_index.BuildFlatIndexes(context, guard->index, bind_data.table.GetStorage(), search_flat_index);
+}
+
 void VSSIndexScanState::EndSearch() {
 	for (const auto &nearest : PDX::BuildResultSetFromHeap(query_state.limit, query_state.heap.heap)) {
-		result_row_ids.push_back(nearest.index);
+		const auto heap_id = nearest.index;
+		if (rows_outside_index.HasHeapId(heap_id)) {
+			result_row_ids.push_back(rows_outside_index.GetRowId(heap_id));
+		} else {
+			// The rows of the index are in the heap under their row id.
+			result_row_ids.push_back(heap_id);
+		}
 	}
 	query_state.ClearQuery();
 	guard.reset();
@@ -132,7 +149,11 @@ SourceResultType PhysicalVSSIndexScan::GetDataInternal(ExecutionContext &context
 
 	// Trigger parallel search of all row groups.
 	if (!g_state.search_started.exchange(true)) {
-		g_state.scan_state.StartSearch(context.client);
+		auto &scan_state = g_state.scan_state;
+		scan_state.StartSearch(context.client);
+		// Without a filter, the search covers all of these rows.
+		scan_state.rows_outside_index.row_ids = scan_state.guard->row_ids_outside_index;
+		scan_state.SearchRowsOutsideIndex(context.client);
 		auto &executor = Executor::Get(context.client);
 		auto event = make_shared_ptr<VSSScanSearchEvent>(executor, g_state);
 		executor.AddEvent(event);
@@ -160,6 +181,11 @@ SourceResultType PhysicalVSSIndexScan::EmitResults(ClientContext &context, VSSIn
 	auto &transaction = DuckTransaction::Get(context, bind_data->table.catalog);
 	bind_data->table.GetStorage().Fetch(transaction, chunk, fetch_column_ids, row_ids, count, state.fetch_state);
 	return SourceResultType::HAVE_MORE_OUTPUT;
+}
+
+void PhysicalVSSIndexScan::BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) {
+	RecordOwnTransactionRows(current.GetClientContext(), bind_data->table, bind_data->index_info.oid);
+	PhysicalOperator::BuildPipelines(current, meta_pipeline);
 }
 
 InsertionOrderPreservingMap<string> PhysicalVSSIndexScan::ParamsToString() const {

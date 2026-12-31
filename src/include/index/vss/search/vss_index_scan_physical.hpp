@@ -4,6 +4,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 
 #include "index/vss/search/vss_query_state.hpp"
+#include "index/vss/search/vss_rows_outside_index.hpp"
 #include "index/vss/search/vss_search_guard.hpp"
 
 namespace duckdb {
@@ -32,6 +33,8 @@ struct VSSIndexScanState {
 
 	// Takes the guard when the index search starts.
 	void StartSearch(ClientContext &context);
+	// Searches rows_outside_index into the same heap as the row groups.
+	void SearchRowsOutsideIndex(ClientContext &context);
 	// Keeps the result row ids and drops the guard.
 	void EndSearch();
 
@@ -41,6 +44,8 @@ struct VSSIndexScanState {
 	const VSSIndexScanBindData &bind_data;
 	// Shared by the searches of all row groups (and threads).
 	VSSQueryState query_state;
+	// All of the guard's rows outside the index, or only the ones that pass the filter.
+	VSSRowsOutsideIndex rows_outside_index;
 	// The clusters to probe per row group at first.
 	idx_t n_probe {0};
 	vector<row_t> result_row_ids;
@@ -62,6 +67,9 @@ public:
 	};
 
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
+
+	// Runs before the query does: records the rows that the transaction inserted so far.
+	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override;
 
 	// Source interface
 	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;

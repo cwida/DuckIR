@@ -252,8 +252,10 @@ private:
 	void DeleteRow(row_t row_id);
 
 	// Scans the committed rows of `ranges` into `sink_state` until Sink returns FINISHED. rows_returned: per range.
+	// With a transaction, it scans the rows that the transaction sees instead.
 	void ScanAndSinkRows(DataTable &table, const std::vector<VSSRowRange> &ranges, IndexSinkState &sink_state,
-	                     std::vector<idx_t> &rows_returned, bool all_committed = false);
+	                     std::vector<idx_t> &rows_returned, bool all_committed = false,
+	                     optional_ptr<DuckTransaction> transaction = nullptr);
 
 public:
 	// todo@gropaul: Should become a virtual of RGPartitionedIndex, implemented by each index
@@ -429,6 +431,16 @@ public:
 	// Under the search guard. No filter if every row is visible, an empty filter if none are.
 	std::optional<std::vector<size_t>> GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
 	                                                    idx_t row_group_idx, bool has_own_transaction_deletes) const;
+
+	// The rows that the transaction sees and the index does not hold, ascending: the first num_own_transaction_rows it
+	// inserted, without those it deleted again.
+	vector<row_t> GetRowIdsOutsideIndex(DuckTransaction &transaction, DataTable &table,
+	                                    idx_t num_own_transaction_rows) const;
+
+	// A Flat index over up to a vector of rows that the transaction sees. Row i of row_ids (ascending) gets the id
+	// first_id + i in it.
+	std::unique_ptr<PDX::IPDXIndex> BuildFlatIndex(ClientContext &context, DataTable &table, const row_t *row_ids,
+	                                               idx_t count, idx_t first_id);
 
 	// Every row of the index's row group at row_group_idx was deleted.
 	bool IsEmptyRowGroup(idx_t row_group_idx) const;

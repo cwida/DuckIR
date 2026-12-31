@@ -266,6 +266,59 @@ std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &t
 	return rows;
 }
 
+vector<row_t> VSSIndex::GetRowIdsOutsideIndex(DuckTransaction &transaction, DataTable &table,
+                                              const idx_t num_own_transaction_rows) const {
+	auto &local_storage = transaction.GetLocalStorage();
+	auto local_table = local_storage.GetStorage(table);
+	const bool has_deleted_own_rows = local_table && local_table->deleted_rows > 0;
+	vector<row_t> result;
+	for (idx_t i = 0; i < num_own_transaction_rows; i++) {
+		const auto row_id = MAX_ROW_ID + static_cast<row_t>(i);
+		if (has_deleted_own_rows && !local_storage.CanFetch(table, row_id)) {
+			// The transaction inserted this row and deleted it again.
+			continue;
+		}
+		result.push_back(row_id);
+	}
+	// The top-k heap has 32-bit ids: the row ids of the index, and the last ones for these rows.
+	if (table.GetNextRowId() + result.size() > NumericLimits<uint32_t>::Maximum()) {
+		throw NotImplementedException("DuckIR VSS cannot search a table with row ids above 4,294,967,295");
+	}
+	return result;
+}
+
+std::unique_ptr<PDX::IPDXIndex> VSSIndex::BuildFlatIndex(ClientContext &context, DataTable &table,
+                                                         const row_t *const row_ids, const idx_t count,
+                                                         const idx_t first_id) {
+	auto &transaction = DuckTransaction::Get(context, db);
+	auto sink_state = InitializeIndexSinkState(context, IndexSinkInput({0, count}, count, /*num_threads=*/1));
+	const auto end = row_ids[count - 1] + 1;
+	if (end - row_ids[0] == static_cast<row_t>(count)) {
+		// Consecutive rows: a scan is much faster than a fetch.
+		std::vector<idx_t> rows_returned;
+		ScanAndSinkRows(table, {{row_ids[0], end}}, *sink_state, rows_returned, /*all_committed=*/false, &transaction);
+	} else {
+		DataChunk chunk;
+		chunk.Initialize(context, GetScanTypes());
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+		const Vector row_ids_v(LogicalType::ROW_TYPE, data_ptr_cast(const_cast<row_t *>(row_ids)), count);
+		ColumnFetchState fetch_state;
+		table.Fetch(transaction, chunk, GetScanColumnIds(), row_ids_v, count, fetch_state);
+		chunk.data[1].Flatten();
+		Sink(*sink_state, chunk, SelectionVector(), chunk.size());
+	}
+	const auto &state = sink_state->Cast<VSSIndexSinkState>();
+	// Sink skipped the rows without an indexable embedding.
+	std::vector<size_t> ids(state.count);
+	for (idx_t i = 0; i < state.count; i++) {
+		ids[i] = first_id + static_cast<idx_t>(std::lower_bound(row_ids, row_ids + count, state.row_ids[i]) - row_ids);
+	}
+	auto result =
+	    std::make_unique<PDX::FlatIndex>(MakePDXIndexConfig(/*num_clusters=*/0, nullptr, first_id), GetPruner());
+	result->BuildIndex(ids.data(), state.embeddings, state.count);
+	return result;
+}
+
 void VSSIndex::AppendRows(const idx_t row_group_idx, const row_t *const row_ids, float *const transformed_embeddings,
                           const idx_t count, PDX::ParallelExecutor *const executor) {
 	DispatchWrapper([&](auto &wrapper) {
@@ -340,10 +393,15 @@ bool TableRangeScanner::Next() {
 			}
 			table_scan_state = make_uniq<TableScanState>();
 			table_scan_state->Initialize(column_ids);
-			table.GetRowGroupCollection()->InitializeScanWithOffset(
-			    QueryContext(), table_scan_state->table_state, column_ids,
-			    static_cast<idx_t>(ranges[current_ranges.start].start),
-			    static_cast<idx_t>(ranges[current_ranges.end - 1].end));
+			auto rows = table.GetRowGroupCollection().get();
+			if (ranges[current_ranges.start].start >= MAX_ROW_ID) {
+				// Uncommitted rows are in the transaction's local storage, not in the table.
+				auto transaction = scan_options.transaction.transaction;
+				rows = &transaction->GetLocalStorage().GetStorage(table)->GetCollection();
+			}
+			rows->InitializeScanWithOffset(QueryContext(), table_scan_state->table_state, column_ids,
+			                               static_cast<idx_t>(ranges[current_ranges.start].start),
+			                               static_cast<idx_t>(ranges[current_ranges.end - 1].end));
 		}
 		chunk.Reset();
 		// Deleted rows are gone, NULL values are NULL.
@@ -513,9 +571,11 @@ VSSIndexSinkState::VSSIndexSinkState(ClientContext &context, const IndexSinkInpu
 
 // todo@gropaul: Move to RGPartitionedIndex
 void VSSIndex::ScanAndSinkRows(DataTable &table, const std::vector<VSSRowRange> &ranges, IndexSinkState &sink_state,
-                               std::vector<idx_t> &rows_returned, const bool all_committed) {
+                               std::vector<idx_t> &rows_returned, const bool all_committed,
+                               optional_ptr<DuckTransaction> transaction) {
 	TableRangeScanner scanner(table, Allocator::Get(db), GetScanColumnIds(), GetScanTypes(),
-	                          GetCommittedSnapshot(all_committed), ranges);
+	                          transaction ? TransactionData(*transaction) : GetCommittedSnapshot(all_committed),
+	                          ranges);
 	while (scanner.Next()) {
 		// A sink can decide to stop, for example, if it only needs a sample of rows.
 		const auto sink_result = Sink(sink_state, scanner.chunk, scanner.sel, scanner.sel_count);
